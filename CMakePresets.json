@@ -93,8 +93,6 @@
         "CMAKE_CONFIGURATION_TYPES": "Debug",
         "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
-        "CMAKE_OBJC_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
-        "CMAKE_OBJCXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_MODULE_LINKER_FLAGS": "-fsanitize=address,undefined"
@@ -107,8 +105,6 @@
         "CMAKE_CONFIGURATION_TYPES": "Debug",
         "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
-        "CMAKE_OBJC_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
-        "CMAKE_OBJCXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_MODULE_LINKER_FLAGS": "-fsanitize=thread"
@@ -118,13 +114,19 @@
       "name": "macos-metal-asan",
       "displayName": "Carrottus macOS ASan+UBSan",
       "inherits": ["sanitize-asan", "macos-metal"],
-      "binaryDir": "${sourceDir}/build-macos-metal-asan"
+      "binaryDir": "${sourceDir}/build-macos-metal-asan",
+      "cacheVariables": {
+        "CMAKE_OBJC_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+      }
     },
     {
       "name": "macos-metal-tsan",
       "displayName": "Carrottus macOS TSan",
       "inherits": ["sanitize-tsan", "macos-metal"],
-      "binaryDir": "${sourceDir}/build-macos-metal-tsan"
+      "binaryDir": "${sourceDir}/build-macos-metal-tsan",
+      "cacheVariables": {
+        "CMAKE_OBJC_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer"
+      }
     },
     {
       "name": "linux-vulkan-asan",
@@ -146,8 +148,6 @@
         "CARROTTUS_BUILD_FUZZERS": "ON",
         "CMAKE_C_FLAGS": "-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
         "CMAKE_CXX_FLAGS": "-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
-        "CMAKE_OBJC_FLAGS": "-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
-        "CMAKE_OBJCXX_FLAGS": "-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_MODULE_LINKER_FLAGS": "-fsanitize=address,undefined"
@@ -161,7 +161,8 @@
       "cacheVariables": {
         "CMAKE_C_COMPILER": "/opt/homebrew/opt/llvm/bin/clang",
         "CMAKE_CXX_COMPILER": "/opt/homebrew/opt/llvm/bin/clang++",
-        "CMAKE_OBJC_COMPILER": "/opt/homebrew/opt/llvm/bin/clang"
+        "CMAKE_OBJC_COMPILER": "/opt/homebrew/opt/llvm/bin/clang",
+        "CMAKE_OBJC_FLAGS": "-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
       }
     },
     {
