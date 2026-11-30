@@ -2708,3 +2708,55 @@ binding as a real variable (padded before it, by the build that calls
 it): SPIRV-Cross then writes each member's Metal type itself, with
 explicit resource bindings per `[[id]]` (a combined sampler's at
 1024 + b).
+
+## Metal: what is nearer than the near plane drawn (card S84, decided 2026-11-29 with the user: a)
+
+Raised by a caller's GPU test (the workspace's Step 2b record):
+on the M5 Pro over Metal, a reversed-depth, infinite-far projection's
+point nearer than the near plane (clip z > w) was drawn; only w < 0 was
+cut. The backend sets no `depthClipMode` (Metal's default is documented as
+clip). A Carrottus session finds why: a frame capture of the case, the
+generated MSL's position read, `setDepthClipMode:` set explicitly if the
+default isn't clip, fixed within Carrottus's contract (the caller's
+choice, never a hidden default). The caller discards in its fragment
+shaders meanwhile; a `CRGPU_FEATURE_CLIP_DISTANCE` draft (Vulkan's
+`shaderClipDistance`) only if that discard costs a measured frame
+(the caller's measures).
+
+## Metal: a lost device reported (card S85, decided 2026-11-29 with the user: a)
+
+Carrottus's Metal backend never reads a committed command buffer's
+status, so only D3D12 and Vulkan return `CR_RESULT_GPU_DEVICE_LOST`. At
+its next fence wait it reads each committed command buffer's status
+(`MTLCommandBufferStatusError`; `error.code` of
+`MTLCommandBufferErrorDeviceRemoved` and the like) and returns
+`CR_RESULT_GPU_DEVICE_LOST`, the NSError through card S10's message
+callback once Carrottus GPU has it. Tested through a forced command
+buffer error where Metal allows one.
+
+**Built on the Mac, 2026-11-30** (`../prompts/crgpu_metal_clip_lost_record.md`):
+
+- **S84:** not reproduced. `crgpu_objects_test`'s "the clip volume's
+  depth" (`test_clip_depth`, shaders `objects_clip_vert` and
+  `objects_clip_frag`) draws six quads, inside and outside the clip
+  volume's depth, small and thousands of w wide (a face 0.05 mm
+  before the eye with a 0.1 mm near plane), with no depth test, reversed
+  depth's and that with a bias: it passed on the M5 Pro before any change,
+  and the caller's own near-plane GPU test passed with its discard off. The
+  backend now sets `setDepthClipMode:MTLDepthClipModeClip` on every render
+  encoder, the contract's choice written rather than Metal's default. No
+  `CRGPU_FEATURE_CLIP_DISTANCE` card. Owed: the test on D3D12 and Vulkan
+  (Windows, Fedora), at the next port pass.
+- **S85:** each committed buffer of the submissions gets a completed
+  handler reading its status and error; `DeviceRemoved` (by value 11),
+  `AccessRevoked` and `NotPermitted` lose the device (an atomic flag,
+  never cleared), every other error fails one buffer. The submissions
+  return `CR_RESULT_GPU_DEVICE_LOST` after their argument checks;
+  `crgpu_fence_wait` before the wait, between 50 ms slices of it and after
+  it, as D3D12 orders them. `crgpu_device_destroy` waits for the handlers
+  in flight (a dispatch group). Tested through a Debug-only seam
+  (`crgpumetal___testing_fail_next_commit()`, `crgpumetal.h`), Metal's
+  only: `crgpu_objects_test`'s `test_lost_device`, seen failing first (the
+  wait timed out). Owed: the NSError to Carrottus GPU's message callback
+  once card S10 gives it one (nothing prints it until then); the swap
+  chain's own buffers aren't watched. Nothing changed on D3D12 or Vulkan.

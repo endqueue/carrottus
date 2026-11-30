@@ -397,6 +397,13 @@ static CR_RESULT crgpumetal___internal_create_queues(
 // Frees [device] and everything it owns, and gives its adapter back. Every
 // member is made or NULL/0, so a device that failed part way is freed too.
 static void crgpumetal___internal_free_device(crgpu_device_metal *device, bool budget_made) {
+	// Every submission has finished (crgpu.h), but a finished buffer's
+	// completed handler may still be running on Metal's thread: wait for
+	// the last to leave before the device it writes to is freed.
+	if (device->_completions) {
+		dispatch_group_wait(device->_completions, DISPATCH_TIME_FOREVER);
+		[device->_completions release];
+	}
 	crgpumetal___internal_destroy_queues(device, device->_cmd_queues_direct, device->_cmd_queue_count_direct);
 	crgpumetal___internal_destroy_queues(device, device->_cmd_queues_compute, device->_cmd_queue_count_compute);
 	crgpumetal___internal_destroy_queues(device, device->_cmd_queues_copy, device->_cmd_queue_count_copy);
@@ -439,6 +446,16 @@ CR_RESULT crgpu_device_create(
 	device->_adapter       = adapter;
 	device->_device_mtl    = [adapter->_device_mtl retain];
 	device->_features      = desc->required_features;
+	atomic_init(&device->_lost, false);
+	atomic_init(&device->_commits, 0);
+#if _DEBUG
+	atomic_init(&device->_testing_fail_next, false);
+#endif
+	device->_completions = dispatch_group_create();
+	if (!device->_completions) {
+		crgpumetal___internal_free_device(device, false);
+		return CR_RESULT_API_SPECIFIC_FAILURE;
+	}
 
 	if (!crgpu___internal_budget_init(&device->_budget, desc->max_descriptors, desc->max_samplers)) {
 		crgpumetal___internal_free_device(device, false);

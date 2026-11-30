@@ -690,6 +690,10 @@ if(NOT TARGET carrottus)
             "crgpu_test_rq_instances_col72|rq_instances_col72|cs_6_0|"
             "crgpu_test_objects_draw_vert|objects_draw_vert|vs_6_0|"
             "crgpu_test_objects_draw_frag|objects_draw_frag|ps_6_0|"
+            # The clip volume's depth (card S84): a clip position given as it
+            # is, and a colour.
+            "crgpu_test_objects_clip_vert|objects_clip_vert|vs_6_0|"
+            "crgpu_test_objects_clip_frag|objects_clip_frag|ps_6_0|"
             # Dual-source blending (card S50): a second output at location 0
             # index 1, on the default Metal route (never METAL_ROUTE SLANG,
             # whose Metal writes it as [[color(1)]]).

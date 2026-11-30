@@ -52,6 +52,55 @@ CR_RESULT crgpu_command_queue_get(
 	return CR_SUCCESS;
 }
 
+// Metal's MTLCommandBufferErrorDeviceRemoved, by its value: the macOS 27
+// SDK deprecates the name ("cannot occur on Apple Silicon") and the iOS
+// SDKs don't declare it, but a Mac with a removable GPU reports it.
+#define CRGPUMETAL___ERROR_DEVICE_REMOVED ((NSInteger)11)
+
+// Whether a command buffer's error leaves its device unusable to the
+// process (card S85): removed, its GPU access revoked (after repeated
+// faults), or not permitted (GPU work from an app in the background on
+// iOS). Every other error - a timeout, a page fault, out of memory, an
+// invalid resource - fails that buffer alone, and the device goes on, as
+// crcore.h says of CR_RESULT_GPU_DEVICE_LOST.
+static bool crgpumetal___internal_loses_device(NSInteger code) {
+	return code == CRGPUMETAL___ERROR_DEVICE_REMOVED || code == MTLCommandBufferErrorAccessRevoked ||
+	       code == MTLCommandBufferErrorNotPermitted;
+}
+
+void crgpumetal___internal_watch_commit(crgpu_device_metal *device, id<MTLCommandBuffer> buffer) {
+	bool fail = false;
+#if _DEBUG
+	fail = atomic_exchange(&device->_testing_fail_next, false);
+#endif
+	dispatch_group_t completions = device->_completions;
+	dispatch_group_enter(completions);
+	atomic_fetch_add_explicit(&device->_commits, 1, memory_order_release);
+	// Runs on a thread of Metal's once the buffer has run or failed. It
+	// only reads the buffer's status and error and stores a flag the
+	// device's calls read; it calls nothing of the caller's. The NSError
+	// goes to Carrottus GPU's message callback once it has one (card S10);
+	// until then nothing prints it.
+	[buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		(void)atomic_load_explicit(&device->_commits, memory_order_acquire);
+		NSInteger code = 0;
+		if (done.status == MTLCommandBufferStatusError && [done.error.domain isEqualToString:MTLCommandBufferErrorDomain])
+			code = done.error.code;
+		if (fail)
+			code = CRGPUMETAL___ERROR_DEVICE_REMOVED;
+		if (crgpumetal___internal_loses_device(code))
+			atomic_store(&device->_lost, true);
+		dispatch_group_leave(completions);
+	}];
+}
+
+#if _DEBUG
+void crgpumetal___testing_fail_next_commit(crgpu_device device) {
+	if (device)
+		atomic_store(&((crgpu_device_metal *)device)->_testing_fail_next, true);
+}
+#endif
+
 CR_RESULT crgpu_command_queue_submit_lists(
     crgpu_command_queue queue,
     crgpu_command_list *cmd_lists,
@@ -64,6 +113,9 @@ CR_RESULT crgpu_command_queue_submit_lists(
 		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (cmd_list_count == 0)
 		return CR_RESULT_ZERO_SIZE;
+	crgpu_device_metal *device = ((crgpu_command_queue_metal *)queue)->_parent_device;
+	if (atomic_load(&device->_lost))
+		return CR_RESULT_GPU_DEVICE_LOST;
 
 	// Metal command buffers are bound to the queue they were created from
 	// (see crgpu_command_list_create) rather than submitted to an arbitrary
@@ -73,6 +125,7 @@ CR_RESULT crgpu_command_queue_submit_lists(
 	for (uint32_t i = 0; i < cmd_list_count; i++) {
 		crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd_lists[i];
 		if (cmd_list_metal && cmd_list_metal->_command_buffer_mtl) {
+			crgpumetal___internal_watch_commit(device, cmd_list_metal->_command_buffer_mtl);
 			[cmd_list_metal->_command_buffer_mtl commit];
 		}
 	}
@@ -1278,6 +1331,9 @@ CR_RESULT crgpu_command_queue_submit(
 		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (desc->cmd_list_count == 0)
 		return CR_RESULT_ZERO_SIZE;
+	crgpu_device_metal *device = ((crgpu_command_queue_metal *)queue)->_parent_device;
+	if (atomic_load(&device->_lost))
+		return CR_RESULT_GPU_DEVICE_LOST;
 
 	// With a swap chain, its own events join the caller's: a wait on
 	// image_available, and signals of render_finished and of its in-flight
@@ -1345,6 +1401,7 @@ CR_RESULT crgpu_command_queue_submit(
 			}
 		}
 
+		crgpumetal___internal_watch_commit(device, cmd_buffer);
 		[cmd_buffer commit];
 	}
 	crgpumetal___queue_leave((crgpu_command_queue_metal *)queue);

@@ -87,6 +87,7 @@
  */
 
 #include <crgpu.h>
+#include <crperf.h>
 
 #include "../src/crallocator.h"
 #include "crgpu_test_shaders.h"
@@ -2219,6 +2220,332 @@ static void test_set_bindings(crgpu_device device, crgpu_command_queue queue, cr
 
 // A device with the features the frame can use that [adapter] has, and the
 // frame and the compute shader on it.
+// ---- The clip volume's depth (card S84) -------------------------------------
+
+// A primitive is clipped to 0 <= z <= w on every backend: Carrottus GPU
+// has no depth clamp, so what lies outside that range is never drawn,
+// whether or not a depth test runs. Each case is a quad covering the
+// target's middle, its four corners at one clip z and w. "Wide" quads put
+// x and y thousands of times past w, as a face a hair in front of a
+// perspective eye does (a reversed-depth, infinite far projection puts
+// clip z = near and w = distance, so z > w once the face is nearer than
+// the near plane); "small" ones stay inside the viewport.
+#define CLIP_SIZE 16u
+#define CLIP_CASES 6u
+
+typedef struct clip_case {
+	const char *what;
+	float z, w, reach; // the corners at (+-reach, +-reach, z, w)
+	bool drawn;
+} clip_case;
+
+static const clip_case clip_cases[CLIP_CASES] = {
+    {"inside, small (z 0.5, w 1)", 0.5f, 1.0f, 0.5f, true},
+    {"inside, wide (z 1e-4, w 2e-4)", 1e-4f, 2e-4f, 1.0f, true},
+    {"z > w, small (z 1.5, w 1)", 1.5f, 1.0f, 0.5f, false},
+    {"z > w, wide (z 1e-4, w 5e-5: nearer than a near plane of 1e-4)", 1e-4f, 5e-5f, 1.0f, false},
+    {"z < 0, small (z -0.5, w 1)", -0.5f, 1.0f, 0.5f, false},
+    {"z < 0, wide (z -1e-4, w 5e-5)", -1e-4f, 5e-5f, 1.0f, false},
+};
+
+typedef struct clip_run {
+	crgpu_graphics_pipeline pipeline;
+	crgpu_image target, depth;
+	crgpu_image_view target_view, depth_view;
+	crgpu_buffer_view vertices;
+	crgpu_buffer readback;
+	uint64_t row_pitch;
+	uint32_t which;
+	uint32_t mode;
+} clip_run;
+
+static void record_clip(crgpu_command_list cmd, void *context) {
+	clip_run *r = (clip_run *)context;
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	crgpu_command_list_image_barrier_view(cmd, r->depth_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                         = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.color_attachments[0].image_view   = r->target_view;
+	pass.color_attachments[0].load_op      = CRGPU_LOAD_OP_CLEAR;
+	pass.color_attachments[0].store_op     = CRGPU_STORE_OP_STORE;
+	pass.color_attachments[0].clear_color[0] = 0.4f;
+	pass.color_attachments[0].clear_color[1] = 0.4f;
+	pass.color_attachments[0].clear_color[2] = 0.4f;
+	pass.color_attachments[0].clear_color[3] = 1.0f;
+	pass.color_attachment_count            = 1;
+	pass.depth_attachment.image_view       = r->depth_view;
+	pass.depth_attachment.depth_load_op    = CRGPU_LOAD_OP_CLEAR;
+	pass.depth_attachment.depth_store_op   = CRGPU_STORE_OP_DONT_CARE;
+	// The image's own clear value (make_image()); both inside cases' depth
+	// (0.5) is greater.
+	pass.depth_attachment.clear_depth      = 0.25f;
+	pass.depth_attachment.stencil_load_op  = CRGPU_LOAD_OP_DONT_CARE;
+	pass.depth_attachment.stencil_store_op = CRGPU_STORE_OP_DONT_CARE;
+	pass.width                             = CLIP_SIZE;
+	pass.height                            = CLIP_SIZE;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	CRGPU_VIEWPORT viewport = {0.0f, 0.0f, (float)CLIP_SIZE, (float)CLIP_SIZE, 0.0f, 1.0f};
+	crgpu_command_list_set_viewports(cmd, 0, 1, &viewport);
+	CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)CLIP_SIZE, (float)CLIP_SIZE};
+	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->pipeline);
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &r->vertices);
+	const float color[4] = {0.0f, 0.8f, 0.2f, 1.0f};
+	crgpu_command_list_push_graphics_constants(cmd, r->pipeline, 0, sizeof(color), color);
+	crgpu_command_list_draw(cmd, 6, r->which * 6);
+	crgpu_command_list_end_rendering(cmd);
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(r->row_pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = CLIP_SIZE;
+	copy.height            = CLIP_SIZE;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_image_to_buffer(cmd, r->target, r->readback, &copy) == CR_SUCCESS);
+}
+
+// Mode 0 draws with no depth test; 1 with reversed depth's test; 2 with it
+// and a slope-scaled bias away from the eye (reversed depth's: negative).
+static crgpu_graphics_pipeline clip_pipeline(crgpu_device device, crgpu_shader_module vertex, crgpu_shader_module fragment, uint32_t mode) {
+	const bool depth_tested = mode > 0;
+	crgpu_graphics_pipeline_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type                         = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC;
+	desc.debug_name                        = mode == 2 ? "clip depth biased" : depth_tested ? "clip depth tested" : "clip";
+	desc.vertex_module                     = vertex;
+	desc.fragment_module                   = fragment;
+	desc.vertex_attributes[0].location     = 0;
+	desc.vertex_attributes[0].binding      = 0;
+	desc.vertex_attributes[0].format       = CRGPU_FORMAT_R32G32B32A32_FLOAT;
+	desc.vertex_attribute_count            = 1;
+	desc.vertex_bindings[0].binding        = 0;
+	desc.vertex_bindings[0].stride         = 4 * sizeof(float);
+	desc.vertex_binding_count              = 1;
+	desc.primitive_topology                = CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	desc.cull_mode                         = CRGPU_CULL_MODE_NONE;
+	// Reversed depth's test: nearer is greater.
+	desc.depth_test_enable                 = depth_tested;
+	desc.depth_write_enable                = depth_tested;
+	desc.depth_compare_op                  = depth_tested ? CRGPU_COMPARE_OP_GREATER : CRGPU_COMPARE_OP_ALWAYS;
+	if (mode == 2) {
+		desc.depth_bias_constant = -4;
+		desc.depth_bias_slope    = -2.0f;
+	}
+	desc.color_attachment_formats[0]       = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	desc.color_attachment_count            = 1;
+	desc.depth_format                      = CRGPU_FORMAT_D32_FLOAT;
+	desc.push_constant_ranges[0].stage_flags = CRGPU_SHADER_STAGE_FRAGMENT;
+	desc.push_constant_ranges[0].size        = 4 * sizeof(float);
+	desc.push_constant_range_count           = 1;
+	crgpu_graphics_pipeline pipeline       = NULL;
+	CHECK(crgpu_graphics_pipeline_create(device, &desc, &pipeline) == CR_SUCCESS);
+	return pipeline;
+}
+
+static void test_clip_depth(crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator, crgpu_command_list cmd) {
+	clip_run r;
+	memset(&r, 0, sizeof(r));
+	crgpu_shader_module vertex   = make_module(device, &crgpu_test_objects_clip_vert, "clip vertex");
+	crgpu_shader_module fragment = make_module(device, &crgpu_test_objects_clip_frag, "clip fragment");
+	float corners[CLIP_CASES * 6][4];
+	static const float signs[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {-1, 1}, {1, -1}, {1, 1}};
+	for (uint32_t c = 0; c < CLIP_CASES; ++c)
+		for (uint32_t v = 0; v < 6; ++v) {
+			// A small quad's x and y are reach times w (half the viewport's
+			// width across); a wide one's are reach itself, thousands of
+			// times w.
+			const clip_case *k = &clip_cases[c];
+			const float scale  = k->reach < 1.0f ? k->reach * k->w : k->reach;
+			corners[c * 6 + v][0] = signs[v][0] * scale;
+			corners[c * 6 + v][1] = signs[v][1] * scale;
+			corners[c * 6 + v][2] = k->z;
+			corners[c * 6 + v][3] = k->w;
+		}
+	crgpu_buffer vertex_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(corners), corners);
+	r.vertices                   = make_view(vertex_buffer, 0, 4 * sizeof(float), sizeof(corners));
+	r.target = make_image(device, NULL, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC, CRGPU_FORMAT_R8G8B8A8_UNORM, CLIP_SIZE,
+	                      CLIP_SIZE, "clip target");
+	r.depth       = make_image(device, NULL, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, CRGPU_FORMAT_D32_FLOAT, CLIP_SIZE, CLIP_SIZE, "clip depth");
+	r.target_view = make_image_view(r.target, CRGPU_IMAGE_ASPECT_COLOR);
+	r.depth_view  = make_image_view(r.depth, CRGPU_IMAGE_ASPECT_DEPTH);
+	uint64_t total = 0;
+	if (r.target) {
+		crgpu_image_get_buffer_copy_size(r.target, 0, &r.row_pitch, &total);
+		r.readback = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, total, NULL);
+	}
+	crgpu_graphics_pipeline pipelines[3] = {NULL, NULL, NULL};
+	if (vertex && fragment)
+		for (uint32_t m = 0; m < 3; ++m)
+			pipelines[m] = clip_pipeline(device, vertex, fragment, m);
+	uint32_t wrong = 0;
+	if (pipelines[0] && pipelines[1] && pipelines[2] && r.vertices && r.target_view && r.depth_view && r.readback) {
+		for (uint32_t p = 0; p < 3; ++p)
+			for (uint32_t c = 0; c < CLIP_CASES; ++c) {
+				r.pipeline     = pipelines[p];
+				r.which        = c;
+				r.mode         = p;
+				run_once(queue, allocator, cmd, record_clip, &r);
+				void *mapped = NULL;
+				CHECK(crgpu_buffer_map(r.readback, 0, total, &mapped) == CR_SUCCESS);
+				if (!mapped)
+					continue;
+				CHECK(crgpu_buffer_invalidate(r.readback, 0, total) == CR_SUCCESS);
+				const uint8_t *middle = (const uint8_t *)mapped + (size_t)(CLIP_SIZE / 2) * r.row_pitch + (size_t)(CLIP_SIZE / 2) * 4;
+				const bool drawn      = middle[0] == 0 && middle[1] == 204 && middle[2] == 51;
+				const bool clear      = middle[0] == 102 && middle[1] == 102 && middle[2] == 102;
+				if (drawn != clip_cases[c].drawn || (!drawn && !clear)) {
+					fprintf(stderr, "  %s%s: the middle is (%u, %u, %u), %s\n", clip_cases[c].what,
+					        r.mode == 2 ? ", depth tested and biased" : r.mode == 1 ? ", depth tested" : "",
+					        middle[0], middle[1], middle[2], clip_cases[c].drawn ? "expected drawn" : "expected clipped, nothing drawn");
+					++wrong;
+				}
+				crgpu_buffer_unmap(r.readback);
+			}
+	}
+	CHECK(wrong == 0);
+	printf("crgpu_objects_test: the clip volume's depth: %u cases, with no depth test, with one and with one and a bias, %u wrong\n",
+	       CLIP_CASES, wrong);
+	crgpu_graphics_pipeline_destroy(pipelines[2]);
+	crgpu_graphics_pipeline_destroy(pipelines[1]);
+	crgpu_graphics_pipeline_destroy(pipelines[0]);
+	crgpu_buffer_destroy(r.readback);
+	crgpu_image_view_destroy(r.depth_view);
+	crgpu_image_view_destroy(r.target_view);
+	crgpu_image_destroy(r.depth);
+	crgpu_image_destroy(r.target);
+	crgpu_buffer_view_destroy(r.vertices);
+	crgpu_buffer_destroy(vertex_buffer);
+	crgpu_shader_module_destroy(fragment);
+	crgpu_shader_module_destroy(vertex);
+}
+
+// ---- A lost device (card S85) -----------------------------------------------
+
+#if CRGPU_COMPILE_METAL_API && _DEBUG
+// The Metal backend's test seam (crgpumetal.h; Debug only, in no public
+// header): the next command buffer committed on [device] is read as having
+// ended with Metal's device-removed error. No real GPU fault can be made on
+// demand. D3D12 and Vulkan have no such seam, so this is Metal's only.
+void crgpumetal___testing_fail_next_commit(crgpu_device device);
+
+#define LOST_WAIT_NS 10000000000ull // 10 s: a wait the loss must end first
+
+// One round on a new device: a submission lost through the seam, then a
+// wait for a value nothing will signal, which the loss ends (all of the
+// fences or any of them); every later submission and wait refused; the
+// device destroyed and another made on the adapter, which works.
+static void lost_round(crgpu_adapter adapter, bool wait_all) {
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.direct_queue_count = 1;
+	desc.debug_name         = "crgpu_objects_test lost";
+	crgpu_device device   = NULL;
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+	if (!device)
+		return;
+	crgpu_command_queue queue = NULL;
+	CHECK(crgpu_command_queue_get(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &queue) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type            = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type                 = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator allocator = NULL;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+	crgpu_command_list cmd = NULL;
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &cmd) == CR_SUCCESS);
+	crgpu_fence fences[2] = {NULL, NULL};
+	CHECK(crgpu_fence_create(device, CRGPU_FENCE_FLAG_NONE, 0, &fences[0]) == CR_SUCCESS);
+	CHECK(crgpu_fence_create(device, CRGPU_FENCE_FLAG_NONE, 0, &fences[1]) == CR_SUCCESS);
+	if (queue && cmd && fences[0] && fences[1]) {
+		crgpu_command_list_begin(cmd);
+		crgpu_command_list_end(cmd);
+		crgpu_submit_desc submit;
+		memset(&submit, 0, sizeof(submit));
+		submit.base.type          = CR_STRUCT_TYPE_GPU_SUBMIT_DESC;
+		submit.cmd_lists          = &cmd;
+		submit.cmd_list_count     = 1;
+		submit.signal_fence       = fences[0];
+		submit.signal_fence_value = 1;
+		crgpumetal___testing_fail_next_commit(device);
+		CHECK(crgpu_command_queue_submit(queue, &submit) == CR_SUCCESS);
+		// Values nothing will signal: only the loss ends the wait.
+		const uint64_t never[2] = {2, 1};
+		const uint64_t started  = crperf_get_monotonic_time_ns();
+		const CR_RESULT waited  = crgpu_fence_wait(device, fences, never, 2, wait_all, LOST_WAIT_NS);
+		const uint64_t took     = crperf_get_monotonic_time_ns() - started;
+		if (waited != CR_RESULT_GPU_DEVICE_LOST)
+			fprintf(stderr, "  a wait (%s) on a lost device returned %s after %.3f s\n", wait_all ? "all" : "any", cr_result_str(waited),
+			        (double)took / 1e9);
+		CHECK(waited == CR_RESULT_GPU_DEVICE_LOST);
+		CHECK(took < LOST_WAIT_NS);
+		// Lost for good: every submission and wait after it, a wait for a
+		// value already reached and one that only checks included.
+		const uint64_t reached[1] = {0};
+		CHECK(crgpu_fence_wait(device, fences, reached, 1, true, UINT64_MAX) == CR_RESULT_GPU_DEVICE_LOST);
+		CHECK(crgpu_fence_wait(device, fences, never, 2, false, 0) == CR_RESULT_GPU_DEVICE_LOST);
+		// Only once the device is known lost: a submission accepted again
+		// would commit the list's buffer twice.
+		if (waited == CR_RESULT_GPU_DEVICE_LOST) {
+			CHECK(crgpu_command_queue_submit(queue, &submit) == CR_RESULT_GPU_DEVICE_LOST);
+			CHECK(crgpu_command_queue_submit_lists(queue, &cmd, 1) == CR_RESULT_GPU_DEVICE_LOST);
+		}
+		// Argument checks still come first.
+		CHECK(crgpu_command_queue_submit_lists(queue, NULL, 1) == CR_RESULT_GPU_INVALID_COMMAND_LIST);
+		CHECK(crgpu_fence_wait(device, fences, NULL, 1, true, 0) == CR_RESULT_NULL_OBJECT);
+		printf("crgpu_objects_test: a lost device: a wait (%s) for a value never signaled ended after %.1f ms, every later call refused\n",
+		       wait_all ? "all" : "any", (double)took / 1e6);
+	}
+	crgpu_fence_destroy(fences[1]);
+	crgpu_fence_destroy(fences[0]);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+	crgpu_device_destroy(device);
+
+	// The way back (crgpu_device_destroy): a device made again on the
+	// adapter submits and waits.
+	device = NULL;
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+	if (!device)
+		return;
+	queue = NULL;
+	CHECK(crgpu_command_queue_get(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &queue) == CR_SUCCESS);
+	allocator = NULL;
+	cmd       = NULL;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &cmd) == CR_SUCCESS);
+	crgpu_fence fence = NULL;
+	CHECK(crgpu_fence_create(device, CRGPU_FENCE_FLAG_NONE, 0, &fence) == CR_SUCCESS);
+	if (queue && cmd && fence) {
+		crgpu_command_list_begin(cmd);
+		crgpu_command_list_end(cmd);
+		crgpu_submit_desc submit;
+		memset(&submit, 0, sizeof(submit));
+		submit.base.type          = CR_STRUCT_TYPE_GPU_SUBMIT_DESC;
+		submit.cmd_lists          = &cmd;
+		submit.cmd_list_count     = 1;
+		submit.signal_fence       = fence;
+		submit.signal_fence_value = 1;
+		CHECK(crgpu_command_queue_submit(queue, &submit) == CR_SUCCESS);
+		const uint64_t one[1] = {1};
+		CHECK(crgpu_fence_wait(device, &fence, one, 1, wait_all, LOST_WAIT_NS) == CR_SUCCESS);
+	}
+	crgpu_fence_destroy(fence);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+	crgpu_device_destroy(device);
+}
+
+static void test_lost_device(crgpu_adapter adapter) {
+	lost_round(adapter, true);
+	lost_round(adapter, false);
+}
+#endif
+
 static void test_drawing(crgpu_adapter adapter, CRGPU_FEATURES supported) {
 	crgpu_device_desc desc;
 	memset(&desc, 0, sizeof(desc));
@@ -2250,6 +2577,7 @@ static void test_drawing(crgpu_adapter adapter, CRGPU_FEATURES supported) {
 		test_compute(device, queue, allocator, cmd);
 		test_attachment_first_use(device, queue, allocator, cmd);
 		test_set_bindings(device, queue, allocator, cmd);
+		test_clip_depth(device, queue, allocator, cmd);
 	}
 	crgpu_command_list_destroy(cmd);
 	crgpu_command_allocator_destroy(allocator);
@@ -8031,6 +8359,11 @@ int main(int argc, char **argv) {
 	test_format_capabilities(adapter, properties.supported_features);
 	test_copy_rows(adapter, properties.supported_features);
 	test_dispatch_indirect(adapter);
+#if CRGPU_COMPILE_METAL_API && _DEBUG
+	test_lost_device(adapter);
+#else
+	printf("crgpu_objects_test: a lost device not run: only the Metal backend's Debug build has a seam to lose one (card S85)\n");
+#endif
 #if CRGPU_EXT_RAY_QUERY
 	test_ray_queries(adapter, properties.supported_features);
 #endif

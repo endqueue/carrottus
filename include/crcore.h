@@ -316,9 +316,11 @@ typedef enum CR_RESULT {
 	/** The device is lost: removed, reset after a hang, or its driver
 	 * stopped. Nothing more it runs completes, and every object made from
 	 * it is only for destroying; a caller that goes on makes a new device.
-	 * Returned by crgpu_fence_wait() and the submissions, on Vulkan
-	 * and D3D12. Never on Metal: a device on Apple Silicon isn't lost (a
-	 * command buffer that faults fails alone, and the device goes on). */
+	 * Returned by crgpu_fence_wait() and the submissions, on every
+	 * backend. On Metal a command buffer that faults (a timeout, a page
+	 * fault) fails alone and the device goes on; the device is lost when a
+	 * committed buffer ends with an error that leaves it unusable to the
+	 * process (removed, access revoked, not permitted). */
 	CR_RESULT_GPU_DEVICE_LOST                                 = 253,
 	/** A shader stage the call can't take, or a pipeline desc that names
 	 * both a vertex and a mesh module. */

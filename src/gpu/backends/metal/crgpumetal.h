@@ -120,7 +120,27 @@ typedef struct crgpu_device_t {
 	// crgpu_device_desc::max_descriptors and ::max_samplers: what the
 	// device's descriptor pools take out of.
 	crgpu___descriptor_budget _budget;
+	// Whether the device is lost (card S85): set by the completed handler
+	// of a committed command buffer that ended with an error leaving the
+	// device unusable (crgpumetal___internal_loses_device), on Metal's own
+	// thread, and never cleared. The submissions and crgpu_fence_wait read
+	// it and return CR_RESULT_GPU_DEVICE_LOST, as D3D12's
+	// GetDeviceRemovedReason() and Vulkan's VK_ERROR_DEVICE_LOST do.
+	atomic_bool _lost;
+	// Every completed handler of a committed buffer, entered at its commit
+	// and left as the handler's last step: crgpu_device_destroy waits for
+	// it, so no handler outlives the device it writes to.
+	dispatch_group_t _completions;
+	// Buffers committed: added to with release at each commit, and read
+	// with acquire first by each handler, so what the device's caller
+	// wrote before a commit (the device's own fields included) is visible
+	// to its handler by our own ordering, not only by Metal's.
+	atomic_uint_fast64_t _commits;
 #if _DEBUG
+	// The test seam (crgpumetal___testing_fail_next_commit): the next
+	// buffer committed is read as having ended with Metal's
+	// device-removed error, whatever it ended with.
+	atomic_bool _testing_fail_next;
 	// Objects made from the device and not yet destroyed, by kind;
 	// crgpu_device_destroy reports and asserts on any left.
 	crgpu___live_objects _live;
@@ -129,6 +149,19 @@ typedef struct crgpu_device_t {
 	cr_quarantine _quarantine;
 #endif
 } crgpu_device_metal;
+
+// What a committed command buffer of [device] ended with is read when it
+// completes (card S85): call on every buffer just before its commit, never
+// on one that isn't committed.
+void crgpumetal___internal_watch_commit(crgpu_device_metal *device, id<MTLCommandBuffer> buffer);
+
+#if _DEBUG
+// A test seam, Debug only and in no public header (card S85): the next
+// command buffer committed on [device] is read as having ended with
+// Metal's device-removed error, so a test can lose the device on demand,
+// which no real GPU fault does. Declared for C in the test that calls it.
+void crgpumetal___testing_fail_next_commit(crgpu_device device);
+#endif
 
 typedef struct crgpu_buffer_t {
 	cr_object_head head;

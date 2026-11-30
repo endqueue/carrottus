@@ -1219,6 +1219,17 @@ evening on the Mac (Known gaps below, `CRGPU_DEVICE_TODO.md`).
   kept every recorded, unsubmitted buffer, and `-commandBuffer` blocked for
   good. Any new Objective-C call that returns an autoreleased object (an
   encoder above all) goes inside an `@autoreleasepool` of its own.
+  **A lost device is reported, and what is outside the clip volume's
+  depth is clipped by choice** (cards S84 and S85, built 2026-11-30;
+  `CRGPU_DEVICE_TODO.md`'s last two sections). Every buffer the
+  submissions commit has a completed handler reading its status: a
+  device-removed, access-revoked or not-permitted error marks the device
+  lost, and the submissions and `crgpu_fence_wait` (which waits in 50 ms
+  slices to see it) return `CR_RESULT_GPU_DEVICE_LOST` from then on, as on
+  D3D12 and Vulkan; any other error fails one buffer. Tested through a
+  Debug-only seam. Every render encoder sets `MTLDepthClipModeClip`:
+  Metal's default, which clipped z > w and z < 0 in every case tried on
+  the M5 Pro, but written down as the contract's.
 
 ## Build system
 

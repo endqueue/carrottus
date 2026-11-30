@@ -473,6 +473,12 @@ void crgpu_command_list_begin_rendering(
 	@autoreleasepool {
 		cmd_metal->_active_render_encoder = [[cmd_metal->_command_buffer_mtl renderCommandEncoderWithDescriptor:pass_desc] retain];
 	}
+	// What lies outside the clip volume's depth (z < 0 or z > w) is
+	// clipped, as D3D12 and Vulkan clip it: Carrottus GPU has no depth
+	// clamp option, so clipping is what every backend does. Metal's default
+	// is the same, but it is set here rather than left to a default
+	// (card S84; crgpu_objects_test's "the clip volume's depth").
+	[cmd_metal->_active_render_encoder setDepthClipMode:MTLDepthClipModeClip];
 	// The encoder has what it needs; the kept descriptor holds no texture
 	// past the pass.
 	for (uint32_t i = 0; i < color_count; i++)

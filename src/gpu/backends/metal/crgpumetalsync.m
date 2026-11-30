@@ -14,6 +14,14 @@
 #include <dispatch/dispatch.h>
 #include <time.h>
 
+// How long a fence wait blocks at a time before it looks at whether the
+// device is lost (card S85). A fence a lost device's failed buffer was to
+// signal never reaches its value, and MTLSharedEvent's waits can't be
+// woken by anything else, so a wait with no limit is waited in slices of
+// this: a loss ends it within one, and a fence reached still ends it at
+// once.
+#define CRGPUMETAL___LOSS_SLICE_MS 50ULL
+
 static uint64_t crgpumetal___internal_now_ms(void) {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -138,6 +146,12 @@ CR_RESULT crgpu_fence_wait(
 			return CR_RESULT_GPU_INVALID_FENCE;
 	}
 
+	crgpu_device_metal *device_metal = (crgpu_device_metal *)device;
+	// A lost device's fences may never reach their values: asked before the
+	// wait, between its slices, and after it, as D3D12 asks.
+	if (atomic_load(&device_metal->_lost))
+		return CR_RESULT_GPU_DEVICE_LOST;
+
 	// Rounded up, so a wait shorter than a millisecond still waits.
 	uint64_t timeout_ms = (timeout_ns == UINT64_MAX) ? UINT64_MAX : timeout_ns / 1000000ULL + (timeout_ns % 1000000ULL ? 1 : 0);
 
@@ -153,22 +167,25 @@ CR_RESULT crgpu_fence_wait(
 			crgpu_fence_metal *fence_metal = (crgpu_fence_metal *)fences[i];
 
 			// Already there: no wait, and none of the budget spent.
-			if (fence_metal->_shared_event_mtl.signaledValue >= values[i])
-				continue;
-
-			uint64_t started_ms = crgpumetal___internal_now_ms();
-			BOOL signaled = [fence_metal->_shared_event_mtl
-			    waitUntilSignaledValue:values[i]
-			                 timeoutMS:remaining_ms];
-			if (!signaled)
-				return CR_RESULT_GPU_FENCE_WAIT_TIMED_OUT;
-
-			if (timeout_ms != UINT64_MAX) {
-				uint64_t elapsed_ms = crgpumetal___internal_now_ms() - started_ms;
-				remaining_ms         = (elapsed_ms >= remaining_ms) ? 0 : remaining_ms - elapsed_ms;
+			while (fence_metal->_shared_event_mtl.signaledValue < values[i]) {
+				const uint64_t slice_ms = remaining_ms < CRGPUMETAL___LOSS_SLICE_MS ? remaining_ms : CRGPUMETAL___LOSS_SLICE_MS;
+				const uint64_t started_ms = crgpumetal___internal_now_ms();
+				const BOOL signaled = [fence_metal->_shared_event_mtl
+				    waitUntilSignaledValue:values[i]
+				                 timeoutMS:slice_ms];
+				if (timeout_ms != UINT64_MAX) {
+					const uint64_t elapsed_ms = crgpumetal___internal_now_ms() - started_ms;
+					remaining_ms              = (elapsed_ms >= remaining_ms) ? 0 : remaining_ms - elapsed_ms;
+				}
+				if (signaled)
+					break;
+				if (atomic_load(&device_metal->_lost))
+					return CR_RESULT_GPU_DEVICE_LOST;
+				if (remaining_ms == 0)
+					return CR_RESULT_GPU_FENCE_WAIT_TIMED_OUT;
 			}
 		}
-		return CR_SUCCESS;
+		return atomic_load(&device_metal->_lost) ? CR_RESULT_GPU_DEVICE_LOST : CR_SUCCESS;
 	}
 
 	// wait_all == false: block until ANY one fence reaches its value. One
@@ -198,16 +215,35 @@ CR_RESULT crgpu_fence_wait(
 		              }];
 	}
 
-	dispatch_time_t deadline = (timeout_ns == UINT64_MAX)
-	                               ? DISPATCH_TIME_FOREVER
-	                               : dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ns);
-	long wait_result = dispatch_semaphore_wait(any_signaled, deadline);
+	// In slices, to see a loss (CRGPUMETAL___LOSS_SLICE_MS).
+	const uint64_t started_ms = crgpumetal___internal_now_ms();
+	CR_RESULT result          = CR_RESULT_GPU_FENCE_WAIT_TIMED_OUT;
+	for (;;) {
+		uint64_t slice_ms = CRGPUMETAL___LOSS_SLICE_MS;
+		if (timeout_ms != UINT64_MAX) {
+			const uint64_t elapsed_ms = crgpumetal___internal_now_ms() - started_ms;
+			const uint64_t left_ms    = elapsed_ms >= timeout_ms ? 0 : timeout_ms - elapsed_ms;
+			slice_ms                  = left_ms < slice_ms ? left_ms : slice_ms;
+		}
+		if (dispatch_semaphore_wait(any_signaled, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(slice_ms * 1000000ULL))) == 0) {
+			result = CR_SUCCESS;
+			break;
+		}
+		if (atomic_load(&device_metal->_lost)) {
+			result = CR_RESULT_GPU_DEVICE_LOST;
+			break;
+		}
+		if (timeout_ms != UINT64_MAX && crgpumetal___internal_now_ms() - started_ms >= timeout_ms)
+			break;
+	}
 
 	[any_signaled release];
 	[listener release];
 	[listener_queue release];
 
-	return (wait_result == 0) ? CR_SUCCESS : CR_RESULT_GPU_FENCE_WAIT_TIMED_OUT;
+	if (result == CR_SUCCESS && atomic_load(&device_metal->_lost))
+		return CR_RESULT_GPU_DEVICE_LOST;
+	return result;
 }
 
 CR_RESULT crgpu_semaphore_create(
