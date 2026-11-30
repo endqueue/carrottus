@@ -786,6 +786,15 @@ if(NOT TARGET carrottus)
         endif()
         add_test(NAME crgpu_objects_test COMMAND crgpu_objects_test)
         set_tests_properties(crgpu_objects_test PROPERTIES SKIP_RETURN_CODE 77)
+        if(UNIX AND NOT APPLE)
+            # Under the -asan presets: what Mesa's drivers keep once per
+            # load and lose at the loader's unload, third-party code, its
+            # entry with its reason in the file (tests/sanitizers/).
+            foreach(_test crgpu_device_test crgpu_objects_test)
+                set_tests_properties(${_test} PROPERTIES ENVIRONMENT_MODIFICATION
+                    "LSAN_OPTIONS=string_append::suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/sanitizers/linux-lsan.supp")
+            endforeach()
+        endif()
 
         # CrFiles' file calls, in a temporary directory. Needs nothing
         # else, so a ctest; exits 77, skipped, with no temporary directory.

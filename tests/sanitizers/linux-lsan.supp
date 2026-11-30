@@ -9,3 +9,19 @@
 # every PCM it opens (craudioalsa.c, alsa_open and its callers). Seen
 # 2026-10-25 on Fedora 44, PipeWire 1.6.9, alsa-lib 1.2.16.
 leak:pw_context_load_module
+
+# Mesa's CPU detection (src/util/u_cpu_detect.c, 25.3.6), inside RADV
+# (libvulkan_radeon.so) and lavapipe (libvulkan_lvp.so):
+# _util_cpu_detect_once runs once per load of the driver, by pthread_once,
+# and get_cpu_topology reallocs the topology into the static util_cpu_caps,
+# never freed. The loader unloads the driver at vkDestroyInstance, before
+# LeakSanitizer runs, so the pointer goes with it and the driver's frames
+# read "<unknown module>"; only libc's pthread_once frame can be named. A
+# test that makes several instances loses one block per load (2560 bytes
+# in 20 allocations for crgpu_device_test). Found by keeping every module
+# mapped (a dlclose that does nothing: no leak at all) and naming the
+# frames from the loader's load addresses with eu-addr2line. Carrottus
+# keeps no global state and calls no pthread_once, so nothing of ours is
+# under that frame. Seen 2026-11-30 on Fedora 43, Mesa 25.3.6, the RX
+# 7800 XT (RADV) and lavapipe, Vulkan SDK 1.4.363.1.
+leak:__pthread_once_slow

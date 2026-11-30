@@ -975,6 +975,22 @@ void crgpu_command_list_pipeline_barrier(
         dst_stage |= after_stage;
     }
 
+    // Only what the list's queue runs (crgpuvulkan.h): a compute or copy
+    // list records no graphics work for a graphics stage or access to
+    // order, and Vulkan refuses one there (VUID-vkCmdPipelineBarrier-
+    // srcStageMask-06461 and dstStageMask-06462).
+    const CRGPU_COMMAND_LIST_TYPE type = cmd->_allocator._type;
+    const VkAccessFlags accesses = crgpuvulkan___list_accesses(type);
+    for (uint32_t i = 0; i < buffer_barrier_count; i++) {
+        vk_buffer_barriers[i].srcAccessMask &= accesses;
+        vk_buffer_barriers[i].dstAccessMask &= accesses;
+    }
+    for (uint32_t i = 0; i < image_barrier_count; i++) {
+        vk_image_barriers[i].srcAccessMask &= accesses;
+        vk_image_barriers[i].dstAccessMask &= accesses;
+    }
+    src_stage &= crgpuvulkan___list_stages(type);
+    dst_stage &= crgpuvulkan___list_stages(type);
     if (!src_stage) src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     if (!dst_stage) dst_stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
 

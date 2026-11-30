@@ -269,7 +269,8 @@ CR_RESULT crgpu_heap_create(
     VkMemoryPropertyFlags memoryProperties = 0;
     const uint32_t memoryTypeIndex = crgpuvulkan___memory_type_for_kind(
         device->_physical_device_vk, typeBits, desc->memory_kind, &memoryProperties);
-    if (memoryTypeIndex == UINT32_MAX) return CR_RESULT_API_SPECIFIC_FAILURE;
+    if (memoryTypeIndex == UINT32_MAX || !crgpuvulkan___allocation_fits(device, desc->size))
+        return CR_RESULT_API_SPECIFIC_FAILURE;
 
     // Every buffer is created with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
     // (see crgpuvulkan___buffer_create_info), which needs its memory
@@ -404,6 +405,8 @@ CR_RESULT crgpu_heap_get_image_placement_requirements(
     VkDevice vk_device = heap->_device._logical_device_vk;
     VkImageCreateInfo info;
     crgpuvulkan___image_create_info(desc, &info);
+    const CR_RESULT limits_sr = crgpuvulkan___check_image_limits(heap->_device._physical_device_vk, &info);
+    if (limits_sr != CR_SUCCESS) return limits_sr;
     VkImage image = VK_NULL_HANDLE;
     if (vkCreateImage(vk_device, &info, NULL, &image) != VK_SUCCESS)
         return CR_RESULT_API_SPECIFIC_FAILURE;
@@ -508,6 +511,8 @@ CR_RESULT crgpu_image_create_placed(
     VkDevice vk_device = heap->_device._logical_device_vk;
     VkImageCreateInfo info;
     crgpuvulkan___image_create_info(desc, &info);
+    sr = crgpuvulkan___check_image_limits(heap->_device._physical_device_vk, &info);
+    if (sr != CR_SUCCESS) return sr;
     VkImage vk_image = VK_NULL_HANDLE;
     if (vkCreateImage(vk_device, &info, NULL, &vk_image) != VK_SUCCESS)
         return CR_RESULT_API_SPECIFIC_FAILURE;

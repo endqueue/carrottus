@@ -15,6 +15,14 @@ deadlock:loop_lock
 # reads "<null>" in libspa-support.so, so the entry names the module, whose
 # locks are all PipeWire's.
 deadlock:libspa-support.so
+# The same pair on PipeWire 1.4, whose thread-loop lock is taken in
+# libpipewire itself (do_lock, in libpipewire-0.3.so), not in
+# libspa-support: snd_pcm_sw_params_current (inside alsa_open) under it,
+# and it under alsa-lib's PCM lock in snd_pcm_drop. The module, as above,
+# whose locks are all PipeWire's. Seen 2026-11-30 on Fedora 43
+# (NatesFedoraDesktop), PipeWire 1.4.11, alsa-lib 1.2.16.1, GCC 15's
+# runtime.
+deadlock:libpipewire-0.3.so
 
 # ALSA's ioplug ring buffer, under the pipewire PCM plugin: the buffer is
 # alsa-lib's own (malloc'd by snd_pcm_mmap inside snd_pcm_hw_params, the

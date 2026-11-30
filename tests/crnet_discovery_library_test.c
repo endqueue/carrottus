@@ -150,11 +150,15 @@ static crnet_instance make_instance(void) {
 	return instance;
 }
 
+/* The type this test advertises, its own: crnet_test's and
+ * cr_noalloc_tests' _crnetnobody._udp is one nobody may advertise, and a
+ * second ctest of another tree (one whose build adds carrottus) running
+ * at the same time on the machine is outside this tree's RESOURCE_LOCK. */
 static crnet_service_browser_desc browser_desc(void) {
 	crnet_service_browser_desc desc;
 	memset(&desc, 0, sizeof(desc));
 	desc.base.type      = CR_STRUCT_TYPE_NET_SERVICE_BROWSER_DESC;
-	desc.type           = "_crnetnobody._udp";
+	desc.type           = "_crnetlibrary._udp";
 	desc.scope          = CRNET_DISCOVERY_SCOPE_ALL_INTERFACES;
 	desc.event_capacity = 8;
 	return desc;
@@ -165,7 +169,7 @@ static crnet_service_resolver_desc resolver_desc(void) {
 	memset(&desc, 0, sizeof(desc));
 	desc.base.type      = CR_STRUCT_TYPE_NET_SERVICE_RESOLVER_DESC;
 	desc.name           = "crnettest-library";
-	desc.type           = "_crnetnobody._udp";
+	desc.type           = "_crnetlibrary._udp";
 	desc.family         = CRNET_ADDRESS_FAMILY_ANY;
 	desc.event_capacity = 8;
 	return desc;
@@ -176,7 +180,7 @@ static crnet_service_advert_desc advert_desc(void) {
 	memset(&desc, 0, sizeof(desc));
 	desc.base.type = CR_STRUCT_TYPE_NET_SERVICE_ADVERT_DESC;
 	desc.name      = "crnettest-library";
-	desc.type      = "_crnetnobody._udp";
+	desc.type      = "_crnetlibrary._udp";
 	desc.port      = 9;
 	desc.scope     = CRNET_DISCOVERY_SCOPE_ALL_INTERFACES;
 	return desc;
@@ -217,7 +221,7 @@ static void case_pinned(bool at_start) {
 	DNS_SERVICE_BROWSE_REQUEST request;
 	memset(&request, 0, sizeof(request));
 	request.Version         = DNS_QUERY_REQUEST_VERSION1;
-	request.QueryName       = L"_crnetnobody._udp.local";
+	request.QueryName       = L"_crnetlibrary._udp.local";
 	request.pBrowseCallback = pinned_browsed;
 	check(browse(&request, &handle) == DNS_REQUEST_PENDING, "a browse begun");
 	check(cancel(&handle) == ERROR_SUCCESS && WaitForSingleObject(g_cancelled, 5000) == WAIT_OBJECT_0, "cancelled, its last callback come");

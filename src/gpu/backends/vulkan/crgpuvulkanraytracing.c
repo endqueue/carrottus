@@ -249,7 +249,7 @@ static CR_RESULT crgpuvulkan___rq_create(
         VkMemoryPropertyFlags flags = 0;
         const uint32_t type = crgpuvulkan___memory_type_for_kind(
             device->_physical_device_vk, requirements.memoryTypeBits, CRGPU_MEMORY_KIND_DEVICE, &flags);
-        if (type == UINT32_MAX) {
+        if (type == UINT32_MAX || !crgpuvulkan___allocation_fits(device, requirements.size)) {
             crgpuvulkan___rq_release(structure);
             return CR_RESULT_API_SPECIFIC_FAILURE;
         }

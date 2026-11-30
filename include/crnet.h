@@ -3552,9 +3552,9 @@ CR_RESULT crnet_http_transfer_start(
  * A start that returned CR_RESULT_NET_TIMED_OUT is carried on first, out of
  * this call's limit: until the request is out, no body is taken and this
  * returns CR_RESULT_NET_TIMED_OUT (nothing taken; send again). A failure of
- * the start - the network failures under @ref crnet_stack "HTTP and
- * WebSocket", CR_RESULT_NET_HTTP_FAILED - comes from here, and ends the
- * transfer.
+ * the start - the network failures under
+ * @ref crnet_stack "HTTP and WebSocket", CR_RESULT_NET_HTTP_FAILED - comes
+ * from here, and ends the transfer.
  *
  * @param[in]  transfer   The transfer, started and with a body to send.
  * @param[in]  data       The bytes to send.
@@ -3579,8 +3579,8 @@ CR_RESULT crnet_http_transfer_start(
  *         isn't out yet); the transfer is as it was and send may be tried
  *         again.
  * @return Otherwise CR_RESULT_NET_SEND_FAILED, CR_RESULT_NET_HTTP_FAILED
- *         or one of the network failures under @ref crnet_stack "HTTP and
- *         WebSocket".
+ *         or one of the network failures under
+ *         @ref crnet_stack "HTTP and WebSocket".
  */
 CR_RESULT crnet_http_transfer_send(
     crnet_http_transfer transfer,
@@ -4015,10 +4015,10 @@ CR_RESULT crnet_websocket_connect(
  * crnet_websocket_abort() may overlap it.
  *
  * @param[in]  socket          The socket whose opening is under way.
- * @param[in]  timeout_ms      The longest to wait (@ref crnet_time "Time
- *                             limits"); CRNET_NO_WAIT only looks (and on
- *                             libcurl makes the one pass that costs no
- *                             waiting).
+ * @param[in]  timeout_ms      The longest to wait
+ *                             (@ref crnet_time "Time limits");
+ *                             CRNET_NO_WAIT only looks (and on libcurl
+ *                             makes the one pass that costs no waiting).
  * @param[out] out_http_status As connect's: 101 on success; with
  *                             CR_RESULT_NET_WS_UPGRADE_REFUSED what the
  *                             server answered instead; 0 where no answer

@@ -121,7 +121,7 @@ static void crgpu_d3d12_resource_barrier(
     crgpu_command_list_d3d12 *cmd,
     crgpu_image_d3d12 *image,
     CRGPU_IMAGE_LAYOUT new_layout) {
-	D3D12_RESOURCE_STATES stateAfter = crgpu_d3d12_image_layout_state(image, new_layout);
+	D3D12_RESOURCE_STATES stateAfter = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12_image_layout_state(image, new_layout));
 	// Already there and staying: for the storage state that is the ordering
 	// barrier, for any other state it is nothing.
 	const bool is_storage_state = stateAfter == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -225,7 +225,7 @@ void crgpu_command_list_image_barrier_subresource(
 	if (CR_STALE(image, "crgpu_command_list_image_barrier_subresource", "image"))
 		return;
 
-	const D3D12_RESOURCE_STATES stateAfter = crgpu_d3d12_image_layout_state(image, new_layout);
+	const D3D12_RESOURCE_STATES stateAfter = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12_image_layout_state(image, new_layout));
 	const UINT mipLevels                   = image->_desc.mip_levels;
 	const UINT arraySize                   = image->_desc.array_layers;
 

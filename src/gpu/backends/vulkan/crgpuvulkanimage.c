@@ -145,6 +145,31 @@ void crgpuvulkan___image_create_info(
     out_info->extent.depth = desc->depth;
 }
 
+CR_RESULT crgpuvulkan___check_image_limits(
+    VkPhysicalDevice physical_device,
+    const VkImageCreateInfo *info) {
+    VkImageFormatProperties limits;
+    const VkResult vr = vkGetPhysicalDeviceImageFormatProperties(
+        physical_device, info->format, info->imageType, info->tiling, info->usage, info->flags, &limits);
+    if (vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY) return CR_RESULT_OUT_OF_MEMORY;
+    // VK_ERROR_FORMAT_NOT_SUPPORTED: no image of this format, type, tiling
+    // and usage at all.
+    if (vr != VK_SUCCESS) return CR_RESULT_API_SPECIFIC_FAILURE;
+    if (info->extent.width > limits.maxExtent.width || info->extent.height > limits.maxExtent.height ||
+        info->extent.depth > limits.maxExtent.depth || info->mipLevels > limits.maxMipLevels ||
+        info->arrayLayers > limits.maxArrayLayers || !(limits.sampleCounts & info->samples))
+        return CR_RESULT_API_SPECIFIC_FAILURE;
+    return CR_SUCCESS;
+}
+
+// The usages a VkImageView can be made for (VUID-VkImageViewCreateInfo-
+// image-04441). An image with none of them, one only copied, has no
+// VkImageView.
+static const VkImageUsageFlags crgpuvulkan___view_usages =
+    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+
 #if __cplusplus
 extern "C" {
 #endif
@@ -181,6 +206,9 @@ CR_RESULT crgpu_image_create(
     VkImageCreateInfo imageInfo;
     crgpuvulkan___image_create_info(&result._desc, &imageInfo);
 
+    const CR_RESULT limitsResult = crgpuvulkan___check_image_limits(vk_physical_device, &imageInfo);
+    if (limitsResult != CR_SUCCESS) return limitsResult;
+
     if (vkCreateImage(vk_device, &imageInfo, NULL, &result._image_vk) != VK_SUCCESS) {
         //throw std::runtime_error("Failed to create vulkan image!");
         return CR_RESULT_API_SPECIFIC_FAILURE;
@@ -210,6 +238,10 @@ CR_RESULT crgpu_image_create(
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         }
 
+        if (!crgpuvulkan___allocation_fits(device, memRequirements.size)) {
+            vkDestroyImage(vk_device, result._image_vk, NULL);
+            return CR_RESULT_API_SPECIFIC_FAILURE;
+        }
         VkMemoryAllocateInfo allocInfo = {0};
         allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         allocInfo.allocationSize = memRequirements.size;
@@ -351,7 +383,16 @@ CR_RESULT crgpu_image_view_create(
     viewInfo.subresourceRange.baseArrayLayer = desc->subresource_range.base_array_layer;
     viewInfo.subresourceRange.layerCount = desc->subresource_range.array_layer_count;
 
-    if (vkCreateImageView(
+    // A view of an image made for none of the usages a VkImageView serves
+    // (only copied) still names its range, for the barriers that take a
+    // view, as on D3D12 and Metal; Vulkan has no view object of such an
+    // image, so it keeps VK_NULL_HANDLE, which nothing that may be handed
+    // such a view reads (binding it as a resource or an attachment needs
+    // the usage the image lacks).
+    VkImageUsageFlags imageUsage = 0;
+    crgpuvulkan___image_usage_flags_internal(image->_desc.usage, &imageUsage);
+    if ((imageUsage & crgpuvulkan___view_usages) &&
+        vkCreateImageView(
             image->_device._logical_device_vk,
             &viewInfo, NULL,
             &result._image_view_vk) != VK_SUCCESS) {

@@ -3,7 +3,10 @@
 // (CRGPU_FORMAT_CAPABILITY_SAMPLED), its four components stored as raw
 // bits at 16 * (4 y + x) bytes.
 
-[[vk::binding(0, 0)]] Texture2D<uint4> tex : register(t0, space0);
+// Its format left unknown: Slang would name rgba32ui, and a load
+// through a view of any narrower integer format is then undefined
+// (Vulkan's image format validation).
+[[vk::binding(0, 0)]] [format("unknown")] Texture2D<uint4> tex : register(t0, space0);
 [[vk::binding(1, 0)]] RWByteAddressBuffer dst : register(u1, space0);
 
 [shader("compute")]

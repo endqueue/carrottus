@@ -98,7 +98,10 @@ VkCommandBuffer crgpu_get_vk_command_buffer(crgpu_command_list cmd);
  *
  * @param[in] view The Carrottus GPU image view.
  *
- * @return Its VkImageView, or VK_NULL_HANDLE if @p view is NULL.
+ * @return Its VkImageView, or VK_NULL_HANDLE if @p view is NULL or is a
+ *         view of an image created with none of the usages a VkImageView
+ *         can be made for (one only copied), which Vulkan has no view
+ *         object of.
  */
 VkImageView crgpu_get_vk_image_view(crgpu_image_view view);
 

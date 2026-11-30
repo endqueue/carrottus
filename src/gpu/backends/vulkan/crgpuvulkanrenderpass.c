@@ -76,8 +76,11 @@ static VkPipelineStageFlags layout_to_stage(VkImageLayout layout) {
 	// or the late ones when a shader writes depth or discards.
 	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
 		return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	// Sampled by a shader of any stage (crgpu.h), compute's too: a barrier
+	// into it that waited at the fragment shader alone left a dispatch
+	// after it unordered against the transition.
 	case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-		return VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
 	case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
 	case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
 		return VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -126,7 +129,7 @@ static VkFilter cr_filter_to_vk(CRGPU_FILTER filter) {
 // ---------------------------------------------------------------------------
 
 static void crgpuvulkan___cmd_image_barrier_raw(
-    VkCommandBuffer cmd_buf,
+    crgpu_command_list cmd,
     VkImage image,
     VkImageLayout old_layout,
     VkImageLayout new_layout,
@@ -139,8 +142,11 @@ static void crgpuvulkan___cmd_image_barrier_raw(
 	barrier.dstQueueFamilyIndex  = VK_QUEUE_FAMILY_IGNORED;
 	barrier.image                = image;
 	barrier.subresourceRange     = range;
-	barrier.srcAccessMask        = layout_to_access(old_layout);
-	barrier.dstAccessMask        = layout_to_access(new_layout);
+	// Only what the list's queue runs (crgpuvulkan.h), as
+	// crgpu_command_list_pipeline_barrier.
+	const CRGPU_COMMAND_LIST_TYPE type = cmd->_allocator._type;
+	barrier.srcAccessMask        = layout_to_access(old_layout) & crgpuvulkan___list_accesses(type);
+	barrier.dstAccessMask        = layout_to_access(new_layout) & crgpuvulkan___list_accesses(type);
 
 	// Out of UNDEFINED or PRESENT_SRC there is nothing to make visible, but
 	// the layout transition is a write and still has to wait for what last
@@ -153,11 +159,17 @@ static void crgpuvulkan___cmd_image_barrier_raw(
 	const VkPipelineStageFlags dst_stage = layout_to_stage(new_layout);
 	if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED || old_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
 		src_stage = dst_stage;
+	src_stage &= crgpuvulkan___list_stages(type);
+	VkPipelineStageFlags dst_on_list = dst_stage & crgpuvulkan___list_stages(type);
+	if (!src_stage)
+		src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+	if (!dst_on_list)
+		dst_on_list = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
 
 	vkCmdPipelineBarrier(
-	    cmd_buf,
+	    cmd->_command_buffer_vk,
 	    src_stage,                   // srcStageMask
-	    dst_stage,                   // dstStageMask
+	    dst_on_list,                 // dstStageMask
 	    0,                           // dependencyFlags
 	    0, NULL,                     // memory barriers
 	    0, NULL,                     // buffer barriers
@@ -196,7 +208,7 @@ void crgpu_command_list_image_barrier(
 	range.baseArrayLayer          = 0;
 	range.layerCount              = VK_REMAINING_ARRAY_LAYERS;
 
-	crgpuvulkan___cmd_image_barrier_raw(cmd->_command_buffer_vk, image->_image_vk, vk_old, vk_new, range);
+	crgpuvulkan___cmd_image_barrier_raw(cmd, image->_image_vk, vk_old, vk_new, range);
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +242,7 @@ void crgpu_command_list_image_barrier_view(
 	range.layerCount              = VK_REMAINING_ARRAY_LAYERS;
 
 	// Pull the raw VkImage out of the parent image stored in the view struct.
-	crgpuvulkan___cmd_image_barrier_raw(cmd->_command_buffer_vk, view->_desc.parent_image->_image_vk, vk_old, vk_new, range);
+	crgpuvulkan___cmd_image_barrier_raw(cmd, view->_desc.parent_image->_image_vk, vk_old, vk_new, range);
 }
 
 // ---------------------------------------------------------------------------
@@ -260,7 +272,7 @@ void crgpu_command_list_image_barrier_subresource(
 	vk_range.baseArrayLayer          = (uint32_t)range->base_array_layer;
 	vk_range.layerCount              = (uint32_t)range->array_layer_count;
 
-	crgpuvulkan___cmd_image_barrier_raw(cmd->_command_buffer_vk, image->_image_vk, vk_old, vk_new, vk_range);
+	crgpuvulkan___cmd_image_barrier_raw(cmd, image->_image_vk, vk_old, vk_new, vk_range);
 }
 
 // ---------------------------------------------------------------------------

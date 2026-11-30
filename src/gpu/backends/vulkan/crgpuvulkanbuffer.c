@@ -221,7 +221,7 @@ CR_RESULT crgpu_buffer_create(
         const uint32_t memoryTypeIndex = crgpuvulkan___memory_type_for_kind(
             vk_physical_device, memRequirements.memoryTypeBits,
             desc->memory_kind, &result._memory_properties_vk);
-        if (memoryTypeIndex == UINT32_MAX) {
+        if (memoryTypeIndex == UINT32_MAX || !crgpuvulkan___allocation_fits(device, memRequirements.size)) {
             vkDestroyBuffer(vk_device, result._buffer_vk, NULL);
             return CR_RESULT_API_SPECIFIC_FAILURE;
         }

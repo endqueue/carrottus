@@ -3008,12 +3008,13 @@ static void caps_dispatch(caps_run *r, caps_image *image, CRGPU_IMAGE_LAYOUT lay
 
 // What the image holds where the test knows it: the left two columns and
 // the right two, as raw bits of the class's type; or, for a depth format,
-// one depth everywhere.
+// the depth of the left two columns and of the right two (the depth test's
+// one depth, or what a storage write left).
 typedef struct caps_content {
 	bool known;
 	uint32_t left[4], right[4];
 	bool depth_known;
-	float depth;
+	float depth_left, depth_right;
 } caps_content;
 
 // Every texel read by Load (SAMPLED) and, where the content is known,
@@ -3033,7 +3034,7 @@ static void caps_check_load(caps_run *r, caps_image *image, caps_class c, const 
 		for (uint32_t t = 0; t < 16; ++t) {
 			float d;
 			memcpy(&d, out + t * 16, sizeof(d));
-			wrong += fabsf(d - content->depth) > 1e-3f;
+			wrong += fabsf(d - ((t % 4) < 2 ? content->depth_left : content->depth_right)) > 1e-3f;
 		}
 		if (wrong)
 			fprintf(stderr, "  %s: %u depths loaded wrong\n", name, wrong);
@@ -3227,6 +3228,13 @@ static void caps_store(caps_run *r, caps_image *image, caps_class c, caps_conten
 	content->known = true;
 	memcpy(content->left, push, 16);
 	memcpy(content->right, push + 4, 16);
+	// A depth format the adapter can store into: its depth is now V's
+	// first component on the left and K's on the right, not what the
+	// depth test left.
+	if (content->depth_known) {
+		memcpy(&content->depth_left, push, sizeof(float));
+		memcpy(&content->depth_right, push + 4, sizeof(float));
+	}
 }
 
 // Stage STORAGE_READ: every texel read through the storage binding (and
@@ -3271,9 +3279,10 @@ static void caps_filter(caps_run *r, caps_image *image, const char *name, const 
 	float got[4];
 	memcpy(got, out, sizeof(got));
 	if (content->depth_known) {
-		if (fabsf(got[0] - content->depth) > 1e-3f)
-			fprintf(stderr, "  %s: filtered depth %f, expected %f\n", name, got[0], content->depth);
-		CHECK(fabsf(got[0] - content->depth) <= 1e-3f);
+		const float want = (content->depth_left + content->depth_right) * 0.5f;
+		if (fabsf(got[0] - want) > 1e-3f)
+			fprintf(stderr, "  %s: filtered depth %f, expected %f\n", name, got[0], want);
+		CHECK(fabsf(got[0] - want) <= 1e-3f);
 		++r->compared;
 		return;
 	}
@@ -3372,7 +3381,8 @@ static void caps_depth(caps_run *r, caps_image *image, CRGPU_FORMAT format, cons
 			crgpu_buffer_unmap(readback);
 		}
 		content->depth_known = true;
-		content->depth       = 0.5f;
+		content->depth_left  = 0.5f;
+		content->depth_right = 0.5f;
 	}
 	crgpu_buffer_destroy(readback);
 	crgpu_image_view_destroy(color.view);
@@ -4830,6 +4840,9 @@ static void test_block_copy_rules(
 		c.width               = bw;
 		c.height              = bh;
 		c.depth               = 1;
+		// Past the tight copy's bytes (one layer's step, aligned): no
+		// barrier orders two copies into one buffer.
+		c.buffer_offset       = step0;
 		const CR_RESULT three = crgpu_command_list_copy_image_to_buffer(r->cmd, image, taken, &c);
 		CHECK(three == (pitch2 % oa == 0 ? CR_SUCCESS : CR_RESULT_DESC_INVALID_PARAMETERS));
 #if CRGPU_COMPILE_D3D12_API
@@ -5108,15 +5121,18 @@ static void rows_case(rows_run *r, rows_image *image, crgpu_image_buffer_copy_de
 	crgpu_buffer out_case      = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, case_size, NULL);
 	crgpu_buffer out_plain     = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, lp.end, NULL);
 	if (first_buffer && second_buffer && sentinel_up && out_case && out_plain) {
-		// The sentinel into the buffer the copy out writes, on its own.
+		// The sentinel into the buffer the copy out writes, and the image's
+		// first bytes, in a submission of their own: no barrier orders two
+		// copies into one resource (crgpu_command_list_pipeline_barrier()),
+		// and the case's copy overwrites part of what the plain one wrote.
 		block_run run = {r->device, r->queue, r->allocator, r->cmd, 0, 0, 0};
 		block_begin(&run);
 		crgpu_command_list_copy_buffer(r->cmd, sentinel_up, out_case, 0, 0, case_size);
+		rows_to(r, image, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		CHECK(crgpu_command_list_copy_buffer_to_image(r->cmd, first_buffer, image->image, &plain) == CR_SUCCESS);
 		block_submit(&run);
 
 		block_begin(&run);
-		rows_to(r, image, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
-		CHECK(crgpu_command_list_copy_buffer_to_image(r->cmd, first_buffer, image->image, &plain) == CR_SUCCESS);
 		const CR_RESULT up = crgpu_command_list_copy_buffer_to_image(r->cmd, second_buffer, image->image, &c);
 		rows_to(r, image, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
 		caps_buffer_barrier(r->cmd, out_case, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);

@@ -453,6 +453,15 @@ static CR_RESULT crgpuvulkan___read_adapter_facts(
 
     vkGetPhysicalDeviceProperties(physicalDevice, &adapter->_properties_vk);
     const VkPhysicalDeviceProperties *props = &adapter->_properties_vk;
+    {
+        VkPhysicalDeviceMaintenance3Properties maintenance3 = {0};
+        maintenance3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+        VkPhysicalDeviceProperties2 maintenance3Properties2 = {0};
+        maintenance3Properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        maintenance3Properties2.pNext = &maintenance3;
+        vkGetPhysicalDeviceProperties2(physicalDevice, &maintenance3Properties2);
+        adapter->_max_memory_allocation_size_vk = maintenance3.maxMemoryAllocationSize;
+    }
     // What Carrottus GPU itself relies on (dynamicRendering, synchronization2,
     // timelineSemaphore, bufferDeviceAddress) is required by Vulkan 1.3;
     // shaderDrawParameters, below, by Carrottus GPU.
@@ -1221,6 +1230,7 @@ CR_RESULT crgpu_device_create(
     device->_physical_device_vk         = adapter->_physical_device_vk;
     device->_features                   = desc->required_features;
     device->_properties_vk              = adapter->_properties_vk;
+    device->_max_memory_allocation_size_vk = adapter->_max_memory_allocation_size_vk;
     device->_graphics_queue_family_index = adapter->_family_direct;
 
     device->_shared = CR_NEW_ZEROED(allocator, crgpu_device_shared_vulkan);

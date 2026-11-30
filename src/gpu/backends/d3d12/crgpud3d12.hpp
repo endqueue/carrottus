@@ -425,6 +425,20 @@ typedef struct crgpu_command_list_t {
 	eq::array<D3D12_GPU_VIRTUAL_ADDRESS> _scratch_addresses;
 } crgpu_command_list_d3d12;
 
+// [state] as a barrier recorded on [cmd] may name it. A compute list takes
+// no state only the pixel shader reads (D3D12's table of the states each
+// command list type supports): a shader resource there is
+// NON_PIXEL_SHADER_RESOURCE alone, which is all a compute list's work can
+// read it as. Every state a barrier names goes through it, the tracked
+// state an image keeps included, so a before state recorded on a compute
+// list is one the list could name. Not verified yet (card X64): written on
+// Fedora, not compiled.
+inline D3D12_RESOURCE_STATES crgpu_d3d12___state_on_list(const crgpu_command_list_d3d12 *cmd, D3D12_RESOURCE_STATES state) {
+	if (cmd->_allocator->_type == CRGPU_COMMAND_LIST_TYPE_COMPUTE && (state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))
+		return (state & ~D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	return state;
+}
+
 typedef struct crgpu_timestamp_set_t {
 	cr_object_head head;
 	Microsoft::WRL::ComPtr<ID3D12QueryHeap> _d3d_query_heap;

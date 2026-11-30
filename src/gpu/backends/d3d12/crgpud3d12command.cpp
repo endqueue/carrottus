@@ -694,8 +694,8 @@ void crgpu_command_list_pipeline_barrier(
 
 	for (uint32_t i = 0; i < buffer_barrier_count; i++) {
 		const crgpu_buffer_barrier &b = buffer_barriers[i];
-		D3D12_RESOURCE_STATES before = crgpu_d3d12___resource_state(b.state_before);
-		D3D12_RESOURCE_STATES after = crgpu_d3d12___resource_state(b.state_after);
+		D3D12_RESOURCE_STATES before = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12___resource_state(b.state_before));
+		D3D12_RESOURCE_STATES after = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12___resource_state(b.state_after));
 		// Two states that are both D3D12's UNORDERED_ACCESS (storage, a
 		// build's scratch, a size write's destination), the same or not,
 		// order the writes before against the accesses after, which Vulkan
@@ -720,8 +720,8 @@ void crgpu_command_list_pipeline_barrier(
 			(void)barriers.push(CD3DX12_RESOURCE_BARRIER::UAV(b.image->_d3d_resource.Get()));
 			continue;
 		}
-		D3D12_RESOURCE_STATES before = crgpu_d3d12___resource_state(b.state_before);
-		D3D12_RESOURCE_STATES after = crgpu_d3d12___resource_state(b.state_after);
+		D3D12_RESOURCE_STATES before = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12___resource_state(b.state_before));
+		D3D12_RESOURCE_STATES after = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12___resource_state(b.state_after));
 		if (before == after)
 			continue;
 		(void)barriers.push(CD3DX12_RESOURCE_BARRIER::Transition(

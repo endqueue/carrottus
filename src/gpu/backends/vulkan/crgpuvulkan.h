@@ -45,6 +45,9 @@ typedef struct crgpu_adapter_t {
     // Read when the instance was made and never changed.
     crgpu___adapter_facts _facts;
     VkPhysicalDeviceProperties _properties_vk;
+    // VkPhysicalDeviceMaintenance3Properties::maxMemoryAllocationSize: the
+    // most one vkAllocateMemory may ask for.
+    VkDeviceSize _max_memory_allocation_size_vk;
     // The queue family each kind of queue is made from, by the rule in
     // crgpu.h (crgpu_device_desc::direct_queue_count): direct from the
     // first family with graphics; compute from the first with compute and
@@ -129,6 +132,8 @@ typedef struct crgpu_device_t {
     bool _swapchain_maintenance1;
     // The adapter's, copied for the limits the backend reads.
     VkPhysicalDeviceProperties _properties_vk;
+    // The adapter's _max_memory_allocation_size_vk.
+    VkDeviceSize _max_memory_allocation_size_vk;
     // The family direct queues are made from (the adapter's _family_direct).
     uint32_t _graphics_queue_family_index;
 
@@ -566,6 +571,63 @@ CR_RESULT crgpuvulkan___check_image_desc(
 void crgpuvulkan___image_create_info(
     const crgpu_image_desc *desc,
     VkImageCreateInfo *out_info);
+// Whether [physical_device] can make an image of [info]: Vulkan's limits
+// for its format, type, tiling, usage and flags
+// (vkGetPhysicalDeviceImageFormatProperties), which an image must be
+// within before vkCreateImage sees it; Vulkan promises no refusal of one
+// past them. CR_RESULT_API_SPECIFIC_FAILURE when it can't (crgpu.h's
+// "may still fail on Vulkan for a format that allows less"),
+// CR_RESULT_OUT_OF_MEMORY when the query ran out. Every path to
+// vkCreateImage of a caller's image calls it first.
+CR_RESULT crgpuvulkan___check_image_limits(
+    VkPhysicalDevice physical_device,
+    const VkImageCreateInfo *info);
+
+// The pipeline stages and accesses a queue of [type]'s family runs
+// (Vulkan's table of supported pipeline stages): a barrier recorded on a
+// compute list names compute, indirect, transfer and build stages only,
+// and one on a copy list transfer stages only. A list of either type
+// records no graphics work for a graphics stage to order, so what the
+// mask removes orders nothing on that list. Every barrier recorded on a
+// list goes through these.
+static inline VkPipelineStageFlags crgpuvulkan___list_stages(CRGPU_COMMAND_LIST_TYPE type) {
+    const VkPipelineStageFlags any = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT |
+                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT |
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT;
+    switch (type) {
+    case CRGPU_COMMAND_LIST_TYPE_COMPUTE:
+        return any | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+               VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    case CRGPU_COMMAND_LIST_TYPE_COPY:
+        return any;
+    default:
+        return ~(VkPipelineStageFlags) 0;
+    }
+}
+static inline VkAccessFlags crgpuvulkan___list_accesses(CRGPU_COMMAND_LIST_TYPE type) {
+    const VkAccessFlags any = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT |
+                              VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    switch (type) {
+    case CRGPU_COMMAND_LIST_TYPE_COMPUTE:
+        return any | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+               VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+               VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    case CRGPU_COMMAND_LIST_TYPE_COPY:
+        return any;
+    default:
+        return ~(VkAccessFlags) 0;
+    }
+}
+
+// Whether one vkAllocateMemory of [size] bytes is within the device's
+// maxMemoryAllocationSize. Vulkan promises no refusal of an allocation past
+// it (the validation layer reports one, and a driver may make it), so
+// every vkAllocateMemory of a size the caller chose is checked first and
+// refused with CR_RESULT_API_SPECIFIC_FAILURE, as crgpu.h's "the device
+// having no room" failure.
+static inline bool crgpuvulkan___allocation_fits(const crgpu_device_vulkan *device, VkDeviceSize size) {
+    return size <= device->_max_memory_allocation_size_vk;
+}
 
 // Defined in crgpuvulkanraytracing.c: the memory types an acceleration
 // structure's buffer of [size] bytes can be bound to, and, where
