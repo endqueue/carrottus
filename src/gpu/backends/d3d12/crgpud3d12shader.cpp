@@ -260,8 +260,8 @@ static HRESULT crgpu_d3d12_build_root_signature(
 		// Descriptor sets occupy space0..space(set_count-1) (RegisterSpace = s
 		// above), so a hardcoded space1 only avoided collision when a
 		// pipeline used exactly one descriptor set -- with two or more (the
-		// first real case: CrGPUMeshShaders' mesh-data set=0 + globals
-		// set=1), push constants at space1 collided directly with set 1's
+		// first real case: a mesh shader's data in set 0 and its globals
+		// in set 1), push constants at space1 collided directly with set 1's
 		// own bindings. CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS is always at
 		// least one past the highest space any actual set can use, so it's
 		// collision-free regardless of set_count -- this has to match

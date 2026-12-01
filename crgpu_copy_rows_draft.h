@@ -163,7 +163,7 @@
  *     image, to the region's rows of blocks times the block's height:
  *     exactly the region's height, accepted; its row length comes from a
  *     pitch at least the tight row, accepted. crgpusamples'
- *     HelloTexture, CrGPUDynamicIndexing and CrGPUHeaps pass the image's
+ *     HelloTexture, DynamicIndexing and SmallResources pass the image's
  *     height and a pitch-derived row length for 2D copies of the whole
  *     image: accepted. crgpu_objects_test's block copies pass 0 or a
  *     taller image height for 2D copies of depth 1 (line 2956): accepted;

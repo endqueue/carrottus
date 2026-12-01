@@ -1746,7 +1746,7 @@ refused where the surface can't take it, with a query to choose by:
      submission, not GPU, time), Vulkan / D3D12:
      - a bottom level of a 12-triangle cube: built 115 / 183 us, 3,840
        bytes, 1,152 compacted (30%), scratch 2,688;
-     - the Dragon of CrGPUMeshShaders (201,972 triangles, 101,166
+     - the Dragon of MeshletRender (201,972 triangles, 101,166
        vertices): built 7.85 / 7.24 ms (25.7 / 27.9 Mtri/s), 14,150,784
        bytes, 5,932,928 compacted (42%), scratch 4,275,712; the compacting
        copy 662 / 188 us;
@@ -2063,7 +2063,7 @@ SDK 1.4.363.0 headers here), not compiled; D3D12 written, not compiled.
   create refused; Vulkan on the Iris Xe and A2000) and Fedora (Vulkan on
   ANV, NVK, RADV), each Vulkan driver's two booleans recorded here; Vulkan's
   ASTC path runs only for its refusals until a GPU that samples ASTC over
-  Vulkan is at hand. crgpusamples' `CrGPUDynamicIndexing` uploading its BC1
+  Vulkan is at hand. crgpusamples' `DynamicIndexing` uploading its BC1
   texture (Windows). The iOS simulator was not built this session.
 - **Found while building, not in the draft (for a card):** a
   `buffer_row_length` below `width`, or a `buffer_image_height` below

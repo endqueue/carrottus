@@ -220,7 +220,7 @@ GameInput and evdev builds were not run.
     is `CRGPU_EXT_RAY_FUNCTION_TABLES`, and tile shading and framebuffer
     fetch, if built (card S16), `CRGPU_EXT_TILE_SHADING` and
     `CRGPU_EXT_FRAMEBUFFER_FETCH`.
-  - `CRGPU_EXT_MESH_SHADING` (`CrGPUMeshShaders` sample) is a second, distinct
+  - `CRGPU_EXT_MESH_SHADING` (`MeshletRender` sample) is a second, distinct
     flavor of the same pattern: the macro itself is `1` on **every** backend — mesh
     shading has no structural per-backend gap the way bindless does — so the compile
     flag alone doesn't do the interesting work here. What still needs the full
@@ -1035,7 +1035,7 @@ which `../claude_made_decisions.md` (2026-10-29) takes as the validator's
 decays buffers to COMMON; clean on the A2000 and WARP). Every
 `crgpusamples` sample ran on the three D3D12 adapters (debug layer, and
 GPU-based validation) and both Vulkan devices (all three validation modes),
-clean; `CrGPUMeshShaders` exits 1 on the Iris Xe, which has no mesh
+clean; `MeshletRender` exits 1 on the Iris Xe, which has no mesh
 shading. The run found one thing here: on Windows `cr_system_allocate`
 handed a size no rounding can hold to `_aligned_malloc` and relied on the
 CRT to refuse it, which AddressSanitizer turns into an abort; the refusal
@@ -1871,7 +1871,7 @@ evening on the Mac (Known gaps below, `CRGPU_DEVICE_TODO.md`).
   draw nothing; the rest of Carrottus GPU is
   verified by running the `crgpusamples` samples.
 - No static/immutable sampler support. `crgpu_sampler` (added alongside
-  `CrGPUDynamicIndexing`) only covers the dynamic, descriptor-bound case — a real
+  `DynamicIndexing`) only covers the dynamic, descriptor-bound case — a real
   `VkSampler` written into a descriptor set on Vulkan, a heap-slot `CreateSampler` on
   D3D12, an argument-buffer `MTLSamplerState` on Metal. D3D12's *static* samplers
   (baked into the root signature at pipeline-creation time, zero descriptor-heap cost)

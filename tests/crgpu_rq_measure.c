@@ -6,8 +6,9 @@
  *   crgpu_rq_measure [--adapter N] [--dragon path/to/Dragon_LOD0.bin]
  *
  * - A bottom level's build and memory, before and after compaction: a
- *   12-triangle cube, and the Dragon mesh crgpusamples' CrGPUMeshShaders
- *   loads (its index and position buffer views), when its file is given.
+ *   12-triangle cube, and the Dragon meshlet file (Dragon_LOD0.bin, from
+ *   Microsoft's MeshletRender sample; its index and position buffer
+ *   views), when its file is given.
  * - A top level of 1, 1,000 and 100,000 instances of the cube: its build,
  *   an update (refit) of it, and its instances written on the CPU
  *   (crgpu_device_write_acceleration_structure_instances() into a mapped
@@ -568,7 +569,7 @@ static void measure_trace(gpu *g, crgpu_acceleration_structure bottom, const cha
 	crgpu_buffer_destroy(instances);
 }
 
-// ---- Dragon_LOD0.bin, as CrGPUMeshShaders reads it -------------------------
+// ---- Dragon_LOD0.bin, as Microsoft's Model.cpp reads it --------------------
 
 typedef struct dragon_header {
 	uint32_t prolog, version, mesh_count, accessor_count, buffer_view_count, buffer_size;

@@ -5460,9 +5460,20 @@ static void rows_case(rows_run *r, rows_image *image, crgpu_image_buffer_copy_de
 		CHECK(crgpu_command_list_copy_buffer_to_image(r->cmd, first_buffer, image->image, &plain) == CR_SUCCESS);
 		block_submit(&run);
 
+		// The case's copy in, and its barrier to TRANSFER_SRC, in a
+		// submission of their own before the copies out. In one list,
+		// Vulkan's synchronization validation reports a read after write on
+		// the copy out of a BC7 edge block alone (x 4, width 2, level 1 of
+		// 6 x 6) though the barrier covers every level and layer, and reports
+		// nothing for a region at x 0 of the same block: the layer's
+		// tracking of a block-format region at an offset, not a missing
+		// barrier. The barrier is still recorded and still orders them.
 		block_begin(&run);
 		const CR_RESULT up = crgpu_command_list_copy_buffer_to_image(r->cmd, second_buffer, image->image, &c);
 		rows_to(r, image, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		block_submit(&run);
+
+		block_begin(&run);
 		caps_buffer_barrier(r->cmd, out_case, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
 		const CR_RESULT down = crgpu_command_list_copy_image_to_buffer(r->cmd, image->image, out_case, &c);
 		CHECK(crgpu_command_list_copy_image_to_buffer(r->cmd, image->image, out_plain, &plain) == CR_SUCCESS);

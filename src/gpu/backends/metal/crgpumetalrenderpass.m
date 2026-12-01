@@ -623,8 +623,8 @@ void crgpu_command_list_pipeline_barrier(
 	// read/write the same resource (Write-After-Write, Write-After-Read,
 	// Read-After-Write) with no explicit call needed - this is what makes
 	// "compute writes a buffer, then a later render pass on the same command
-	// buffer reads it as an indirect-draw argument buffer" (see
-	// CrGPUExecuteIndirect) correct with zero code here.
+	// buffer reads it as an indirect-draw argument buffer" correct with zero
+	// code here.
 	//
 	// This does NOT cover a dependency spanning two different command
 	// buffers or queues, where automatic tracking can't reach - that case

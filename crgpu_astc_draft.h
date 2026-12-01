@@ -160,7 +160,7 @@
  * both copies with destroyed and null handles (cr_misuse_tests.c, 2512 and
  * 4396); regenerated, it expects their results. No CR_RESULT is marked
  * unused-result, so callers that ignore the copies' results (a caller's renderer,
- * crgpusamples' HelloTexture, CrGPUHeaps) compile unchanged. 4. Searched
+ * crgpusamples' HelloTexture, SmallResources) compile unchanged. 4. Searched
  * every test and sample: none creates a BC image, so the BC bit breaks no
  * test.
  *
@@ -244,7 +244,7 @@
  *     and BC4 and wrong for every other block format: Metal's bytes per
  *     row, D3D12's footprint row pitch and crgpu_image_get_buffer_copy_size()
  *     on Vulkan and Metal all come out wrong for a block format. Nothing
- *     has ever copied one: crgpusamples' CrGPUDynamicIndexing decodes its
+ *     has ever copied one: crgpusamples' DynamicIndexing decodes its
  *     BC1 texture on the CPU for that reason (its README).
  *  4. No adapter says whether it samples BC or ASTC: Vulkan's mobile
  *     drivers and Apple's iPhone GPUs lack BC, every desktop GPU but
@@ -378,7 +378,7 @@
  *    formats, chosen by them.
  *  - Carrottus on Android (card S47), whose GPUs take ASTC and mostly not
  *    BC: the bits are how a caller there knows.
- *  - crgpusamples: CrGPUDynamicIndexing's BC1 texture, uploaded as
+ *  - crgpusamples: DynamicIndexing's BC1 texture, uploaded as
  *    Microsoft's sample does.
  *
  * ---------------------------------------------------------------------------
@@ -641,7 +641,7 @@
  *  - The misuse harness: regenerated for crgpu_format_get_texel_block(),
  *    crgpu_image_get_buffer_copy_row_pitch_alignment() and the copies'
  *    results.
- *  - crgpusamples' CrGPUDynamicIndexing uploads its BC1 texture as
+ *  - crgpusamples' DynamicIndexing uploads its BC1 texture as
  *    Microsoft's sample does and its CPU decoder goes, on D3D12 and Vulkan
  *    (it doesn't build on Metal, which has no bindless).
  *  - Sampling a block (that the GPU decodes what was copied) is a
@@ -1168,6 +1168,6 @@ CR_RESULT crgpu_image_get_buffer_copy_row_pitch_alignment(
  * CRGPU_DEVICE_TODO.md: a section for S48, each machine's run and each
  * Vulkan driver's two booleans, Vulkan's ASTC written and not run until a
  * GPU that samples it is at hand. crgpumetalformat.m's comment on what its
- * table holds. crgpusamples' README, CrGPUDynamicIndexing's decoder gone.
+ * table holds. crgpusamples' README, DynamicIndexing's decoder gone.
  * The workspace's DECISIONS.md card S48 moves to "Decided".
  */
