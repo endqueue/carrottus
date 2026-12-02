@@ -23,6 +23,9 @@ static MTLDataType crgpumetal___internal_descriptor_argument_data_type(CRGPU_DES
 	switch (type) {
 	case CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
 	case CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+	// A member as a uniform buffer's; the shader adds the bind's offset
+	// (card A3).
+	case CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
 		return MTLDataTypePointer;
 	case CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
 	case CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
@@ -179,13 +182,16 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 	if (desc->binding_count > CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET)
 		return CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_BINDINGS;
-	// An unknown type, or one the device has no feature for, the same way
-	// on every backend, before anything is made.
-	for (uint32_t i = 0; i < desc->binding_count; ++i) {
-		const CR_RESULT type_sr = crgpu___internal_check_descriptor_type(desc->bindings[i].descriptor_type, ((crgpu_device_metal *)device)->_features);
-		if (type_sr != CR_SUCCESS)
-			return type_sr;
-	}
+	// Every binding's type (an unknown one, or one the device has no
+	// feature for) and, for a dynamic uniform buffer, count; then the
+	// dynamic ones against the adapter's most (card A3). The same way on
+	// every backend, before anything is made.
+	crgpu___dynamic_layout dynamic;
+	const CR_RESULT bindings_sr = crgpu___internal_check_layout_bindings(
+	    desc, ((crgpu_device_metal *)device)->_features,
+	    ((crgpu_device_metal *)device)->_adapter->_facts.properties.max_dynamic_uniform_buffers, &dynamic);
+	if (bindings_sr != CR_SUCCESS)
+		return bindings_sr;
 
 	CR_RESULT sr = CR_SUCCESS;
 
@@ -199,6 +205,7 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 	CR_BIRTH_IN(layout_metal, &device->_quarantine);
 	layout_metal->_parent_device = (crgpu_device_metal *)device;
 	layout_metal->_desc          = *desc;
+	layout_metal->_dynamic       = dynamic;
 
 	{
 		NSMutableArray<MTLArgumentDescriptor *> *argument_descs =
@@ -476,6 +483,7 @@ CR_RESULT crgpu_descriptor_set_create(
 		CR_BIRTH_IN(set_metal, &pool_metal->_parent_device->_quarantine);
 		set_metal->_parent_pool   = pool_metal;
 		set_metal->_layout      = layout_metal;
+		set_metal->_dynamic.layout = layout_metal->_dynamic;
 		set_metal->_argument_buffer_mtl =
 		    [pool_metal->_parent_device->_device_mtl newBufferWithLength:layout_metal->_argument_encoder_mtl.encodedLength
 		                                                          options:MTLResourceStorageModeShared];
@@ -544,6 +552,10 @@ void crgpu_device_update_descriptor_sets(
 	// top level (crgpu.h), checked the same way on every backend.
 	if (!crgpu___internal_check_acceleration_structure_writes(((crgpu_device_metal *)device)->_features, writes, write_count))
 		return;
+	// Dynamic uniform buffer writes (card A3), the same way on every backend.
+	if (!crgpu___internal_check_dynamic_writes(
+	        writes, write_count, ((crgpu_device_metal *)device)->_adapter->_facts.properties.uniform_buffer_offset_alignment))
+		return;
 
 	for (uint32_t i = 0; i < write_count; i++) {
 		const crgpu_write_descriptor_set *w = &writes[i];
@@ -563,8 +575,14 @@ void crgpu_device_update_descriptor_sets(
 		MTLResourceUsage tracked_usage     = MTLResourceUsageRead;
 		crgpu_acceleration_structure_metal *tracked_structure = NULL;
 
+		// A dynamic one's buffer and base offset, for the binds' checks
+		// (card A3); its member is written as a uniform buffer's.
+		if (w->descriptor_type == CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+			crgpu___internal_dynamic_record_write(&set_metal->_dynamic, w);
+
 		switch (w->descriptor_type) {
 		case CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+		case CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
 		case CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
 			if (!w->buffer_info || !w->buffer_info->buffer)
 				continue;
@@ -624,23 +642,14 @@ void crgpu_device_update_descriptor_sets(
 	}
 }
 
-void crgpu_command_list_bind_graphics_descriptor_sets(
+// Binds [sets] to the render encoder, checked by the caller: each set's
+// argument buffer to the stages that read it, and its resources resident.
+static void crgpumetal___bind_render_sets(
     crgpu_command_list cmd,
     crgpu_graphics_pipeline pipeline,
     uint32_t first_set,
     const crgpu_descriptor_set *sets,
     uint32_t set_count) {
-	if (!cmd || !pipeline || !sets || set_count == 0)
-		return;
-	if (CR_STALE(cmd, "crgpu_command_list_bind_graphics_descriptor_sets", "cmd"))
-		return;
-	if (CR_STALE(pipeline, "crgpu_command_list_bind_graphics_descriptor_sets", "pipeline"))
-		return;
-	if (set_count > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS)
-		return;
-	if (first_set > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS - set_count)
-		return;
-
 	crgpu_command_list_metal *cmd_metal = (crgpu_command_list_metal *)cmd;
 	if (!cmd_metal->_active_render_encoder)
 		return;
@@ -711,23 +720,12 @@ void crgpu_command_list_bind_graphics_descriptor_sets(
 	}
 }
 
-void crgpu_command_list_bind_compute_descriptor_sets(
+// The compute encoder's counterpart of crgpumetal___bind_render_sets.
+static void crgpumetal___bind_compute_sets(
     crgpu_command_list cmd,
-    crgpu_compute_pipeline pipeline,
     uint32_t first_set,
     const crgpu_descriptor_set *sets,
     uint32_t set_count) {
-	if (!cmd || !pipeline || !sets || set_count == 0)
-		return;
-	if (CR_STALE(cmd, "crgpu_command_list_bind_compute_descriptor_sets", "cmd"))
-		return;
-	if (CR_STALE(pipeline, "crgpu_command_list_bind_compute_descriptor_sets", "pipeline"))
-		return;
-	if (set_count > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS)
-		return;
-	if (first_set > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS - set_count)
-		return;
-
 	crgpu_command_list_metal *cmd_metal = (crgpu_command_list_metal *)cmd;
 	if (!cmd_metal->_active_compute_encoder)
 		return;
@@ -758,6 +756,167 @@ void crgpu_command_list_bind_compute_descriptor_sets(
 				crgpumetal___use_bottom_levels(cmd_metal->_active_compute_encoder, false, 0, set_metal->_tracked_structures[r]);
 		}
 	}
+}
+
+void crgpu_command_list_bind_graphics_descriptor_sets(
+    crgpu_command_list cmd,
+    crgpu_graphics_pipeline pipeline,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count) {
+	if (!cmd || !pipeline || !sets || set_count == 0)
+		return;
+	if (CR_STALE(cmd, "crgpu_command_list_bind_graphics_descriptor_sets", "cmd"))
+		return;
+	if (CR_STALE(pipeline, "crgpu_command_list_bind_graphics_descriptor_sets", "pipeline"))
+		return;
+	if (set_count > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS)
+		return;
+	if (first_set > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS - set_count)
+		return;
+	// A set with a dynamic uniform buffer is bound only with its offsets
+	// (card A3, crgpu.h).
+	for (uint32_t i = 0; i < set_count; ++i)
+		if (sets[i] && ((const crgpu_descriptor_set_metal *)sets[i])->_dynamic.layout.count)
+			return;
+	crgpumetal___bind_render_sets(cmd, pipeline, first_set, sets, set_count);
+}
+
+void crgpu_command_list_bind_compute_descriptor_sets(
+    crgpu_command_list cmd,
+    crgpu_compute_pipeline pipeline,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count) {
+	if (!cmd || !pipeline || !sets || set_count == 0)
+		return;
+	if (CR_STALE(cmd, "crgpu_command_list_bind_compute_descriptor_sets", "cmd"))
+		return;
+	if (CR_STALE(pipeline, "crgpu_command_list_bind_compute_descriptor_sets", "pipeline"))
+		return;
+	if (set_count > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS)
+		return;
+	if (first_set > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS - set_count)
+		return;
+	// As in crgpu_command_list_bind_graphics_descriptor_sets.
+	for (uint32_t i = 0; i < set_count; ++i)
+		if (sets[i] && ((const crgpu_descriptor_set_metal *)sets[i])->_dynamic.layout.count)
+			return;
+	crgpumetal___bind_compute_sets(cmd, first_set, sets, set_count);
+}
+
+// The dynamic binds' checks after the handles (card A3, crgpu.h's order),
+// the same as every backend's; fills [dynamic] with the sets' dynamic state.
+static CR_RESULT crgpumetal___check_dynamic_bind(
+    crgpu_command_list cmd,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count) {
+	if (!sets)
+		return CR_RESULT_GPU_INVALID_DESCRIPTOR_SET;
+	if (!set_count)
+		return CR_RESULT_ZERO_SIZE;
+	if (set_count > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS || first_set > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS - set_count)
+		return CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_SET_LAYOUTS;
+	const crgpu___dynamic_set *dynamic[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
+	for (uint32_t i = 0; i < set_count; ++i) {
+		if (!sets[i])
+			return CR_RESULT_GPU_INVALID_DESCRIPTOR_SET;
+		if (CR_STALE(sets[i], "crgpu_command_list_bind_descriptor_sets_dynamic", "sets[i]"))
+			return CR_RESULT_GPU_INVALID_DESCRIPTOR_SET;
+		dynamic[i] = &((const crgpu_descriptor_set_metal *)sets[i])->_dynamic;
+	}
+	crgpu_command_list_metal *cmd_metal = (crgpu_command_list_metal *)cmd;
+	return crgpu___internal_check_dynamic_bind(dynamic, set_count, dynamic_offsets, dynamic_offset_count,
+	                                           cmd_metal->_parent_allocator->_parent_device->_adapter->_facts.properties.uniform_buffer_offset_alignment);
+}
+
+// Copies a bind's offsets into [kept] at each set's place in the pipeline's
+// offsets buffer ([first]).
+static void crgpumetal___keep_offsets(uint32_t *kept, const uint32_t *first, uint32_t first_set, const crgpu_descriptor_set *sets,
+                                      uint32_t set_count, const uint32_t *offsets) {
+	uint32_t at = 0;
+	for (uint32_t i = 0; i < set_count; ++i) {
+		const crgpu_descriptor_set_metal *set = (const crgpu_descriptor_set_metal *)sets[i];
+		for (uint32_t k = 0; k < set->_dynamic.layout.count; ++k, ++at)
+			kept[first[first_set + i] + k] = offsets[at];
+	}
+}
+
+CR_RESULT crgpu_command_list_bind_graphics_descriptor_sets_dynamic(
+    crgpu_command_list cmd,
+    crgpu_graphics_pipeline pipeline,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count) {
+	if (!cmd)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (CR_STALE(cmd, "crgpu_command_list_bind_graphics_descriptor_sets_dynamic", "cmd"))
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (!pipeline)
+		return CR_RESULT_GPU_INVALID_GRAPHICS_PIPELINE;
+	if (CR_STALE(pipeline, "crgpu_command_list_bind_graphics_descriptor_sets_dynamic", "pipeline"))
+		return CR_RESULT_GPU_INVALID_GRAPHICS_PIPELINE;
+	const CR_RESULT check_sr = crgpumetal___check_dynamic_bind(cmd, first_set, sets, set_count, dynamic_offsets, dynamic_offset_count);
+	if (check_sr != CR_SUCCESS)
+		return check_sr;
+	crgpumetal___bind_render_sets(cmd, pipeline, first_set, sets, set_count);
+	crgpu_command_list_metal *cmd_metal          = (crgpu_command_list_metal *)cmd;
+	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)pipeline;
+	crgpumetal___keep_offsets(cmd_metal->_dynamic_offsets_graphics, pipeline_metal->_dynamic_first, first_set, sets, set_count,
+	                          dynamic_offsets);
+	// The whole pipeline's offsets to every stage it has: setBytes copies
+	// them into the encoder, and a stage that reads none ignores them.
+	if (cmd_metal->_active_render_encoder && pipeline_metal->_dynamic_total) {
+		const NSUInteger length = pipeline_metal->_dynamic_total * sizeof(uint32_t);
+		if (pipeline_metal->_is_mesh_pipeline)
+			[cmd_metal->_active_render_encoder setMeshBytes:cmd_metal->_dynamic_offsets_graphics
+			                                         length:length
+			                                        atIndex:CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX];
+		else
+			[cmd_metal->_active_render_encoder setVertexBytes:cmd_metal->_dynamic_offsets_graphics
+			                                           length:length
+			                                          atIndex:CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX];
+		[cmd_metal->_active_render_encoder setFragmentBytes:cmd_metal->_dynamic_offsets_graphics
+		                                             length:length
+		                                            atIndex:CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX];
+	}
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu_command_list_bind_compute_descriptor_sets_dynamic(
+    crgpu_command_list cmd,
+    crgpu_compute_pipeline pipeline,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count) {
+	if (!cmd)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (CR_STALE(cmd, "crgpu_command_list_bind_compute_descriptor_sets_dynamic", "cmd"))
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (!pipeline)
+		return CR_RESULT_GPU_INVALID_COMPUTE_PIPELINE;
+	if (CR_STALE(pipeline, "crgpu_command_list_bind_compute_descriptor_sets_dynamic", "pipeline"))
+		return CR_RESULT_GPU_INVALID_COMPUTE_PIPELINE;
+	const CR_RESULT check_sr = crgpumetal___check_dynamic_bind(cmd, first_set, sets, set_count, dynamic_offsets, dynamic_offset_count);
+	if (check_sr != CR_SUCCESS)
+		return check_sr;
+	crgpumetal___bind_compute_sets(cmd, first_set, sets, set_count);
+	crgpu_command_list_metal *cmd_metal            = (crgpu_command_list_metal *)cmd;
+	crgpu_compute_pipeline_metal *pipeline_metal = (crgpu_compute_pipeline_metal *)pipeline;
+	crgpumetal___keep_offsets(cmd_metal->_dynamic_offsets_compute, pipeline_metal->_dynamic_first, first_set, sets, set_count,
+	                          dynamic_offsets);
+	if (cmd_metal->_active_compute_encoder && pipeline_metal->_dynamic_total)
+		[cmd_metal->_active_compute_encoder setBytes:cmd_metal->_dynamic_offsets_compute
+		                                      length:pipeline_metal->_dynamic_total * sizeof(uint32_t)
+		                                     atIndex:CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX];
+	return CR_SUCCESS;
 }
 
 #endif // CRGPU_COMPILE_METAL_API

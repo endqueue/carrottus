@@ -343,6 +343,8 @@ typedef struct crgpu_image_t {
     VkDeviceMemory _memory_vk;
     VkFormat _format_vk;
     crgpu_image_desc _desc;
+    // Samples a pixel (crgpu_image_multisample_desc; 1 without one).
+    uint32_t _sample_count;
     crgpu_device_vulkan _device;
     // NULL for an image with its own allocation; the heap it was placed in
     // otherwise (crgpu_image_create_placed), whose memory it never frees.
@@ -476,6 +478,8 @@ typedef struct crgpu_descriptor_set_layout_t {
     VkDescriptorSetLayout _layout_vk;
     crgpu_device_vulkan _device;
     crgpu_descriptor_set_layout_desc _desc;
+    // Its CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC bindings (card A3).
+    crgpu___dynamic_layout _dynamic;
 } crgpu_descriptor_set_layout_vulkan;
 
 typedef struct crgpu_descriptor_pool_t {
@@ -529,12 +533,17 @@ typedef struct crgpu_descriptor_set_t {
     crgpu_descriptor_pool_vulkan _pool;
     // The next set in the pool's _sets list.
     struct crgpu_descriptor_set_t *_next;
+    // Its layout's dynamic uniform buffers and their writes (card A3).
+    crgpu___dynamic_set _dynamic;
 } crgpu_descriptor_set_vulkan;
 
 VkFormat convert_cr_to_vulkan_format(CRGPU_FORMAT format);
 // Defined in crgpuvulkanrenderpass.c; used by barriers and descriptor
 // writes alike, since a CRGPU_IMAGE_LAYOUT is never a VkImageLayout.
 VkImageLayout cr_layout_to_vk(CRGPU_IMAGE_LAYOUT layout);
+// The aspects an image of [fmt] has: depth, depth and stencil, or colour
+// (crgpuvulkanrenderpass.c).
+VkImageAspectFlags cr_format_aspect(VkFormat fmt);
 // Defined in crgpuvulkanshader.c; push constant ranges and descriptor set
 // layout bindings both take CRGPU_SHADER_STAGE bits, never Vulkan's.
 VkShaderStageFlags crgpuvulkan___shader_stages(CRGPU_SHADER_STAGE stages);
@@ -564,12 +573,17 @@ uint32_t crgpuvulkan___memory_type_for_kind(
     VkMemoryPropertyFlags *out_flags);
 // crgpu_image_create's desc checks, in its order, after its argument
 // checks; the block-format ones against the device's [features].
+// The multisample checks (card A4) last, for [sample_count] against
+// [adapter]'s formats.
 CR_RESULT crgpuvulkan___check_image_desc(
     CRGPU_FEATURES features,
-    const crgpu_image_desc *desc);
-// The VkImageCreateInfo of an image of [desc].
+    const crgpu___adapter_facts *adapter,
+    const crgpu_image_desc *desc,
+    uint32_t sample_count);
+// The VkImageCreateInfo of an image of [desc] of [sample_count] samples.
 void crgpuvulkan___image_create_info(
     const crgpu_image_desc *desc,
+    uint32_t sample_count,
     VkImageCreateInfo *out_info);
 // Whether [physical_device] can make an image of [info]: Vulkan's limits
 // for its format, type, tiling, usage and flags

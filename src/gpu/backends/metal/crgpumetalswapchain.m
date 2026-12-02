@@ -255,6 +255,7 @@ CR_RESULT crgpu_swap_chain_create(
 	CR_BIRTH(&swap_chain_metal->_back_buffer_image_views[0]);
 	swap_chain_metal->_back_buffer_images[0]._parent_device      = swap_chain_metal->_parent_device;
 	swap_chain_metal->_back_buffer_images[0]._desc.usage          = CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | desc->usage;
+	swap_chain_metal->_back_buffer_images[0]._sample_count        = 1;
 	swap_chain_metal->_back_buffer_images[0]._desc.format          = desc->format;
 	swap_chain_metal->_back_buffer_images[0]._desc.width           = desc->width;
 	swap_chain_metal->_back_buffer_images[0]._desc.height          = desc->height;

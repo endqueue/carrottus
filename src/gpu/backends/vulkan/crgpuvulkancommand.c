@@ -786,6 +786,15 @@ void crgpu_command_list_set_depth_bounds(
 }
 #endif
 
+// One reference for both faces (crgpu.h): VK_STENCIL_FACE_FRONT_AND_BACK.
+// A pipeline with stencil state has VK_DYNAMIC_STATE_STENCIL_REFERENCE
+// (crgpuvulkanshader.c); one without ignores the value.
+void crgpu_command_list_set_stencil_reference(crgpu_command_list cmd, uint8_t reference) {
+    if (!cmd) return;
+    if (CR_STALE(cmd, "crgpu_command_list_set_stencil_reference", "cmd")) return;
+    vkCmdSetStencilReference(cmd->_command_buffer_vk, VK_STENCIL_FACE_FRONT_AND_BACK, reference);
+}
+
 // ---------------------------------------------------------------------------
 // crgpu_command_list_pipeline_barrier — CRGPU_RESOURCE_STATE -> VkAccessFlags /
 // VkPipelineStageFlags / VkImageLayout. Distinct from the CRGPU_IMAGE_LAYOUT
@@ -807,8 +816,13 @@ static VkAccessFlags crgpu_vk___resource_state_to_access(CRGPU_RESOURCE_STATE st
     // as layout_to_access in crgpuvulkanrenderpass.c.
     case CRGPU_RESOURCE_STATE_RENDER_TARGET:
         return VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    // A depth resolve's target too (card A4): Vulkan writes it as a colour
+    // attachment write, as layout_to_access has it.
     case CRGPU_RESOURCE_STATE_DEPTH_WRITE:
-        return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    // Card A11: tested against and sampled, never written.
+    case CRGPU_RESOURCE_STATE_DEPTH_READ:
+        return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
     case CRGPU_RESOURCE_STATE_SHADER_RESOURCE:
         return VK_ACCESS_SHADER_READ_BIT;
     case CRGPU_RESOURCE_STATE_UNORDERED_ACCESS:
@@ -845,7 +859,10 @@ static VkPipelineStageFlags crgpu_vk___resource_state_to_stage(CRGPU_RESOURCE_ST
     case CRGPU_RESOURCE_STATE_RENDER_TARGET:
         return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     case CRGPU_RESOURCE_STATE_DEPTH_WRITE:
-        return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    case CRGPU_RESOURCE_STATE_DEPTH_READ:
+        return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
     case CRGPU_RESOURCE_STATE_SHADER_RESOURCE:
     case CRGPU_RESOURCE_STATE_UNORDERED_ACCESS:
         return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
@@ -872,6 +889,8 @@ static VkImageLayout crgpu_vk___resource_state_to_image_layout(CRGPU_RESOURCE_ST
         return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     case CRGPU_RESOURCE_STATE_DEPTH_WRITE:
         return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    case CRGPU_RESOURCE_STATE_DEPTH_READ:
+        return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     case CRGPU_RESOURCE_STATE_SHADER_RESOURCE:
         return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     case CRGPU_RESOURCE_STATE_UNORDERED_ACCESS:
@@ -944,10 +963,14 @@ void crgpu_command_list_pipeline_barrier(
 
     for (uint32_t i = 0; i < image_barrier_count; i++) {
         const crgpu_image_barrier *b = &image_barriers[i];
-        VkImageAspectFlags aspect = (b->state_before == CRGPU_RESOURCE_STATE_DEPTH_WRITE ||
-                                      b->state_after == CRGPU_RESOURCE_STATE_DEPTH_WRITE)
-                                         ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                         : VK_IMAGE_ASPECT_COLOR_BIT;
+        // Every aspect of the image's format, as the layout barriers take
+        // them: Vulkan wants depth and stencil together for a format with
+        // both (VUID-VkImageMemoryBarrier-image-03320), and a depth image
+        // moved between two states that aren't DEPTH_WRITE is still depth.
+        // Chosen by the states before 0.7.0, which named the depth aspect
+        // alone for a depth and stencil image and colour for any depth
+        // image out of DEPTH_WRITE's pairs.
+        const VkImageAspectFlags aspect = cr_format_aspect(b->image->_format_vk);
 
         vk_image_barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         vk_image_barriers[i].srcAccessMask = crgpu_vk___resource_state_to_access(b->state_before);

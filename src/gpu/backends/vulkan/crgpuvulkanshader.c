@@ -300,7 +300,9 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC);
+	const crgpu_graphics_pipeline_stencil_desc *stencil         = NULL;
+	const crgpu_graphics_pipeline_multisample_desc *multisample = NULL;
+	const CR_RESULT base_sr = crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_pipeline)
@@ -319,12 +321,33 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	CR_RESULT outputs = crgpu___internal_check_pipeline_outputs(desc, device->_features, &device->_adapter->_facts);
 	if (outputs != CR_SUCCESS)
 		return outputs;
+	if (stencil) {
+		const CR_RESULT stencil_sr = crgpu___internal_check_pipeline_stencil(stencil, desc->depth_format);
+		if (stencil_sr != CR_SUCCESS)
+			return stencil_sr;
+	}
+	// The sample count against the attachments' formats (card A4).
+	const CR_RESULT multisample_sr = crgpu___internal_check_pipeline_multisample(&device->_adapter->_facts, desc, multisample);
+	if (multisample_sr != CR_SUCCESS)
+		return multisample_sr;
+	// The layouts' dynamic uniform buffers together (card A3).
+	const crgpu___dynamic_layout *dynamic[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS] = {0};
+	for (uint32_t i = 0; i < desc->descriptor_set_layout_count && i < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; ++i)
+		if (desc->descriptor_set_layouts[i])
+			dynamic[i] = &((const crgpu_descriptor_set_layout_vulkan *)desc->descriptor_set_layouts[i])->_dynamic;
+	const CR_RESULT dynamic_sr =
+	    crgpu___internal_check_pipeline_dynamic(dynamic, desc->descriptor_set_layout_count, device->_adapter->_facts.properties.max_dynamic_uniform_buffers);
+	if (dynamic_sr != CR_SUCCESS)
+		return dynamic_sr;
 
 	crgpu_shader_pipeline_vulkan result = {0};
 	result.head.allocator                 = device->head.allocator;
 	CR_BIRTH_IN(&result, &device->_shared->quarantine);
 	result._device                        = *device;
 	result._desc                          = *desc;
+	// The caller's chain is not kept: its structs are the caller's, gone
+	// once this call returns.
+	result._desc.base.next                = NULL;
 
 	bool is_mesh_pipeline = desc->mesh_module != NULL;
 
@@ -502,13 +525,16 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	rasterizer.depthBiasClamp          = desc->depth_bias_clamp;
 
 	// ------------------------------------------------------------------
-	// 6. Multisampling  (1× — no MSAA for now)
+	// 6. Multisampling (card A4): one sample without a chained
+	// crgpu_graphics_pipeline_multisample_desc. 1, 2, 4 or 8, checked:
+	// VkSampleCountFlagBits is the count itself.
 	// ------------------------------------------------------------------
 	VkPipelineMultisampleStateCreateInfo multisampling = {0};
 	multisampling.sType =
 	    VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-	multisampling.sampleShadingEnable  = VK_FALSE;
-	multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	multisampling.sampleShadingEnable   = VK_FALSE;
+	multisampling.rasterizationSamples  = multisample ? (VkSampleCountFlagBits)multisample->sample_count : VK_SAMPLE_COUNT_1_BIT;
+	multisampling.alphaToCoverageEnable = multisample && multisample->alpha_to_coverage ? VK_TRUE : VK_FALSE;
 
 	// ------------------------------------------------------------------
 	// 7. Depth / stencil
@@ -525,7 +551,23 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	// (crgpu.h).
 	depthStencil.depthBoundsTestEnable =
 	    desc->depth_bounds_test_enable && (device->_features & CRGPU_FEATURE_DEPTH_BOUNDS_TEST) ? VK_TRUE : VK_FALSE;
-	depthStencil.stencilTestEnable     = VK_FALSE;
+	// The stencil state (card A5): CRGPU_STENCIL_OP is VkStencilOp plus
+	// one, CRGPU_COMPARE_OP is VkCompareOp; one pair of masks for both
+	// faces, and the reference set per draw (VK_DYNAMIC_STATE_STENCIL_REFERENCE).
+	depthStencil.stencilTestEnable     = stencil ? VK_TRUE : VK_FALSE;
+	if (stencil) {
+		const crgpu_stencil_face_desc *faces[2] = {&stencil->front, &stencil->back};
+		VkStencilOpState *out_faces[2]          = {&depthStencil.front, &depthStencil.back};
+		for (int f = 0; f < 2; ++f) {
+			out_faces[f]->failOp      = (VkStencilOp)(faces[f]->fail_op - 1);
+			out_faces[f]->passOp      = (VkStencilOp)(faces[f]->pass_op - 1);
+			out_faces[f]->depthFailOp = (VkStencilOp)(faces[f]->depth_fail_op - 1);
+			out_faces[f]->compareOp   = (VkCompareOp)faces[f]->compare_op;
+			out_faces[f]->compareMask = stencil->read_mask;
+			out_faces[f]->writeMask   = stencil->write_mask;
+			out_faces[f]->reference   = 0;
+		}
+	}
 
 	// ------------------------------------------------------------------
 	// 8. Colour blend attachments, one for each colour attachment, from
@@ -562,11 +604,14 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	// ------------------------------------------------------------------
 	// 9. Dynamic state – viewport + scissor changed per frame via commands
 	// ------------------------------------------------------------------
-	VkDynamicState dynamic_states[3] = {
+	VkDynamicState dynamic_states[4] = {
 	    VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
 	uint32_t dynamic_state_count = 2;
 	if (desc->depth_bounds_test_enable) {
 		dynamic_states[dynamic_state_count++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
+	}
+	if (stencil) {
+		dynamic_states[dynamic_state_count++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
 	}
 	VkPipelineDynamicStateCreateInfo dynamicState = {0};
 	dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
@@ -745,6 +790,15 @@ CR_RESULT crgpu_compute_pipeline_create(
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 	if (!desc->compute_module)
 		return CR_RESULT_GPU_INVALID_COMPUTE_MODULE;
+	// The layouts' dynamic uniform buffers together (card A3).
+	const crgpu___dynamic_layout *dynamic[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS] = {0};
+	for (uint32_t i = 0; i < desc->descriptor_set_layout_count && i < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; ++i)
+		if (desc->descriptor_set_layouts[i])
+			dynamic[i] = &((const crgpu_descriptor_set_layout_vulkan *)desc->descriptor_set_layouts[i])->_dynamic;
+	const CR_RESULT dynamic_sr =
+	    crgpu___internal_check_pipeline_dynamic(dynamic, desc->descriptor_set_layout_count, device->_adapter->_facts.properties.max_dynamic_uniform_buffers);
+	if (dynamic_sr != CR_SUCCESS)
+		return dynamic_sr;
 
 	crgpu_compute_pipeline_vulkan result = {0};
 	result.head.allocator                  = device->head.allocator;

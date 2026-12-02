@@ -204,6 +204,7 @@ const CRGPU_DESCRIPTOR_TYPE_SAMPLER = 4
 const CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER = 1
 const CRGPU_DESCRIPTOR_TYPE_STORAGE_IMAGE = 5
 const CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER = 0
+const CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC = 7
 const CRGPU_FENCE_FLAG_NONE = 0
 const CRGPU_FENCE_FLAG_SHARED = 1
 const CRGPU_FILTER_LINEAR = 1
@@ -276,7 +277,11 @@ const CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT = 8
 const CRGPU_FORMAT_CAPABILITY_COPY = 128
 const CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT = 32
 const CRGPU_FORMAT_CAPABILITY_FILTERED = 2
+const CRGPU_FORMAT_CAPABILITY_RESOLVE = 4096
 const CRGPU_FORMAT_CAPABILITY_SAMPLED = 1
+const CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2 = 512
+const CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4 = 1024
+const CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8 = 2048
 const CRGPU_FORMAT_CAPABILITY_STORAGE = 4
 const CRGPU_FORMAT_CAPABILITY_STORAGE_READ = 256
 const CRGPU_FORMAT_CAPABILITY_VERTEX = 64
@@ -378,7 +383,10 @@ const CRGPU_IMAGE_ASPECT_DEPTH = 2
 const CRGPU_IMAGE_ASPECT_NONE = 0
 const CRGPU_IMAGE_ASPECT_STENCIL = 4
 const CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL = 2
+const CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY = 10
+const CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT = 9
 const CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL = 3
+const CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY = 8
 const CRGPU_IMAGE_LAYOUT_GENERAL = 1
 const CRGPU_IMAGE_LAYOUT_PRESENT_SRC = 7
 const CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY = 4
@@ -450,12 +458,16 @@ const CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP = 1
 const CRGPU_QUEUE_POOL_ENGINE_GRAPHICS = 1
 const CRGPU_QUEUE_POOL_ENGINE_SEPARATE = 2
 const CRGPU_QUEUE_POOL_ENGINE_UNKNOWN = 0
+const CRGPU_RESOLVE_MODE_MAX = 4
+const CRGPU_RESOLVE_MODE_MIN = 2
+const CRGPU_RESOLVE_MODE_SAMPLE_ZERO = 1
 const CRGPU_RESOURCE_STATE_ACCELERATION_STRUCTURE_BUILD_INPUT = 11
 const CRGPU_RESOURCE_STATE_ACCELERATION_STRUCTURE_SCRATCH = 12
 const CRGPU_RESOURCE_STATE_ACCELERATION_STRUCTURE_SIZE_DEST = 13
 const CRGPU_RESOURCE_STATE_COMMON = 0
 const CRGPU_RESOURCE_STATE_COPY_DEST = 10
 const CRGPU_RESOURCE_STATE_COPY_SOURCE = 9
+const CRGPU_RESOURCE_STATE_DEPTH_READ = 14
 const CRGPU_RESOURCE_STATE_DEPTH_WRITE = 4
 const CRGPU_RESOURCE_STATE_INDEX_BUFFER = 2
 const CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT = 8
@@ -477,6 +489,14 @@ const CRGPU_SHADER_STAGE_TASK = 128
 const CRGPU_SHADER_STAGE_TESSELLATION_CONTROL = 16
 const CRGPU_SHADER_STAGE_TESSELLATION_EVALUATION = 32
 const CRGPU_SHADER_STAGE_VERTEX = 1
+const CRGPU_STENCIL_OP_DECREMENT_AND_CLAMP = 5
+const CRGPU_STENCIL_OP_DECREMENT_AND_WRAP = 8
+const CRGPU_STENCIL_OP_INCREMENT_AND_CLAMP = 4
+const CRGPU_STENCIL_OP_INCREMENT_AND_WRAP = 7
+const CRGPU_STENCIL_OP_INVERT = 6
+const CRGPU_STENCIL_OP_KEEP = 1
+const CRGPU_STENCIL_OP_REPLACE = 3
+const CRGPU_STENCIL_OP_ZERO = 2
 const CRGPU_STORE_OP_DONT_CARE = 1
 const CRGPU_STORE_OP_STORE = 0
 const CRINPUT_BATTERY_STATE_CHARGING = 3
@@ -650,6 +670,10 @@ const CR_RESULT_GPU_DEPTH_BIAS_CLAMP_NOT_SUPPORTED = 227
 const CR_RESULT_GPU_DESCRIPTOR_BUDGET_TOO_LARGE = 217
 const CR_RESULT_GPU_DEVICE_ENUMERATION_FAILURE = 199
 const CR_RESULT_GPU_DEVICE_LOST = 253
+const CR_RESULT_GPU_DYNAMIC_OFFSET_ALIGNMENT = 390
+const CR_RESULT_GPU_DYNAMIC_OFFSET_COUNT = 389
+const CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE = 391
+const CR_RESULT_GPU_DYNAMIC_UNIFORM_BUFFER_ARRAY = 388
 const CR_RESULT_GPU_EXT_BINDLESS_NOT_SUPPORTED = 325
 const CR_RESULT_GPU_EXT_DEPTH_BOUNDS_TEST_NOT_SUPPORTED = 327
 const CR_RESULT_GPU_EXT_GEOMETRY_SHADER_NOT_SUPPORTED = 329
@@ -711,11 +735,13 @@ const CR_RESULT_GPU_INVALID_PIPELINE_STAGE = 352
 const CR_RESULT_GPU_INVALID_PRESENT_SCALING = 218
 const CR_RESULT_GPU_INVALID_PRIMITIVE_TOPOLOGY = 281
 const CR_RESULT_GPU_INVALID_RESOURCE_STATE = 350
+const CR_RESULT_GPU_INVALID_SAMPLE_COUNT = 392
 const CR_RESULT_GPU_INVALID_SEMAPHORE = 250
 const CR_RESULT_GPU_INVALID_SHADER_CODE = 307
 const CR_RESULT_GPU_INVALID_SHADER_CODE_ALIGNMENT = 305
 const CR_RESULT_GPU_INVALID_SHADER_MODULE = 300
 const CR_RESULT_GPU_INVALID_SHADER_STAGE = 280
+const CR_RESULT_GPU_INVALID_STENCIL_OP = 379
 const CR_RESULT_GPU_INVALID_SURFACE = 206
 const CR_RESULT_GPU_INVALID_SWAP_CHAIN = 205
 const CR_RESULT_GPU_INVALID_TIMESTAMP_SET = 246
@@ -730,6 +756,7 @@ const CR_RESULT_GPU_OUT_OF_DESCRIPTORS = 216
 const CR_RESULT_GPU_PLACEMENT_MISALIGNED = 244
 const CR_RESULT_GPU_PLACEMENT_OUT_OF_RANGE = 245
 const CR_RESULT_GPU_PRESENT_SCALING_NOT_SUPPORTED = 219
+const CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED = 393
 const CR_RESULT_GPU_SHADER_ENTRY_POINT_NOT_FOUND = 309
 const CR_RESULT_GPU_SHADER_FORMAT_NOT_SUPPORTED = 308
 const CR_RESULT_GPU_SHADER_LAYOUT_MISMATCH = 331
@@ -738,6 +765,7 @@ const CR_RESULT_GPU_TOO_MANY_COLOR_ATTACHMENTS = 226
 const CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_BINDINGS = 318
 const CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_POOLS = 319
 const CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_SET_LAYOUTS = 321
+const CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS = 387
 const CR_RESULT_GPU_TOO_MANY_QUEUES = 213
 const CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED = 306
 const CR_RESULT_GPU_ZERO_BUFFER_SIZE = 236
@@ -829,6 +857,7 @@ const CR_STRUCT_TYPE_GPU_BUFFER_BARRIER = 1009
 const CR_STRUCT_TYPE_GPU_BUFFER_DESC = 1003
 const CR_STRUCT_TYPE_GPU_BUFFER_VIEW_DESC = 1004
 const CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC = 1024
+const CR_STRUCT_TYPE_GPU_BUNDLE_MULTISAMPLE_DESC = 1041
 const CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC = 1002
 const CR_STRUCT_TYPE_GPU_COMPUTE_PIPELINE_DESC = 1022
 const CR_STRUCT_TYPE_GPU_DESCRIPTOR_POOL_DESC = 1013
@@ -836,15 +865,20 @@ const CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_DESC = 1014
 const CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC = 1012
 const CR_STRUCT_TYPE_GPU_DEVICE_DESC = 1027
 const CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC = 1019
+const CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_MULTISAMPLE_DESC = 1039
+const CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_STENCIL_DESC = 1037
 const CR_STRUCT_TYPE_GPU_HEAP_DESC = 1007
 const CR_STRUCT_TYPE_GPU_IMAGE_BARRIER = 1010
 const CR_STRUCT_TYPE_GPU_IMAGE_DESC = 1005
+const CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC = 1038
 const CR_STRUCT_TYPE_GPU_IMAGE_VIEW_DESC = 1006
 const CR_STRUCT_TYPE_GPU_INSTANCE_DESC = 1025
 const CR_STRUCT_TYPE_GPU_MESH_SHADING_LIMITS = 1028
 const CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS = 1008
 const CR_STRUCT_TYPE_GPU_RAY_QUERY_LIMITS = 1030
 const CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC = 1023
+const CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC = 1036
+const CR_STRUCT_TYPE_GPU_RENDERING_RESOLVE_DESC = 1040
 const CR_STRUCT_TYPE_GPU_SAMPLER_DESC = 1015
 const CR_STRUCT_TYPE_GPU_SHADER_MODULE_DESC = 1018
 const CR_STRUCT_TYPE_GPU_SUBMIT_DESC = 1001
@@ -958,9 +992,11 @@ fn crgpu_command_list_begin_debug_label void (crgpu_command_list, const char *)
 fn crgpu_command_list_begin_rendering void (crgpu_command_list, const crgpu_rendering_begin_desc *)
 [linux,windows] fn crgpu_command_list_bind_compute_bindless_resources void (crgpu_command_list, crgpu_compute_pipeline, uint32_t)
 fn crgpu_command_list_bind_compute_descriptor_sets void (crgpu_command_list, crgpu_compute_pipeline, uint32_t, const crgpu_descriptor_set *, uint32_t)
+fn crgpu_command_list_bind_compute_descriptor_sets_dynamic CR_RESULT (crgpu_command_list, crgpu_compute_pipeline, uint32_t, const crgpu_descriptor_set *, uint32_t, const uint32_t *, uint32_t)
 fn crgpu_command_list_bind_compute_pipeline void (crgpu_command_list, crgpu_compute_pipeline)
 [linux,windows] fn crgpu_command_list_bind_graphics_bindless_resources void (crgpu_command_list, crgpu_graphics_pipeline, uint32_t)
 fn crgpu_command_list_bind_graphics_descriptor_sets void (crgpu_command_list, crgpu_graphics_pipeline, uint32_t, const crgpu_descriptor_set *, uint32_t)
+fn crgpu_command_list_bind_graphics_descriptor_sets_dynamic CR_RESULT (crgpu_command_list, crgpu_graphics_pipeline, uint32_t, const crgpu_descriptor_set *, uint32_t, const uint32_t *, uint32_t)
 fn crgpu_command_list_bind_graphics_pipeline void (crgpu_command_list, crgpu_graphics_pipeline)
 fn crgpu_command_list_blit_image void (crgpu_command_list, crgpu_image, crgpu_image, const crgpu_image_blit_desc *)
 fn crgpu_command_list_build_acceleration_structures CR_RESULT (crgpu_command_list, const crgpu_acceleration_structure_build *, uint32_t)
@@ -996,6 +1032,7 @@ fn crgpu_command_list_resolve_timestamps void (crgpu_command_list, crgpu_timesta
 fn crgpu_command_list_set_depth_bounds void (crgpu_command_list, float, float)
 fn crgpu_command_list_set_index_buffer void (crgpu_command_list, crgpu_buffer_view)
 fn crgpu_command_list_set_scissor_rects void (crgpu_command_list, uint32_t, uint32_t, const CRGPU_SCISSOR_RECT *)
+fn crgpu_command_list_set_stencil_reference void (crgpu_command_list, uint8_t)
 fn crgpu_command_list_set_vertex_buffers void (crgpu_command_list, uint32_t, uint32_t, crgpu_buffer_view *)
 fn crgpu_command_list_set_viewports void (crgpu_command_list, uint32_t, uint32_t, const CRGPU_VIEWPORT *)
 fn crgpu_command_list_write_acceleration_structure_compacted_sizes CR_RESULT (crgpu_command_list, const crgpu_acceleration_structure *, uint32_t, crgpu_buffer, uint64_t)
@@ -1215,7 +1252,7 @@ macro CARROTTUS_VERSION_GET_MAJOR(version) ((uint32_t)(version) >> 22U)
 macro CARROTTUS_VERSION_GET_MINOR(version) (((uint32_t)(version) >> 12U) & 0x3FFU)
 macro CARROTTUS_VERSION_GET_PATCH(version) ((uint32_t)(version) & 0xFFFU)
 macro CARROTTUS_VERSION_MAJOR 0
-macro CARROTTUS_VERSION_MINOR 6
+macro CARROTTUS_VERSION_MINOR 7
 macro CARROTTUS_VERSION_PATCH 0
 [apple,windows] macro CRAUDIO_COMPILE_ALSA 0
 [linux] macro CRAUDIO_COMPILE_ALSA 1
@@ -1441,7 +1478,7 @@ field CRFILES_PATH_INFO.base @0 CR_STRUCT_BASE_OUT
 field CRFILES_PATH_INFO.kind @16 CRFILES_PATH_KIND
 field CRFILES_PATH_INFO.size @24 uint64_t
 field CRFILES_PATH_INFO.modified_ns @32 int64_t
-struct CRGPU_ADAPTER_PROPERTIES size=320 align=8
+struct CRGPU_ADAPTER_PROPERTIES size=328 align=8
 field CRGPU_ADAPTER_PROPERTIES.base @0 CR_STRUCT_BASE_OUT
 field CRGPU_ADAPTER_PROPERTIES.description @16 char[128]
 field CRGPU_ADAPTER_PROPERTIES.vendor_id @144 uint32_t
@@ -1470,6 +1507,8 @@ field CRGPU_ADAPTER_PROPERTIES.max_image_size_2d @300 uint32_t
 field CRGPU_ADAPTER_PROPERTIES.max_image_size_3d @304 uint32_t
 field CRGPU_ADAPTER_PROPERTIES.max_image_size_cube @308 uint32_t
 field CRGPU_ADAPTER_PROPERTIES.max_image_array_layers @312 uint32_t
+field CRGPU_ADAPTER_PROPERTIES.max_dynamic_uniform_buffers @316 uint32_t
+field CRGPU_ADAPTER_PROPERTIES.depth_resolve_modes @320 CRGPU_RESOLVE_MODES
 [linux,windows] struct CRGPU_BINDLESS_LIMITS size=32 align=8
 [linux,windows] field CRGPU_BINDLESS_LIMITS.base @0 CR_STRUCT_BASE_OUT
 [linux,windows] field CRGPU_BINDLESS_LIMITS.max_sampled_images @16 uint32_t
@@ -1699,6 +1738,9 @@ field crgpu_buffer_view_desc.size @40 uint64_t
 [linux,windows] field crgpu_bundle_inheritance_desc.depth_format @52 CRGPU_FORMAT
 [linux,windows] field crgpu_bundle_inheritance_desc.viewport @56 CRGPU_VIEWPORT
 [linux,windows] field crgpu_bundle_inheritance_desc.scissor_rect @80 CRGPU_SCISSOR_RECT
+[linux,windows] struct crgpu_bundle_multisample_desc size=24 align=8
+[linux,windows] field crgpu_bundle_multisample_desc.base @0 CR_STRUCT_BASE
+[linux,windows] field crgpu_bundle_multisample_desc.sample_count @16 uint32_t
 struct crgpu_color_attachment_desc size=32 align=8
 field crgpu_color_attachment_desc.image_view @0 crgpu_image_view
 field crgpu_color_attachment_desc.load_op @8 CRGPU_LOAD_OP
@@ -1813,6 +1855,16 @@ field crgpu_graphics_pipeline_desc.descriptor_set_layout_count @776 uint32_t
 field crgpu_graphics_pipeline_desc.push_constant_ranges @780 crgpu_push_constant_range_desc[4]
 field crgpu_graphics_pipeline_desc.push_constant_range_count @828 uint32_t
 field crgpu_graphics_pipeline_desc.patch_control_points @832 uint32_t
+struct crgpu_graphics_pipeline_multisample_desc size=24 align=8
+field crgpu_graphics_pipeline_multisample_desc.base @0 CR_STRUCT_BASE
+field crgpu_graphics_pipeline_multisample_desc.sample_count @16 uint32_t
+field crgpu_graphics_pipeline_multisample_desc.alpha_to_coverage @20 _Bool
+struct crgpu_graphics_pipeline_stencil_desc size=56 align=8
+field crgpu_graphics_pipeline_stencil_desc.base @0 CR_STRUCT_BASE
+field crgpu_graphics_pipeline_stencil_desc.front @16 crgpu_stencil_face_desc
+field crgpu_graphics_pipeline_stencil_desc.back @32 crgpu_stencil_face_desc
+field crgpu_graphics_pipeline_stencil_desc.read_mask @48 uint8_t
+field crgpu_graphics_pipeline_stencil_desc.write_mask @49 uint8_t
 struct crgpu_heap_desc size=40 align=8
 field crgpu_heap_desc.base @0 CR_STRUCT_BASE
 field crgpu_heap_desc.memory_kind @16 CRGPU_MEMORY_KIND
@@ -1870,6 +1922,9 @@ field crgpu_image_desc.array_layers @60 uint32_t
 field crgpu_image_desc.mip_levels @64 uint32_t
 field crgpu_image_desc.cube_capable @68 _Bool
 field crgpu_image_desc.debug_name @72 const char *
+struct crgpu_image_multisample_desc size=24 align=8
+field crgpu_image_multisample_desc.base @0 CR_STRUCT_BASE
+field crgpu_image_multisample_desc.sample_count @16 uint32_t
 struct crgpu_image_view_desc size=72 align=8
 field crgpu_image_view_desc.base @0 CR_STRUCT_BASE
 field crgpu_image_view_desc.parent_image @16 crgpu_image
@@ -1910,6 +1965,14 @@ field crgpu_rendering_begin_desc.will_execute_bundles @332 _Bool
 field crgpu_rendering_begin_desc.timestamp_set @336 crgpu_timestamp_set
 field crgpu_rendering_begin_desc.timestamp_begin_index @344 uint32_t
 field crgpu_rendering_begin_desc.timestamp_end_index @348 uint32_t
+struct crgpu_rendering_depth_read_only_desc size=24 align=8
+field crgpu_rendering_depth_read_only_desc.base @0 CR_STRUCT_BASE
+field crgpu_rendering_depth_read_only_desc.depth_attachment_layout @16 CRGPU_IMAGE_LAYOUT
+struct crgpu_rendering_resolve_desc size=96 align=8
+field crgpu_rendering_resolve_desc.base @0 CR_STRUCT_BASE
+field crgpu_rendering_resolve_desc.color_resolve_views @16 crgpu_image_view[8]
+field crgpu_rendering_resolve_desc.depth_resolve_view @80 crgpu_image_view
+field crgpu_rendering_resolve_desc.depth_resolve_mode @88 CRGPU_RESOLVE_MODES
 struct crgpu_sampler_desc size=72 align=8
 field crgpu_sampler_desc.base @0 CR_STRUCT_BASE
 field crgpu_sampler_desc.mag_filter @16 CRGPU_FILTER
@@ -1934,6 +1997,11 @@ field crgpu_shader_module_desc.code_size @32 uint64_t
 field crgpu_shader_module_desc.entry_point @40 const char *
 field crgpu_shader_module_desc.workgroup_size @48 uint32_t[3]
 field crgpu_shader_module_desc.debug_name @64 const char *
+struct crgpu_stencil_face_desc size=16 align=4
+field crgpu_stencil_face_desc.fail_op @0 CRGPU_STENCIL_OP
+field crgpu_stencil_face_desc.pass_op @4 CRGPU_STENCIL_OP
+field crgpu_stencil_face_desc.depth_fail_op @8 CRGPU_STENCIL_OP
+field crgpu_stencil_face_desc.compare_op @12 CRGPU_COMPARE_OP
 struct crgpu_submit_desc size=96 align=8
 field crgpu_submit_desc.base @0 CR_STRUCT_BASE
 field crgpu_submit_desc.cmd_lists @16 crgpu_command_list *
@@ -2191,11 +2259,13 @@ typedef CRGPU_QUEUE_KINDS = uint32_t
 typedef CRGPU_QUEUE_POOL = struct CRGPU_QUEUE_POOL
 typedef CRGPU_QUEUE_POOL_ENGINE = uint32_t
 typedef CRGPU_RAY_QUERY_LIMITS = struct CRGPU_RAY_QUERY_LIMITS
+typedef CRGPU_RESOLVE_MODES = uint32_t
 typedef CRGPU_RESOURCE_STATE = uint32_t
 typedef CRGPU_SCISSOR_RECT = struct CRGPU_SCISSOR_RECT
 typedef CRGPU_SHADER_FORMAT = uint32_t
 typedef CRGPU_SHADER_FORMATS = uint32_t
 typedef CRGPU_SHADER_STAGE = uint32_t
+typedef CRGPU_STENCIL_OP = uint32_t
 typedef CRGPU_STORE_OP = uint32_t
 typedef CRGPU_VIEWPORT = struct CRGPU_VIEWPORT
 typedef CRINPUT_BATTERY_STATE = uint32_t
@@ -2267,6 +2337,7 @@ typedef crgpu_buffer_desc = struct crgpu_buffer_desc
 typedef crgpu_buffer_view = struct crgpu_buffer_view_t *
 typedef crgpu_buffer_view_desc = struct crgpu_buffer_view_desc
 [linux,windows] typedef crgpu_bundle_inheritance_desc = struct crgpu_bundle_inheritance_desc
+[linux,windows] typedef crgpu_bundle_multisample_desc = struct crgpu_bundle_multisample_desc
 typedef crgpu_color_attachment_desc = struct crgpu_color_attachment_desc
 typedef crgpu_command_allocator = struct crgpu_command_allocator_t *
 typedef crgpu_command_allocator_desc = struct crgpu_command_allocator_desc
@@ -2293,6 +2364,8 @@ typedef crgpu_draw_indirect_args = struct crgpu_draw_indirect_args
 typedef crgpu_fence = struct crgpu_fence_t *
 typedef crgpu_graphics_pipeline = struct crgpu_graphics_pipeline_t *
 typedef crgpu_graphics_pipeline_desc = struct crgpu_graphics_pipeline_desc
+typedef crgpu_graphics_pipeline_multisample_desc = struct crgpu_graphics_pipeline_multisample_desc
+typedef crgpu_graphics_pipeline_stencil_desc = struct crgpu_graphics_pipeline_stencil_desc
 typedef crgpu_heap = struct crgpu_heap_t *
 typedef crgpu_heap_desc = struct crgpu_heap_desc
 typedef crgpu_image = struct crgpu_image_t *
@@ -2300,6 +2373,7 @@ typedef crgpu_image_barrier = struct crgpu_image_barrier
 typedef crgpu_image_blit_desc = struct crgpu_image_blit_desc
 typedef crgpu_image_buffer_copy_desc = struct crgpu_image_buffer_copy_desc
 typedef crgpu_image_desc = struct crgpu_image_desc
+typedef crgpu_image_multisample_desc = struct crgpu_image_multisample_desc
 typedef crgpu_image_view = struct crgpu_image_view_t *
 typedef crgpu_image_view_desc = struct crgpu_image_view_desc
 typedef crgpu_image_view_desc_subresource_range = struct crgpu_image_view_desc_subresource_range
@@ -2309,11 +2383,14 @@ typedef crgpu_pipeline_layout = struct crgpu_pipeline_layout_t *
 typedef crgpu_placement_requirements = struct crgpu_placement_requirements
 typedef crgpu_push_constant_range_desc = struct crgpu_push_constant_range_desc
 typedef crgpu_rendering_begin_desc = struct crgpu_rendering_begin_desc
+typedef crgpu_rendering_depth_read_only_desc = struct crgpu_rendering_depth_read_only_desc
+typedef crgpu_rendering_resolve_desc = struct crgpu_rendering_resolve_desc
 typedef crgpu_sampler = struct crgpu_sampler_t *
 typedef crgpu_sampler_desc = struct crgpu_sampler_desc
 typedef crgpu_semaphore = struct crgpu_semaphore_t *
 typedef crgpu_shader_module = struct crgpu_shader_module_t *
 typedef crgpu_shader_module_desc = struct crgpu_shader_module_desc
+typedef crgpu_stencil_face_desc = struct crgpu_stencil_face_desc
 typedef crgpu_submit_desc = struct crgpu_submit_desc
 typedef crgpu_surface = struct crgpu_surface_t *
 typedef crgpu_surface_create_fn = _Bool (*)(void *, void *, void *)

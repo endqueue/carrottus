@@ -107,7 +107,8 @@ endif()
 
 # cr_add_shader(<name> SOURCE <file.slang> OUT_DIR <dir> DXIL_PROFILE <profile>
 #     [INCLUDE_DIRS <dir>...] [DEPENDS <file>...] [SPIRV_CAPABILITIES <cap>...]
-#     [METAL_ROUTE SLANG <reason> | NO_METAL <reason>] [OUTPUTS <var>])
+#     [METAL_ROUTE SLANG <reason> | NO_METAL <reason>]
+#     [METAL_DYNAMIC_UNIFORMS <set>:<binding>...] [OUTPUTS <var>])
 #
 # SOURCE and INCLUDE_DIRS are absolute or relative to the calling directory.
 # The source names its stage ([shader("compute")]...), and its entry point is
@@ -126,18 +127,36 @@ endif()
 # as [[color(1)]], a second attachment, where SPIRV-Cross reads SPIR-V's
 # Index 1 as [[color(0), index(1)]].
 #
+# METAL_DYNAMIC_UNIFORMS names every CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+# binding of the pipeline the module goes into (card A3), each as
+# <set>:<binding>, all of the pipeline's layouts', whether this module reads
+# them or not: Metal's backend hands a pipeline's offsets in one buffer at
+# index 25, in set then binding order, and crgpu_msl numbers them so.
+# SPIR-V and DXIL need nothing (the layout says it there). Only the default
+# route takes it: Slang's own Metal has no dynamic offsets.
+#
 # Appends the .inc files and Metal sources made to <var> in the caller's
 # scope, for a target to depend on, and sets <name>_FORMATS there to the
 # formats made: spirv, and dxil and metallib where made.
 function(cr_add_shader name)
     cmake_parse_arguments(ARG "" "SOURCE;OUT_DIR;DXIL_PROFILE;OUTPUTS"
-        "INCLUDE_DIRS;DEPENDS;SPIRV_CAPABILITIES;METAL_ROUTE;NO_METAL" ${ARGN})
+        "INCLUDE_DIRS;DEPENDS;SPIRV_CAPABILITIES;METAL_ROUTE;NO_METAL;METAL_DYNAMIC_UNIFORMS" ${ARGN})
     if(NOT ARG_SOURCE OR NOT ARG_OUT_DIR OR NOT ARG_DXIL_PROFILE)
         message(FATAL_ERROR "cr_add_shader(${name}): SOURCE, OUT_DIR and DXIL_PROFILE are required")
     endif()
     if(ARG_NO_METAL AND APPLE)
         message(FATAL_ERROR "cr_add_shader(${name}): NO_METAL, but this build is for an Apple platform")
     endif()
+    if(ARG_METAL_DYNAMIC_UNIFORMS AND "SLANG" IN_LIST ARG_METAL_ROUTE)
+        message(FATAL_ERROR "cr_add_shader(${name}): METAL_DYNAMIC_UNIFORMS takes the default Metal route, not METAL_ROUTE SLANG")
+    endif()
+    set(msl_dynamic "")
+    foreach(dyn IN LISTS ARG_METAL_DYNAMIC_UNIFORMS)
+        if(NOT dyn MATCHES "^[0-9]+:[0-9]+$")
+            message(FATAL_ERROR "cr_add_shader(${name}): METAL_DYNAMIC_UNIFORMS takes <set>:<binding>, not ${dyn}")
+        endif()
+        list(APPEND msl_dynamic --dynamic-uniform ${dyn})
+    endforeach()
     get_filename_component(src ${ARG_SOURCE} ABSOLUTE BASE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
     get_filename_component(entry ${src} NAME_WE)
     set(out ${ARG_OUT_DIR}/${name})
@@ -189,7 +208,7 @@ function(cr_add_shader name)
             COMMAND ${CR_SLANGC} ${src} ${flags} -entry ${entry} -target metal -matrix-layout-column-major
                     -o ${out}.slang.metal
             COMMAND crgpu_msl --platform $<IF:$<PLATFORM_ID:iOS>,ios,macos> --msl-version 30100
-                    --reflection ${out}.reflection.json ${out}.spv ${out}.cross.metal
+                    --reflection ${out}.reflection.json ${msl_dynamic} ${out}.spv ${out}.cross.metal
             DEPENDS ${depends} ${out}.spv ${out}.reflection.json crgpu_msl
             COMMENT "Slang: ${entry} to Metal source, both routes")
         list(APPEND outputs ${out}.slang.metal ${out}.cross.metal)

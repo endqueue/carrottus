@@ -129,6 +129,29 @@ static CRGPU_FORMAT_CAPABILITIES crgpu_d3d12___format_capabilities(ID3D12Device 
 		caps |= CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT;
 	if (own.Support1 & D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER)
 		caps |= CRGPU_FORMAT_CAPABILITY_VERTEX;
+	// Card A4: the sample counts an attachment of the format takes
+	// (MULTISAMPLE_RENDERTARGET, and a quality level for the count), and a
+	// colour resolve (MULTISAMPLE_RESOLVE, never for an integer format).
+	if ((caps & (CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT | CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT)) &&
+	    (own.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET)) {
+		const UINT counts[3]                         = {2, 4, 8};
+		const CRGPU_FORMAT_CAPABILITIES bits[3]      = {CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2, CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4,
+		                                                CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8};
+		for (uint32_t i = 0; i < 3; ++i) {
+			D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS levels = {};
+			levels.Format                                        = image;
+			levels.SampleCount                                   = counts[i];
+			levels.Flags                                         = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
+			if (SUCCEEDED(probe->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &levels, sizeof(levels))) &&
+			    levels.NumQualityLevels > 0)
+				caps |= bits[i];
+		}
+		const CRGPU_FORMAT_CAPABILITIES any =
+		    CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8;
+		if ((caps & CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT) && (caps & any) &&
+		    (own.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE) && !crgpu___internal_format_is_integer(format))
+			caps |= CRGPU_FORMAT_CAPABILITY_RESOLVE;
+	}
 	if (own.Support1 & (D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURE3D))
 		caps |= CRGPU_FORMAT_CAPABILITY_COPY;
 	return caps;
@@ -201,6 +224,11 @@ static bool crgpu_d3d12___read_adapter_facts(crgpu_adapter_d3d12 *adapter) {
 	properties->max_image_size_3d      = D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION;
 	properties->max_image_size_cube    = D3D12_REQ_TEXTURECUBE_DIMENSION;
 	properties->max_image_array_layers = D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+	// Root constant buffer views of two words each, within the root
+	// signature's 64 beside the sets' tables and the push constants (card A3).
+	properties->max_dynamic_uniform_buffers = 8;
+	// Card A4: set from OPTIONS2 on the probe, below.
+	properties->depth_resolve_modes = 0;
 
 	// A device makes as many queues of each type as asked, and D3D12 says
 	// nothing about where they run.
@@ -255,9 +283,14 @@ static bool crgpu_d3d12___read_adapter_facts(crgpu_adapter_d3d12 *adapter) {
 		facts->mesh_max_workgroup_invocations = 128;
 	}
 	D3D12_FEATURE_DATA_D3D12_OPTIONS2 options2 = {};
-	if (SUCCEEDED(probe->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &options2, sizeof(options2))) &&
-	    options2.DepthBoundsTestSupported)
+	const bool hasOptions2 = SUCCEEDED(probe->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &options2, sizeof(options2)));
+	if (hasOptions2 && options2.DepthBoundsTestSupported)
 		features |= CRGPU_FEATURE_DEPTH_BOUNDS_TEST;
+	// A depth resolve (card A4) by MIN or MAX: ResolveSubresourceRegion's
+	// modes other than AVERAGE need programmable sample positions tier 2.
+	// D3D12 has no sample-zero mode.
+	if (hasOptions2 && options2.ProgrammableSamplePositionsTier >= D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_2)
+		properties->depth_resolve_modes = CRGPU_RESOLVE_MODE_MIN | CRGPU_RESOLVE_MODE_MAX;
 	// BC1 to BC7 are required at every feature level this backend lists
 	// (12_0 and up, and 11_0 before them). D3D12 has no ASTC: DXGI_FORMAT
 	// names none, so CRGPU_FEATURE_TEXTURE_COMPRESSION_ASTC_LDR is never set

@@ -694,6 +694,9 @@ if(NOT TARGET carrottus)
             # is, and a colour.
             "crgpu_test_objects_clip_vert|objects_clip_vert|vs_6_0|"
             "crgpu_test_objects_clip_frag|objects_clip_frag|ps_6_0|"
+            # Read-only depth (card A11): the depth the pass tests against,
+            # loaded at the pixel.
+            "crgpu_test_objects_depth_read_frag|objects_depth_read_frag|ps_6_0|"
             # Dual-source blending (card S50): a second output at location 0
             # index 1, on the default Metal route (never METAL_ROUTE SLANG,
             # whose Metal writes it as [[color(1)]]).
@@ -707,6 +710,9 @@ if(NOT TARGET carrottus)
             "crgpu_test_objects_dispatch_ids_comp|objects_dispatch_ids_comp|cs_6_0|"
             "crgpu_test_objects_dispatch_args_comp|objects_dispatch_args_comp|cs_6_0|"
             "crgpu_test_objects_dispatch_count_comp|objects_dispatch_count_comp|cs_6_0|"
+            "crgpu_test_objects_dynamic_comp|objects_dynamic_comp|cs_6_0||0:1,0:3,1:0"
+            "crgpu_test_objects_dynamic_vert|objects_dynamic_vert|vs_6_0||0:0"
+            "crgpu_test_objects_dynamic_frag|objects_dynamic_frag|ps_6_0||0:0"
             # Every binding of a set (card S27): a set of a uniform buffer at
             # 0, a sampled image at 5 and a sampler at 8, declared whole and
             # read at 5 and 8 (the build pads 0); and on Metal the modules
@@ -755,8 +761,17 @@ if(NOT TARGET carrottus)
             if(_cap)
                 set(_caps SPIRV_CAPABILITIES ${_cap})
             endif()
+            # A fifth field names the module's dynamic uniform buffers,
+            # set:binding, for its Metal source (card A3).
+            set(_dynamic "")
+            list(LENGTH _shader _fields)
+            if(_fields GREATER 4)
+                list(GET _shader 4 _dynamic_list)
+                string(REPLACE "," ";" _dynamic_list "${_dynamic_list}")
+                set(_dynamic METAL_DYNAMIC_UNIFORMS ${_dynamic_list})
+            endif()
             cr_add_shader(${_name} SOURCE tests/shaders/${_source}.slang OUT_DIR ${CR_TEST_SHADER_DIR}
-                DXIL_PROFILE ${_profile} ${_caps} OUTPUTS CR_TEST_SHADER_OUTPUTS)
+                DXIL_PROFILE ${_profile} ${_caps} ${_dynamic} OUTPUTS CR_TEST_SHADER_OUTPUTS)
         endforeach()
         add_custom_target(carrottus_test_shaders DEPENDS ${CR_TEST_SHADER_OUTPUTS})
         # What CRGPU_EXT_RAY_QUERY costs on one adapter (tests/crgpu_rq_measure.c):
@@ -790,11 +805,19 @@ if(NOT TARGET carrottus)
         endif()
         add_test(NAME crgpu_objects_test COMMAND crgpu_objects_test)
         set_tests_properties(crgpu_objects_test PROPERTIES SKIP_RETURN_CODE 77)
+        # A misuse made on purpose (card A11): its pass is
+        # tests/run_validated.sh's, which requires the layer's message named
+        # in tests/validated_expect.txt; run plainly it only draws.
+        add_test(NAME crgpu_read_only_depth_misuse COMMAND crgpu_objects_test --provoke-depth-write-in-read-only-pass)
+        set_tests_properties(crgpu_read_only_depth_misuse PROPERTIES SKIP_RETURN_CODE 77)
+        # The same for card A4: a pipeline of one sample in a pass of four.
+        add_test(NAME crgpu_sample_count_misuse COMMAND crgpu_objects_test --provoke-sample-count-mismatch)
+        set_tests_properties(crgpu_sample_count_misuse PROPERTIES SKIP_RETURN_CODE 77)
         if(UNIX AND NOT APPLE)
             # Under the -asan presets: what Mesa's drivers keep once per
             # load and lose at the loader's unload, third-party code, its
             # entry with its reason in the file (tests/sanitizers/).
-            foreach(_test crgpu_device_test crgpu_objects_test)
+            foreach(_test crgpu_device_test crgpu_objects_test crgpu_read_only_depth_misuse crgpu_sample_count_misuse)
                 set_tests_properties(${_test} PROPERTIES ENVIRONMENT_MODIFICATION
                     "LSAN_OPTIONS=string_append::suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/sanitizers/linux-lsan.supp")
             endforeach()

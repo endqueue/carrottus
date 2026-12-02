@@ -88,7 +88,9 @@ static void crgpuvulkan___image_view_type_internal(
 
 CR_RESULT crgpuvulkan___check_image_desc(
     CRGPU_FEATURES features,
-    const crgpu_image_desc *desc) {
+    const crgpu___adapter_facts *adapter,
+    const crgpu_image_desc *desc,
+    uint32_t sample_count) {
     if (!desc->width || !desc->height || !desc->depth || !desc->array_layers || !desc->mip_levels)
         return CR_RESULT_DESC_INVALID_PARAMETERS;
     if (desc->usage == 0) return CR_RESULT_GPU_INVALID_IMAGE_USAGE;
@@ -115,11 +117,14 @@ CR_RESULT crgpuvulkan___check_image_desc(
             return CR_RESULT_DESC_INVALID_PARAMETERS;
     }
     if (desc->format == CRGPU_FORMAT_UNKNOWN) return CR_RESULT_GPU_INVALID_FORMAT;
-    return crgpu___internal_check_image_block(features, desc);
+    const CR_RESULT block = crgpu___internal_check_image_block(features, desc);
+    if (block != CR_SUCCESS) return block;
+    return crgpu___internal_check_image_multisample(adapter, desc, sample_count);
 }
 
 void crgpuvulkan___image_create_info(
     const crgpu_image_desc *desc,
+    uint32_t sample_count,
     VkImageCreateInfo *out_info) {
     memset(out_info, 0, sizeof(*out_info));
     out_info->sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -133,7 +138,8 @@ void crgpuvulkan___image_create_info(
     out_info->format = convert_cr_to_vulkan_format(desc->format);
     out_info->tiling = VK_IMAGE_TILING_OPTIMAL;
     out_info->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    out_info->samples = VK_SAMPLE_COUNT_1_BIT;
+    // 1, 2, 4 or 8, checked: VkSampleCountFlagBits is the count itself.
+    out_info->samples = (VkSampleCountFlagBits)sample_count;
     out_info->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
     crgpuvulkan___image_usage_flags_internal(desc->usage, &out_info->usage);
@@ -181,11 +187,12 @@ CR_RESULT crgpu_image_create(
     if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
     if (CR_STALE(device, "crgpu_image_create", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
     if (!desc) return CR_RESULT_NULL_DESC;
-    const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_IMAGE_DESC);
+    uint32_t sample_count = 1;
+    const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count);
     if (base_sr != CR_SUCCESS) return base_sr;
     if (!out_image) return CR_RESULT_NULL_OUTPUT_PARAMETER;
 
-    const CR_RESULT descResult = crgpuvulkan___check_image_desc(device->_features, desc);
+    const CR_RESULT descResult = crgpuvulkan___check_image_desc(device->_features, &device->_adapter->_facts, desc, sample_count);
     if (descResult != CR_SUCCESS) return descResult;
     const CR_RESULT sizeResult = crgpu___internal_check_image_size(&device->_adapter->_facts.properties, desc);
     if (sizeResult != CR_SUCCESS) return sizeResult;
@@ -196,6 +203,8 @@ CR_RESULT crgpu_image_create(
     CR_BIRTH_IN(&result, &device->_shared->quarantine);
     result._device = *device;
     result._desc = *desc;
+    result._desc.base = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_DESC);
+    result._sample_count = sample_count;
     result._format_vk = convert_cr_to_vulkan_format(result._desc.format);
 
     // Get native Vulkan device handles
@@ -204,7 +213,7 @@ CR_RESULT crgpu_image_create(
     VkPhysicalDevice vk_physical_device = result._device._physical_device_vk;
 
     VkImageCreateInfo imageInfo;
-    crgpuvulkan___image_create_info(&result._desc, &imageInfo);
+    crgpuvulkan___image_create_info(&result._desc, sample_count, &imageInfo);
 
     const CR_RESULT limitsResult = crgpuvulkan___check_image_limits(vk_physical_device, &imageInfo);
     if (limitsResult != CR_SUCCESS) return limitsResult;
@@ -347,6 +356,8 @@ CR_RESULT crgpu_image_view_create(
             (desc->subresource_range.array_layer_count == 0 || desc->subresource_range.array_layer_count % 6 != 0))
             return CR_RESULT_GPU_BUFFER_OR_IMAGE_VIEW_RANGE_OUT_OF_SCOPE;
     }
+    // A multisampled image's views are 2D (card A4), on every backend.
+    if (image->_sample_count > 1 && desc->type != CRGPU_IMAGE_VIEW_TYPE_2D) return CR_RESULT_GPU_INVALID_IMAGE_VIEW_TYPE;
     // The aspect rule of crgpu.h, the same on every backend.
     if (desc->subresource_range.aspect_mask == CRGPU_IMAGE_ASPECT_NONE) return CR_RESULT_DESC_INVALID_PARAMETERS;
     if (desc->subresource_range.aspect_mask & ~crgpuvulkan___internal_format_aspects(image->_desc.format))
@@ -439,3 +450,15 @@ CR_RESULT crgpu_image_view_get_desc(
 #endif
 
 #endif // CRGPU_COMPILE_VULKAN_API
+
+void crgpu___backend_view_facts(crgpu_image_view view, crgpu___view_facts *out) {
+    memset(out, 0, sizeof(*out));
+    if (!view) return;
+    const crgpu_image_vulkan *image = view->_desc.parent_image;
+    const uint32_t level = view->_desc.subresource_range.base_mip_level;
+    out->format = image->_desc.format;
+    out->sample_count = image->_sample_count;
+    out->usage = image->_desc.usage;
+    out->width = image->_desc.width >> level ? image->_desc.width >> level : 1;
+    out->height = image->_desc.height >> level ? image->_desc.height >> level : 1;
+}

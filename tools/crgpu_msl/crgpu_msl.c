@@ -8,7 +8,8 @@
  * SPIR-V, then this, then Apple's compiler.
  *
  *     crgpu_msl --platform macos|ios --msl-version <MMmmpp>
- *                 --reflection <reflection.json> <in.spv> <out.metal>
+ *                 --reflection <reflection.json>
+ *                 [--dynamic-uniform <set>:<binding>]... <in.spv> <out.metal>
  *
  * Every choice is the command line's: no platform and no Metal language
  * version is assumed. The module's one entry point keeps its name (main
@@ -29,6 +30,15 @@
  * layout with a combined image sampler (its sampler at 1024 + the binding)
  * and any layout of sparse bindings has, and it adds nothing past the last
  * member the module declares.
+ *
+ * Dynamic uniform buffers (card A3, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC):
+ * each --dynamic-uniform names one of the pipeline's, every one of its
+ * layouts', whether this module reads it or not. They stay members of
+ * their set's argument buffer, and SPIRV-Cross adds to each address the
+ * offset at its index in a buffer of uint at buffer index 25
+ * (add_dynamic_buffer, dynamic_offsets_buffer_index): the index is the
+ * binding's place in set then binding order, which is the order the
+ * backend writes a pipeline's offsets in.
  */
 
 #include <spirv_cross_c.h>
@@ -45,6 +55,10 @@
 #define CRGPU_MSL_PUSH_CONSTANTS_BUFFER 30
 #define CRGPU_MSL_SET_BUFFER_BASE (CRGPU_MSL_PUSH_CONSTANTS_BUFFER - CRGPU_MSL_MAX_SETS)
 #define CRGPU_MSL_COMBINED_SAMPLER_BASE 1024u
+/* The pipeline's dynamic offsets (card A3): one uint each, set by the
+ * backend at every bind with offsets; at most every binding of every set. */
+#define CRGPU_MSL_DYNAMIC_OFFSETS_BUFFER (CRGPU_MSL_SET_BUFFER_BASE - 1)
+#define CRGPU_MSL_MAX_DYNAMIC (CRGPU_MSL_MAX_SETS * 16)
 
 /* What the tool reads: a reflection file, nested this deep at most, and a
  * set's members, this many at most (Carrottus GPU's bindings per set, 32, each a
@@ -568,8 +582,33 @@ int main(int argc, char **argv) {
 	const char *reflection_path = NULL;
 	const char *in_path         = NULL;
 	const char *out_path        = NULL;
+	// The dynamic uniform buffers, each set * 65536 + binding, kept sorted.
+	unsigned long dynamic[CRGPU_MSL_MAX_DYNAMIC];
+	unsigned dynamic_count = 0;
 	for (int i = 1; i < argc; ++i) {
-		if (strcmp(argv[i], "--platform") == 0 && i + 1 < argc)
+		if (strcmp(argv[i], "--dynamic-uniform") == 0 && i + 1 < argc) {
+			const char *text = argv[++i];
+			char *end        = NULL;
+			const unsigned long set = strtoul(text, &end, 10);
+			if (end == text || *end != ':')
+				return fail("--dynamic-uniform is not <set>:<binding>", text);
+			const char *binding_text    = end + 1;
+			const unsigned long binding = strtoul(binding_text, &end, 10);
+			if (end == binding_text || *end || set >= CRGPU_MSL_MAX_SETS || binding > 65535)
+				return fail("--dynamic-uniform is not <set>:<binding> of a set below 4", text);
+			if (dynamic_count == CRGPU_MSL_MAX_DYNAMIC)
+				return fail("more --dynamic-uniform than a pipeline's sets hold", text);
+			const unsigned long key = set * 65536ul + binding;
+			unsigned at             = dynamic_count;
+			while (at > 0 && dynamic[at - 1] > key) {
+				dynamic[at] = dynamic[at - 1];
+				--at;
+			}
+			if (at > 0 && dynamic[at - 1] == key)
+				return fail("--dynamic-uniform names one binding twice", text);
+			dynamic[at] = key;
+			++dynamic_count;
+		} else if (strcmp(argv[i], "--platform") == 0 && i + 1 < argc)
 			platform = argv[++i];
 		else if (strcmp(argv[i], "--msl-version") == 0 && i + 1 < argc)
 			msl_version = argv[++i];
@@ -583,7 +622,8 @@ int main(int argc, char **argv) {
 			return fail("unexpected argument", argv[i]);
 	}
 	if (!platform || !msl_version || !reflection_path || !in_path || !out_path)
-		return fail("usage: crgpu_msl --platform macos|ios --msl-version <MMmmpp> --reflection <reflection.json> <in.spv> <out.metal>",
+		return fail("usage: crgpu_msl --platform macos|ios --msl-version <MMmmpp> --reflection <reflection.json> "
+		            "[--dynamic-uniform <set>:<binding>]... <in.spv> <out.metal>",
 		            NULL);
 	unsigned msl_platform;
 	if (strcmp(platform, "macos") == 0)
@@ -719,6 +759,7 @@ int main(int argc, char **argv) {
 	spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_ARGUMENT_BUFFERS_TIER, 1u);
 	spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_ENABLE_DECORATION_BINDING, SPVC_TRUE);
 	spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_FORCE_ACTIVE_ARGUMENT_BUFFER_RESOURCES, SPVC_TRUE);
+	spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_DYNAMIC_OFFSETS_BUFFER_INDEX, CRGPU_MSL_DYNAMIC_OFFSETS_BUFFER);
 	// No Y flip: clip space is +Y up on every backend (card S19).
 	spvc_compiler_install_compiler_options(compiler, options);
 
@@ -750,6 +791,13 @@ int main(int argc, char **argv) {
 				combined.msl_sampler = CRGPU_MSL_COMBINED_SAMPLER_BASE + binding;
 				spvc_compiler_msl_add_resource_binding_2(compiler, &combined);
 			}
+		}
+	}
+	for (unsigned i = 0; i < dynamic_count; ++i) {
+		if (spvc_compiler_msl_add_dynamic_buffer(compiler, (unsigned)(dynamic[i] / 65536ul), (unsigned)(dynamic[i] % 65536ul), i) !=
+		    SPVC_SUCCESS) {
+			fail("SPIRV-Cross dynamic buffer", spvc_context_get_last_error_string(context));
+			goto done;
 		}
 	}
 	{

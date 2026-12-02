@@ -2421,6 +2421,1883 @@ static void test_clip_depth(crgpu_device device, crgpu_command_queue queue, crgp
 	crgpu_shader_module_destroy(vertex);
 }
 
+// ---- Read-only depth (card A11) and the stencil test (card A5) --------------
+
+// A 16 x 16 target and a depth and stencil image (or depth alone, where the
+// adapter samples no depth and stencil format), the left half and the right
+// half drawn apart. Every quad is two triangles of clip positions with w 1
+// (objects_clip_vert): its z is its depth.
+#define DS_SIZE 16u
+
+enum {
+	DS_QUAD_LEFT,       // the left half, z 0.25
+	DS_QUAD_RIGHT,      // the right half, z 0.75
+	DS_QUAD_FULL,       // everything, z 0.5
+	DS_QUAD_TOP,        // the top half, z 0.5
+	DS_QUAD_PROBE,      // everything, z 0.4
+	DS_QUAD_FRONT,      // the left half, counter-clockwise (front)
+	DS_QUAD_BACK,       // the right half, clockwise (back)
+	DS_QUADS
+};
+
+// How the read-only pass is reached and what is read-only in it.
+enum {
+	DS_RO_IMAGE_BARRIER,    // DEPTH_STENCIL_READ_ONLY by crgpu_command_list_image_barrier()
+	DS_RO_PIPELINE_BARRIER, // the same by crgpu_command_list_pipeline_barrier()'s DEPTH_READ
+	DS_MIXED_DEPTH_RO,      // DEPTH_READ_ONLY_STENCIL_ATTACHMENT: depth sampled, stencil written
+	DS_MIXED_STENCIL_RO,    // DEPTH_ATTACHMENT_STENCIL_READ_ONLY: depth written, stencil tested
+	DS_CASES
+};
+
+static const char *const ds_case_names[DS_CASES] = {
+    "read-only depth by an image barrier",
+    "read-only depth by a pipeline barrier (DEPTH_READ)",
+    "depth read-only, stencil written",
+    "depth written, stencil read-only",
+};
+
+typedef struct ds_run {
+	CRGPU_FORMAT format;
+	bool stencil; // the format has a stencil aspect
+	crgpu_image target, depth;
+	crgpu_image_view target_view, depth_view, depth_sampled_view;
+	crgpu_buffer vertex_buffer;
+	crgpu_buffer_view vertices;
+	crgpu_buffer readback;
+	uint64_t row_pitch;
+	crgpu_descriptor_set set;
+	crgpu_graphics_pipeline write;          // depth ALWAYS, written; stencil REPLACE where stencil
+	crgpu_graphics_pipeline read;           // depth LESS, not written; samples depth
+	crgpu_graphics_pipeline read_stencil;   // read, and stencil REPLACE wherever depth passes
+	crgpu_graphics_pipeline stencil_equal;  // no depth test; stencil EQUAL, nothing written
+	crgpu_graphics_pipeline depth_write_eq; // depth ALWAYS, written; stencil EQUAL, nothing written
+	crgpu_graphics_pipeline probe;          // depth GREATER, not written
+	uint32_t which;
+	bool provoke; // draw with the depth-writing pipeline in the read-only pass
+	bool depth_only; // D32_FLOAT whatever the adapter samples
+} ds_run;
+
+static void ds_quad(float out[6][4], float x0, float y0, float x1, float y1, float z, bool clockwise) {
+	// Clip space is +Y up; counter-clockwise as seen is (x0,y0) (x1,y0) (x1,y1).
+	const float ccw[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
+	for (int v = 0; v < 6; ++v) {
+		const int k  = clockwise ? 5 - v : v;
+		out[v][0]    = ccw[k][0];
+		out[v][1]    = ccw[k][1];
+		out[v][2]    = z;
+		out[v][3]    = 1.0f;
+	}
+}
+
+static crgpu_stencil_face_desc ds_face(CRGPU_STENCIL_OP fail, CRGPU_STENCIL_OP pass, CRGPU_STENCIL_OP depth_fail, CRGPU_COMPARE_OP compare) {
+	crgpu_stencil_face_desc face;
+	face.fail_op       = fail;
+	face.pass_op       = pass;
+	face.depth_fail_op = depth_fail;
+	face.compare_op    = compare;
+	return face;
+}
+
+static crgpu_graphics_pipeline_stencil_desc ds_stencil(crgpu_stencil_face_desc front, crgpu_stencil_face_desc back, uint8_t read_mask,
+                                                       uint8_t write_mask) {
+	crgpu_graphics_pipeline_stencil_desc s;
+	memset(&s, 0, sizeof(s));
+	s.base.type  = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_STENCIL_DESC;
+	s.front      = front;
+	s.back       = back;
+	s.read_mask  = read_mask;
+	s.write_mask = write_mask;
+	return s;
+}
+
+// The clip shaders' pipeline over [format]: [fragment] with [layout] where
+// given, the depth test as asked, and [stencil] chained where given.
+static crgpu_graphics_pipeline_desc ds_pipeline_desc(crgpu_shader_module vertex, crgpu_shader_module fragment, crgpu_descriptor_set_layout layout,
+                                                     CRGPU_FORMAT format, bool depth_test, bool depth_write, CRGPU_COMPARE_OP compare,
+                                                     const crgpu_graphics_pipeline_stencil_desc *stencil, const char *name) {
+	crgpu_graphics_pipeline_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type                     = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC;
+	desc.base.next                     = stencil ? &stencil->base : NULL;
+	desc.debug_name                    = name;
+	desc.vertex_module                 = vertex;
+	desc.fragment_module               = fragment;
+	desc.vertex_attributes[0].location = 0;
+	desc.vertex_attributes[0].binding  = 0;
+	desc.vertex_attributes[0].format   = CRGPU_FORMAT_R32G32B32A32_FLOAT;
+	desc.vertex_attribute_count        = 1;
+	desc.vertex_bindings[0].binding    = 0;
+	desc.vertex_bindings[0].stride     = 4 * sizeof(float);
+	desc.vertex_binding_count          = 1;
+	desc.primitive_topology            = CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	desc.cull_mode                     = CRGPU_CULL_MODE_NONE;
+	desc.front_face_ccw                = true;
+	desc.depth_test_enable             = depth_test;
+	desc.depth_write_enable            = depth_write;
+	desc.depth_compare_op              = compare;
+	desc.color_attachment_formats[0]   = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	desc.color_attachment_count        = 1;
+	desc.depth_format                  = format;
+	if (layout) {
+		desc.descriptor_set_layouts[0]   = layout;
+		desc.descriptor_set_layout_count = 1;
+	}
+	desc.push_constant_ranges[0].stage_flags = CRGPU_SHADER_STAGE_FRAGMENT;
+	desc.push_constant_ranges[0].size        = 4 * sizeof(float);
+	desc.push_constant_range_count           = 1;
+	return desc;
+}
+
+static crgpu_graphics_pipeline ds_pipeline(crgpu_device device, const crgpu_graphics_pipeline_desc *desc) {
+	crgpu_graphics_pipeline pipeline = NULL;
+	const CR_RESULT sr               = crgpu_graphics_pipeline_create(device, desc, &pipeline);
+	if (sr != CR_SUCCESS)
+		fprintf(stderr, "  pipeline %s: %s\n", desc->debug_name, cr_result_str(sr));
+	CHECK(sr == CR_SUCCESS);
+	return pipeline;
+}
+
+static void ds_color(crgpu_command_list cmd, crgpu_graphics_pipeline pipeline, float r, float g, float b) {
+	const float color[4] = {r, g, b, 1.0f};
+	crgpu_command_list_push_graphics_constants(cmd, pipeline, 0, sizeof(color), color);
+}
+
+static void ds_draw(crgpu_command_list cmd, uint32_t quad) { crgpu_command_list_draw(cmd, 6, quad * 6); }
+
+// A pass over the target (loaded unless [clear]) and the depth attachment,
+// read-only in [layout] where it isn't 0.
+static void ds_begin(ds_run *r, crgpu_command_list cmd, bool clear, CRGPU_IMAGE_LAYOUT layout) {
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	crgpu_rendering_depth_read_only_desc read_only;
+	memset(&read_only, 0, sizeof(read_only));
+	read_only.base.type               = CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC;
+	read_only.depth_attachment_layout = layout;
+	pass.base.type                         = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.base.next                         = layout ? &read_only.base : NULL;
+	pass.color_attachments[0].image_view   = r->target_view;
+	pass.color_attachments[0].load_op      = clear ? CRGPU_LOAD_OP_CLEAR : CRGPU_LOAD_OP_LOAD;
+	pass.color_attachments[0].store_op     = CRGPU_STORE_OP_STORE;
+	pass.color_attachments[0].clear_color[0] = 0.4f;
+	pass.color_attachments[0].clear_color[1] = 0.4f;
+	pass.color_attachments[0].clear_color[2] = 0.4f;
+	pass.color_attachments[0].clear_color[3] = 1.0f;
+	pass.color_attachment_count            = 1;
+	pass.depth_attachment.image_view       = r->depth_view;
+	pass.depth_attachment.depth_load_op    = clear ? CRGPU_LOAD_OP_CLEAR : CRGPU_LOAD_OP_LOAD;
+	pass.depth_attachment.depth_store_op   = CRGPU_STORE_OP_STORE;
+	pass.depth_attachment.stencil_load_op  = clear ? CRGPU_LOAD_OP_CLEAR : CRGPU_LOAD_OP_LOAD;
+	pass.depth_attachment.stencil_store_op = CRGPU_STORE_OP_STORE;
+	pass.depth_attachment.clear_depth      = 1.0f;
+	pass.depth_attachment.clear_stencil    = 0;
+	pass.width                             = DS_SIZE;
+	pass.height                            = DS_SIZE;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	CRGPU_VIEWPORT viewport = {0.0f, 0.0f, (float)DS_SIZE, (float)DS_SIZE, 0.0f, 1.0f};
+	crgpu_command_list_set_viewports(cmd, 0, 1, &viewport);
+	CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)DS_SIZE, (float)DS_SIZE};
+	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &r->vertices);
+}
+
+static void ds_copy_out(ds_run *r, crgpu_command_list cmd) {
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(r->row_pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = DS_SIZE;
+	copy.height            = DS_SIZE;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_image_to_buffer(cmd, r->target, r->readback, &copy) == CR_SUCCESS);
+}
+
+static const CRGPU_IMAGE_LAYOUT ds_case_layouts[DS_CASES] = {
+    CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY,
+    CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY,
+    CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT,
+    CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY,
+};
+
+static void ds_depth_state(crgpu_command_list cmd, crgpu_image image, CRGPU_RESOURCE_STATE before, CRGPU_RESOURCE_STATE after) {
+	crgpu_image_barrier barrier;
+	memset(&barrier, 0, sizeof(barrier));
+	barrier.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_BARRIER;
+	barrier.image        = image;
+	barrier.state_before = before;
+	barrier.state_after  = after;
+	crgpu_command_list_pipeline_barrier(cmd, NULL, 0, &barrier, 1);
+}
+
+// Pass 1 writes depth (and stencil 7 on the left, 9 on the right) and
+// paints everything black; pass 2 is the case's read-only pass; pass 3,
+// for the mixed cases, reads back what pass 2 wrote.
+static void record_read_only_depth(crgpu_command_list cmd, void *context) {
+	ds_run *r                     = (ds_run *)context;
+	const CRGPU_IMAGE_LAYOUT ro = ds_case_layouts[r->which];
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	crgpu_command_list_image_barrier(cmd, r->depth, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+
+	ds_begin(r, cmd, true, 0);
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->write);
+	ds_color(cmd, r->write, 0.0f, 0.0f, 0.0f);
+	if (r->stencil)
+		crgpu_command_list_set_stencil_reference(cmd, 7);
+	ds_draw(cmd, DS_QUAD_LEFT);
+	if (r->stencil)
+		crgpu_command_list_set_stencil_reference(cmd, 9);
+	ds_draw(cmd, DS_QUAD_RIGHT);
+	crgpu_command_list_end_rendering(cmd);
+
+	if (r->which == DS_RO_PIPELINE_BARRIER)
+		ds_depth_state(cmd, r->depth, CRGPU_RESOURCE_STATE_DEPTH_WRITE, CRGPU_RESOURCE_STATE_DEPTH_READ);
+	else
+		crgpu_command_list_image_barrier(cmd, r->depth, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, ro);
+
+	ds_begin(r, cmd, false, ro);
+	if (r->which == DS_MIXED_STENCIL_RO) {
+		// Depth written where the stencil is 7 (the left half): green.
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->depth_write_eq);
+		crgpu_command_list_set_stencil_reference(cmd, 7);
+		ds_color(cmd, r->depth_write_eq, 0.0f, 1.0f, 0.0f);
+		ds_draw(cmd, DS_QUAD_FULL);
+	} else {
+		// z 0.5 passes LESS on the right (0.75) and not on the left (0.25);
+		// where it passes, the depth it samples there is the red.
+		crgpu_graphics_pipeline p = r->provoke ? r->write : r->which == DS_MIXED_DEPTH_RO ? r->read_stencil : r->read;
+		crgpu_command_list_bind_graphics_pipeline(cmd, p);
+		if (!r->provoke)
+			crgpu_command_list_bind_graphics_descriptor_sets(cmd, p, 0, &r->set, 1);
+		if (r->which == DS_MIXED_DEPTH_RO || (r->provoke && r->stencil))
+			crgpu_command_list_set_stencil_reference(cmd, 3);
+		ds_color(cmd, p, 0.0f, 0.2f, 0.8f);
+		ds_draw(cmd, DS_QUAD_FULL);
+	}
+	crgpu_command_list_end_rendering(cmd);
+
+	// The provoked misuse leaves the image as it is: a barrier out of the
+	// read-only layout would order nothing against the draw's write, which
+	// synchronization validation reports as a second message.
+	if (r->provoke) {
+		ds_copy_out(r, cmd);
+		return;
+	}
+	if (r->which == DS_RO_PIPELINE_BARRIER)
+		ds_depth_state(cmd, r->depth, CRGPU_RESOURCE_STATE_DEPTH_READ, CRGPU_RESOURCE_STATE_DEPTH_WRITE);
+	else
+		crgpu_command_list_image_barrier(cmd, r->depth, ro, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+
+	if (r->which == DS_MIXED_DEPTH_RO) {
+		// The stencil pass 2 wrote: 3 on the right only. The top half drawn
+		// blue where it is 3.
+		ds_begin(r, cmd, false, 0);
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->stencil_equal);
+		crgpu_command_list_set_stencil_reference(cmd, 3);
+		ds_color(cmd, r->stencil_equal, 0.0f, 0.0f, 1.0f);
+		ds_draw(cmd, DS_QUAD_TOP);
+		crgpu_command_list_end_rendering(cmd);
+	} else if (r->which == DS_MIXED_STENCIL_RO) {
+		// The depth pass 2 wrote: 0.5 on the left. z 0.4 passes GREATER
+		// nowhere (0.5 left, 0.75 right); over 0.25, unwritten, it would.
+		ds_begin(r, cmd, false, 0);
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->probe);
+		ds_color(cmd, r->probe, 1.0f, 0.0f, 0.0f);
+		ds_draw(cmd, DS_QUAD_PROBE);
+		crgpu_command_list_end_rendering(cmd);
+	}
+	ds_copy_out(r, cmd);
+}
+
+// The format test_read_only_depth renders and samples: the first depth and
+// stencil format the adapter takes as an attachment and samples, else
+// D32_FLOAT (depth alone: the mixed cases and the stencil test skipped).
+static CRGPU_FORMAT ds_choose_format(crgpu_adapter adapter, bool *out_stencil) {
+	const CRGPU_FORMAT candidates[2] = {CRGPU_FORMAT_D32_FLOAT_S8X24_UINT, CRGPU_FORMAT_D24_UNORM_S8_UINT};
+	const CRGPU_FORMAT_CAPABILITIES need = CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT | CRGPU_FORMAT_CAPABILITY_SAMPLED;
+	for (int i = 0; i < 2; ++i) {
+		CRGPU_FORMAT_CAPABILITIES caps = 0;
+		if (crgpu_adapter_get_format_capabilities(adapter, candidates[i], &caps) == CR_SUCCESS && (caps & need) == need) {
+			*out_stencil = true;
+			return candidates[i];
+		}
+	}
+	*out_stencil = false;
+	return CRGPU_FORMAT_D32_FLOAT;
+}
+
+static crgpu_image ds_make_depth(crgpu_device device, CRGPU_FORMAT format) {
+	crgpu_image_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type                       = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	desc.usage                           = CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT | CRGPU_IMAGE_USAGE_SAMPLED;
+	desc.type                            = CRGPU_IMAGE_TYPE_2D;
+	desc.format                          = format;
+	desc.clear_value.format              = format;
+	desc.clear_value.depth_stencil.depth = 1.0f;
+	desc.width                           = DS_SIZE;
+	desc.height                          = DS_SIZE;
+	desc.depth                           = 1;
+	desc.array_layers                    = 1;
+	desc.mip_levels                      = 1;
+	desc.debug_name                      = "read-only depth image";
+	crgpu_image image                    = NULL;
+	CHECK(crgpu_image_create(device, &desc, &image) == CR_SUCCESS);
+	return image;
+}
+
+// Everything test_read_only_depth and test_stencil draw with, made once.
+static bool ds_setup(ds_run *r, crgpu_device device, crgpu_adapter adapter, crgpu_shader_module vertex, crgpu_shader_module clip_fragment,
+                     crgpu_shader_module read_fragment, crgpu_descriptor_set_layout layout, crgpu_descriptor_pool pool) {
+	if (r->depth_only) {
+		r->format  = CRGPU_FORMAT_D32_FLOAT;
+		r->stencil = false;
+	} else {
+		r->format = ds_choose_format(adapter, &r->stencil);
+	}
+	float quads[DS_QUADS][6][4];
+	ds_quad(quads[DS_QUAD_LEFT], -1.0f, -1.0f, 0.0f, 1.0f, 0.25f, false);
+	ds_quad(quads[DS_QUAD_RIGHT], 0.0f, -1.0f, 1.0f, 1.0f, 0.75f, false);
+	ds_quad(quads[DS_QUAD_FULL], -1.0f, -1.0f, 1.0f, 1.0f, 0.5f, false);
+	ds_quad(quads[DS_QUAD_TOP], -1.0f, 0.0f, 1.0f, 1.0f, 0.5f, false);
+	ds_quad(quads[DS_QUAD_PROBE], -1.0f, -1.0f, 1.0f, 1.0f, 0.4f, false);
+	ds_quad(quads[DS_QUAD_FRONT], -1.0f, -1.0f, 0.0f, 1.0f, 0.5f, false);
+	ds_quad(quads[DS_QUAD_BACK], 0.0f, -1.0f, 1.0f, 1.0f, 0.5f, true);
+	r->vertex_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(quads), quads);
+	r->vertices      = make_view(r->vertex_buffer, 0, 4 * sizeof(float), sizeof(quads));
+	r->target = make_image(device, NULL, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC, CRGPU_FORMAT_R8G8B8A8_UNORM, DS_SIZE,
+	                       DS_SIZE, "read-only depth target");
+	r->depth  = ds_make_depth(device, r->format);
+	r->target_view        = make_image_view(r->target, CRGPU_IMAGE_ASPECT_COLOR);
+	r->depth_view         = make_image_view(r->depth, CRGPU_IMAGE_ASPECT_DEPTH | (r->stencil ? CRGPU_IMAGE_ASPECT_STENCIL : 0));
+	r->depth_sampled_view = make_image_view(r->depth, CRGPU_IMAGE_ASPECT_DEPTH);
+	uint64_t total        = 0;
+	if (r->target) {
+		crgpu_image_get_buffer_copy_size(r->target, 0, &r->row_pitch, &total);
+		r->readback = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, total, NULL);
+	}
+	if (pool && layout) {
+		crgpu_descriptor_set_desc set_desc;
+		memset(&set_desc, 0, sizeof(set_desc));
+		set_desc.base.type      = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_DESC;
+		set_desc.pool           = pool;
+		set_desc.set_layouts[0] = layout;
+		set_desc.set_count      = 1;
+		CHECK(crgpu_descriptor_set_create(device, &set_desc, &r->set) == CR_SUCCESS);
+	}
+	const crgpu_stencil_face_desc replace = ds_face(CRGPU_STENCIL_OP_KEEP, CRGPU_STENCIL_OP_REPLACE, CRGPU_STENCIL_OP_KEEP, CRGPU_COMPARE_OP_ALWAYS);
+	const crgpu_stencil_face_desc equal   = ds_face(CRGPU_STENCIL_OP_KEEP, CRGPU_STENCIL_OP_KEEP, CRGPU_STENCIL_OP_KEEP, CRGPU_COMPARE_OP_EQUAL);
+	const crgpu_graphics_pipeline_stencil_desc s_replace = ds_stencil(replace, replace, 0xFF, 0xFF);
+	const crgpu_graphics_pipeline_stencil_desc s_equal   = ds_stencil(equal, equal, 0xFF, 0x00);
+	const crgpu_graphics_pipeline_stencil_desc *maybe_replace = r->stencil ? &s_replace : NULL;
+	crgpu_graphics_pipeline_desc d;
+	d        = ds_pipeline_desc(vertex, clip_fragment, NULL, r->format, true, true, CRGPU_COMPARE_OP_ALWAYS, maybe_replace, "ds write");
+	r->write = ds_pipeline(device, &d);
+	d        = ds_pipeline_desc(vertex, read_fragment, layout, r->format, true, false, CRGPU_COMPARE_OP_LESS, NULL, "ds read");
+	r->read  = ds_pipeline(device, &d);
+	d        = ds_pipeline_desc(vertex, clip_fragment, NULL, r->format, true, false, CRGPU_COMPARE_OP_GREATER, NULL, "ds probe");
+	r->probe = ds_pipeline(device, &d);
+	if (r->stencil) {
+		d                 = ds_pipeline_desc(vertex, read_fragment, layout, r->format, true, false, CRGPU_COMPARE_OP_LESS, &s_replace, "ds read stencil");
+		r->read_stencil   = ds_pipeline(device, &d);
+		d                 = ds_pipeline_desc(vertex, clip_fragment, NULL, r->format, false, false, CRGPU_COMPARE_OP_ALWAYS, &s_equal, "ds stencil equal");
+		r->stencil_equal  = ds_pipeline(device, &d);
+		d                 = ds_pipeline_desc(vertex, clip_fragment, NULL, r->format, true, true, CRGPU_COMPARE_OP_ALWAYS, &s_equal, "ds depth write eq");
+		r->depth_write_eq = ds_pipeline(device, &d);
+	}
+	return r->vertices && r->target_view && r->depth_view && r->depth_sampled_view && r->readback && r->write && r->read && r->probe &&
+	       (!layout || r->set) && (!r->stencil || (r->read_stencil && r->stencil_equal && r->depth_write_eq));
+}
+
+static void ds_teardown(ds_run *r) {
+	crgpu_graphics_pipeline_destroy(r->depth_write_eq);
+	crgpu_graphics_pipeline_destroy(r->stencil_equal);
+	crgpu_graphics_pipeline_destroy(r->read_stencil);
+	crgpu_graphics_pipeline_destroy(r->probe);
+	crgpu_graphics_pipeline_destroy(r->read);
+	crgpu_graphics_pipeline_destroy(r->write);
+	crgpu_buffer_destroy(r->readback);
+	crgpu_image_view_destroy(r->depth_sampled_view);
+	crgpu_image_view_destroy(r->depth_view);
+	crgpu_image_view_destroy(r->target_view);
+	crgpu_image_destroy(r->depth);
+	crgpu_image_destroy(r->target);
+	crgpu_buffer_view_destroy(r->vertices);
+	crgpu_buffer_destroy(r->vertex_buffer);
+}
+
+// The four quadrants' middles: top left, top right, bottom left, bottom
+// right, each against its expected colour.
+static bool ds_quadrants_are(ds_run *r, const int want[4][3], const char *what) {
+	uint64_t total = r->row_pitch * DS_SIZE;
+	void *mapped   = NULL;
+	CHECK(crgpu_buffer_map(r->readback, 0, total, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return false;
+	CHECK(crgpu_buffer_invalidate(r->readback, 0, total) == CR_SUCCESS);
+	const uint32_t xs[4] = {DS_SIZE / 4, DS_SIZE * 3 / 4, DS_SIZE / 4, DS_SIZE * 3 / 4};
+	const uint32_t ys[4] = {DS_SIZE / 4, DS_SIZE / 4, DS_SIZE * 3 / 4, DS_SIZE * 3 / 4};
+	bool all             = true;
+	for (int q = 0; q < 4; ++q)
+		if (!pixel_is((const uint8_t *)mapped, (uint32_t)r->row_pitch, xs[q], ys[q], want[q][0], want[q][1], want[q][2], 255)) {
+			fprintf(stderr, "  %s: quadrant %d\n", what, q);
+			all = false;
+		}
+	crgpu_buffer_unmap(r->readback);
+	return all;
+}
+
+// The depth sampled through the read-only view in the pass that tests
+// against it: 0.75, as 8 bits.
+#define DS_SAMPLED_75 191
+
+static void ds_write_set(crgpu_device device, ds_run *r, CRGPU_IMAGE_LAYOUT layout) {
+	crgpu_descriptor_image_info info;
+	info.image_view   = r->depth_sampled_view;
+	info.image_layout = layout;
+	crgpu_write_descriptor_set write;
+	memset(&write, 0, sizeof(write));
+	write.base.type        = CR_STRUCT_TYPE_GPU_WRITE_DESCRIPTOR_SET;
+	write.dst_set          = r->set;
+	write.dst_binding      = 0;
+	write.descriptor_count = 1;
+	write.descriptor_type  = CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	write.image_info       = &info;
+	crgpu_device_update_descriptor_sets(device, &write, 1);
+}
+
+static crgpu_descriptor_set_layout ds_make_layout(crgpu_device device) {
+	crgpu_descriptor_set_layout_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type                   = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC;
+	desc.bindings[0].binding         = 0;
+	desc.bindings[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	desc.bindings[0].count           = 1;
+	desc.bindings[0].stage_flags     = CRGPU_SHADER_STAGE_FRAGMENT;
+	desc.binding_count               = 1;
+	crgpu_descriptor_set_layout layout = NULL;
+	CHECK(crgpu_descriptor_set_layout_create(device, &desc, &layout) == CR_SUCCESS);
+	return layout;
+}
+
+static crgpu_descriptor_pool ds_make_pool(crgpu_device device) {
+	crgpu_descriptor_pool_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type                     = CR_STRUCT_TYPE_GPU_DESCRIPTOR_POOL_DESC;
+	desc.max_sets                      = 1;
+	desc.pool_sizes[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	desc.pool_sizes[0].count           = 1;
+	desc.pool_size_count               = 1;
+	crgpu_descriptor_pool pool         = NULL;
+	CHECK(crgpu_descriptor_pool_create(device, &desc, &pool) == CR_SUCCESS);
+	return pool;
+}
+
+// ---- The begin call's refusals with the read-only chain (card A11) ---------
+
+// Whether a pass is open on [cmd]: crgpu_command_list_dispatch_indirect()
+// refuses inside one before it reads the buffer's usage, and [probe] has
+// no INDIRECT usage, so neither answer records anything.
+static bool ds_pass_open(crgpu_command_list cmd, crgpu_buffer probe) {
+	const CR_RESULT sr = crgpu_command_list_dispatch_indirect(cmd, probe, 0);
+	CHECK(sr == CR_RESULT_GPU_COMMAND_INSIDE_RENDERING || sr == CR_RESULT_GPU_INVALID_BUFFER_USAGE);
+	return sr == CR_RESULT_GPU_COMMAND_INSIDE_RENDERING;
+}
+
+typedef struct ds_refusal {
+	const char *what;
+	bool chained;
+	bool no_view;
+	bool twice;
+	bool foreign;
+	CRGPU_IMAGE_LAYOUT layout;
+	CRGPU_LOAD_OP depth_load;
+	CRGPU_STORE_OP depth_store;
+	CRGPU_LOAD_OP stencil_load;
+	CRGPU_STORE_OP stencil_store;
+	bool needs_stencil; // only on a format with stencil
+	bool needs_depth_only; // only on a format without stencil
+} ds_refusal;
+
+typedef struct ds_refusal_run {
+	ds_run *r;
+	crgpu_buffer probe;
+	const ds_refusal *cases;
+	uint32_t count;
+	uint32_t refused, opened;
+} ds_refusal_run;
+
+static void record_read_only_refusals(crgpu_command_list cmd, void *context) {
+	ds_refusal_run *rr = (ds_refusal_run *)context;
+	ds_run *r          = rr->r;
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	crgpu_command_list_image_barrier(cmd, r->depth, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY);
+	for (uint32_t i = 0; i < rr->count; ++i) {
+		const ds_refusal *c = &rr->cases[i];
+		if ((c->needs_stencil && !r->stencil) || (c->needs_depth_only && r->stencil))
+			continue;
+		crgpu_rendering_depth_read_only_desc read_only[2];
+		memset(read_only, 0, sizeof(read_only));
+		read_only[0].base.type               = CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC;
+		read_only[0].depth_attachment_layout = c->layout;
+		read_only[1]                         = read_only[0];
+		if (c->twice)
+			read_only[0].base.next = &read_only[1].base;
+		if (c->foreign)
+			read_only[0].base.type = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_STENCIL_DESC;
+		crgpu_rendering_begin_desc pass;
+		memset(&pass, 0, sizeof(pass));
+		pass.base.type                         = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+		pass.base.next                         = c->chained ? &read_only[0].base : NULL;
+		pass.color_attachments[0].image_view   = r->target_view;
+		pass.color_attachments[0].load_op      = CRGPU_LOAD_OP_CLEAR;
+		pass.color_attachments[0].store_op     = CRGPU_STORE_OP_STORE;
+		pass.color_attachments[0].clear_color[0] = 1.0f;
+		pass.color_attachments[0].clear_color[3] = 1.0f;
+		pass.color_attachment_count            = 1;
+		pass.depth_attachment.image_view       = c->no_view ? NULL : r->depth_view;
+		pass.depth_attachment.depth_load_op    = c->depth_load;
+		pass.depth_attachment.depth_store_op   = c->depth_store;
+		pass.depth_attachment.stencil_load_op  = c->stencil_load;
+		pass.depth_attachment.stencil_store_op = c->stencil_store;
+		pass.width                             = DS_SIZE;
+		pass.height                            = DS_SIZE;
+		crgpu_command_list_begin_rendering(cmd, &pass);
+		if (ds_pass_open(cmd, rr->probe)) {
+			fprintf(stderr, "  begin with %s: a pass was begun\n", c->what);
+			crgpu_command_list_end_rendering(cmd);
+			++rr->opened;
+		} else {
+			++rr->refused;
+		}
+	}
+	// The accepted form, so the probe is seen to tell the two apart.
+	crgpu_rendering_depth_read_only_desc ok;
+	memset(&ok, 0, sizeof(ok));
+	ok.base.type               = CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC;
+	ok.depth_attachment_layout = CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY;
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                         = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.base.next                         = &ok.base;
+	pass.color_attachments[0].image_view   = r->target_view;
+	pass.color_attachments[0].load_op      = CRGPU_LOAD_OP_CLEAR;
+	pass.color_attachments[0].store_op     = CRGPU_STORE_OP_STORE;
+	pass.color_attachments[0].clear_color[0] = 0.4f;
+	pass.color_attachments[0].clear_color[1] = 0.4f;
+	pass.color_attachments[0].clear_color[2] = 0.4f;
+	pass.color_attachments[0].clear_color[3] = 1.0f;
+	pass.color_attachment_count            = 1;
+	pass.depth_attachment.image_view       = r->depth_view;
+	pass.depth_attachment.depth_load_op    = CRGPU_LOAD_OP_LOAD;
+	pass.depth_attachment.depth_store_op   = CRGPU_STORE_OP_STORE;
+	pass.depth_attachment.stencil_load_op  = CRGPU_LOAD_OP_LOAD;
+	pass.depth_attachment.stencil_store_op = CRGPU_STORE_OP_STORE;
+	pass.width                             = DS_SIZE;
+	pass.height                            = DS_SIZE;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	CHECK(ds_pass_open(cmd, rr->probe));
+	crgpu_command_list_end_rendering(cmd);
+	ds_copy_out(r, cmd);
+}
+
+static void test_read_only_refusals(ds_run *r, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
+                                    crgpu_command_list cmd) {
+	const CRGPU_LOAD_OP L = CRGPU_LOAD_OP_LOAD, C = CRGPU_LOAD_OP_CLEAR, LD = CRGPU_LOAD_OP_DONT_CARE;
+	const CRGPU_STORE_OP S = CRGPU_STORE_OP_STORE, SD = CRGPU_STORE_OP_DONT_CARE;
+	const CRGPU_IMAGE_LAYOUT RO = CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY;
+	const ds_refusal cases[] = {
+	    // what                                         chained no_view twice  foreign layout                                               dl dst sl sst  stencil depth-only
+	    {"another type in the chain", true, false, false, true, RO, L, S, L, S, false, false},
+	    {"the read-only struct twice", true, false, true, false, RO, L, S, L, S, false, false},
+	    {"no depth attachment", true, true, false, false, RO, L, S, L, S, false, false},
+	    {"layout 0 (UNDEFINED)", true, false, false, false, CRGPU_IMAGE_LAYOUT_UNDEFINED, L, S, L, S, false, false},
+	    {"layout DEPTH_STENCIL_ATTACHMENT_OPTIMAL", true, false, false, false, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, L, S, L, S, false, false},
+	    {"layout SHADER_READ_ONLY", true, false, false, false, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, L, S, L, S, false, false},
+	    {"layout 11, past the last", true, false, false, false, 11, L, S, L, S, false, false},
+	    {"a mixed layout on a depth format", true, false, false, false, CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT, L, S, L, S, false, true},
+	    {"the other mixed layout on a depth format", true, false, false, false, CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY, L, S, L, S, false, true},
+	    {"read-only depth cleared", true, false, false, false, RO, C, S, L, S, false, false},
+	    {"read-only depth loaded don't-care", true, false, false, false, RO, LD, S, L, S, false, false},
+	    {"read-only depth stored don't-care", true, false, false, false, RO, L, SD, L, S, false, false},
+	    {"read-only stencil cleared", true, false, false, false, RO, L, S, C, S, true, false},
+	    {"read-only stencil stored don't-care", true, false, false, false, RO, L, S, L, SD, true, false},
+	    {"mixed: read-only depth cleared", true, false, false, false, CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT, C, S, C, S, true, false},
+	    {"mixed: read-only stencil stored don't-care", true, false, false, false, CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY, C, S, L, SD, true,
+	     false},
+	};
+	ds_refusal_run rr;
+	memset(&rr, 0, sizeof(rr));
+	rr.r     = r;
+	rr.cases = cases;
+	rr.count = (uint32_t)(sizeof(cases) / sizeof(cases[0]));
+	rr.probe = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE, 64, NULL);
+	if (!rr.probe)
+		return;
+	run_once(queue, allocator, cmd, record_read_only_refusals, &rr);
+	CHECK(rr.opened == 0);
+	CHECK(rr.refused > 0);
+	// The last pass cleared to the image's 0.4 grey; a refused begin cleared
+	// nothing and drew nothing.
+	const int grey[4][3] = {{102, 102, 102}, {102, 102, 102}, {102, 102, 102}, {102, 102, 102}};
+	CHECK(ds_quadrants_are(r, grey, "after the refused begins"));
+	printf("crgpu_objects_test: read-only depth: %u begins refused, nothing recorded for any (%s)\n", rr.refused,
+	       r->stencil ? "depth and stencil" : "depth only");
+	crgpu_buffer_destroy(rr.probe);
+}
+
+// ---- Read-only depth (card A11) ---------------------------------------------
+
+static void test_read_only_depth(ds_run *r, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
+                                 crgpu_command_list cmd) {
+	uint32_t run = 0, wrong = 0;
+	for (uint32_t c = 0; c < DS_CASES; ++c) {
+		if ((c == DS_MIXED_DEPTH_RO || c == DS_MIXED_STENCIL_RO) && !r->stencil)
+			continue;
+		r->which = c;
+		if (c != DS_MIXED_STENCIL_RO)
+			ds_write_set(device, r, ds_case_layouts[c]);
+		run_once(queue, allocator, cmd, record_read_only_depth, r);
+		++run;
+		const int black[3]   = {0, 0, 0};
+		const int sampled[3] = {DS_SAMPLED_75, 51, 204};
+		int want[4][3];
+		switch (c) {
+		case DS_MIXED_DEPTH_RO: {
+			// The right's stencil written 3 in the read-only-depth pass: its
+			// top drawn blue by pass 3, its bottom still the sampled depth.
+			const int w[4][3] = {{0, 0, 0}, {0, 0, 255}, {0, 0, 0}, {DS_SAMPLED_75, 51, 204}};
+			memcpy(want, w, sizeof(want));
+			break;
+		}
+		case DS_MIXED_STENCIL_RO: {
+			// Green where the stencil (7, left) passed EQUAL; the depth it
+			// wrote there (0.5) keeps pass 3's z 0.4 out.
+			const int w[4][3] = {{0, 255, 0}, {0, 0, 0}, {0, 255, 0}, {0, 0, 0}};
+			memcpy(want, w, sizeof(want));
+			break;
+		}
+		default:
+			memcpy(want[0], black, sizeof(black));
+			memcpy(want[1], sampled, sizeof(sampled));
+			memcpy(want[2], black, sizeof(black));
+			memcpy(want[3], sampled, sizeof(sampled));
+			break;
+		}
+		if (!ds_quadrants_are(r, (const int(*)[3])want, ds_case_names[c]))
+			++wrong;
+	}
+	CHECK(wrong == 0);
+	printf("crgpu_objects_test: read-only depth (%s): %u cases tested against and sampled in one pass, %u wrong\n",
+	       r->stencil ? "depth and stencil" : "depth only", run, wrong);
+}
+
+// ---- The stencil test (card A5) ---------------------------------------------
+
+typedef struct stencil_run {
+	ds_run *r;
+	crgpu_graphics_pipeline writer;   // ALWAYS; front REPLACE, back INVERT
+	crgpu_graphics_pipeline tester;   // EQUAL, nothing written
+	crgpu_graphics_pipeline masked_writer; // ALWAYS REPLACE, write mask 0x0F
+	crgpu_graphics_pipeline low_tester;    // EQUAL, read mask 0x03
+	uint32_t which;
+} stencil_run;
+
+static void record_stencil(crgpu_command_list cmd, void *context) {
+	stencil_run *s = (stencil_run *)context;
+	ds_run *r      = s->r;
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	crgpu_command_list_image_barrier(cmd, r->depth, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	ds_begin(r, cmd, true, 0);
+	if (s->which == 0) {
+		// Faces: the front (left) REPLACEs with 5, the back (right) INVERTs
+		// 0 to 255. Then, in the same pass, the reference changed between
+		// two draws: red where the stencil is 5, green where it is 255.
+		crgpu_command_list_bind_graphics_pipeline(cmd, s->writer);
+		crgpu_command_list_set_stencil_reference(cmd, 5);
+		ds_color(cmd, s->writer, 0.0f, 0.0f, 0.0f);
+		ds_draw(cmd, DS_QUAD_FRONT);
+		ds_draw(cmd, DS_QUAD_BACK);
+		crgpu_command_list_bind_graphics_pipeline(cmd, s->tester);
+		crgpu_command_list_set_stencil_reference(cmd, 5);
+		ds_color(cmd, s->tester, 1.0f, 0.0f, 0.0f);
+		ds_draw(cmd, DS_QUAD_FULL);
+		crgpu_command_list_set_stencil_reference(cmd, 255);
+		ds_color(cmd, s->tester, 0.0f, 1.0f, 0.0f);
+		ds_draw(cmd, DS_QUAD_FULL);
+	} else {
+		// The masks: 0xFF REPLACEd through a write mask of 0x0F leaves 0x0F
+		// (left only; the right stays 0). Red where the full read finds
+		// 0x0F (the left: 0xFF there would be black); then over the top
+		// half, green where 0x0F read through a mask of 0x03 equals 0x03
+		// (the left's top; read whole, 0x0F would not).
+		crgpu_command_list_bind_graphics_pipeline(cmd, s->masked_writer);
+		crgpu_command_list_set_stencil_reference(cmd, 0xFF);
+		ds_color(cmd, s->masked_writer, 0.0f, 0.0f, 0.0f);
+		ds_draw(cmd, DS_QUAD_LEFT);
+		crgpu_command_list_bind_graphics_pipeline(cmd, s->tester);
+		crgpu_command_list_set_stencil_reference(cmd, 0x0F);
+		ds_color(cmd, s->tester, 1.0f, 0.0f, 0.0f);
+		ds_draw(cmd, DS_QUAD_FULL);
+		crgpu_command_list_bind_graphics_pipeline(cmd, s->low_tester);
+		crgpu_command_list_set_stencil_reference(cmd, 0x03);
+		ds_color(cmd, s->low_tester, 0.0f, 1.0f, 0.0f);
+		ds_draw(cmd, DS_QUAD_TOP);
+	}
+	crgpu_command_list_end_rendering(cmd);
+	ds_copy_out(r, cmd);
+}
+
+static void test_stencil(ds_run *r, crgpu_device device, crgpu_shader_module vertex, crgpu_shader_module fragment, crgpu_command_queue queue,
+                         crgpu_command_allocator allocator, crgpu_command_list cmd) {
+	if (!r->stencil) {
+		printf("crgpu_objects_test: stencil: no depth and stencil format sampled and rendered to, skipped\n");
+		return;
+	}
+	stencil_run s;
+	memset(&s, 0, sizeof(s));
+	s.r = r;
+	const crgpu_graphics_pipeline_stencil_desc faces = ds_stencil(
+	    ds_face(CRGPU_STENCIL_OP_ZERO, CRGPU_STENCIL_OP_REPLACE, CRGPU_STENCIL_OP_ZERO, CRGPU_COMPARE_OP_ALWAYS),
+	    ds_face(CRGPU_STENCIL_OP_ZERO, CRGPU_STENCIL_OP_INVERT, CRGPU_STENCIL_OP_ZERO, CRGPU_COMPARE_OP_ALWAYS), 0xFF, 0xFF);
+	const crgpu_stencil_face_desc equal = ds_face(CRGPU_STENCIL_OP_KEEP, CRGPU_STENCIL_OP_KEEP, CRGPU_STENCIL_OP_KEEP, CRGPU_COMPARE_OP_EQUAL);
+	const crgpu_stencil_face_desc replace = ds_face(CRGPU_STENCIL_OP_KEEP, CRGPU_STENCIL_OP_REPLACE, CRGPU_STENCIL_OP_KEEP, CRGPU_COMPARE_OP_ALWAYS);
+	const crgpu_graphics_pipeline_stencil_desc tested = ds_stencil(equal, equal, 0xFF, 0x00);
+	const crgpu_graphics_pipeline_stencil_desc masked = ds_stencil(replace, replace, 0xFF, 0x0F);
+	const crgpu_graphics_pipeline_stencil_desc low    = ds_stencil(equal, equal, 0x03, 0x00);
+	crgpu_graphics_pipeline_desc d;
+	d = ds_pipeline_desc(vertex, fragment, NULL, r->format, false, false, CRGPU_COMPARE_OP_ALWAYS, &faces, "stencil faces");
+	s.writer = ds_pipeline(device, &d);
+	d = ds_pipeline_desc(vertex, fragment, NULL, r->format, false, false, CRGPU_COMPARE_OP_ALWAYS, &tested, "stencil tested");
+	s.tester = ds_pipeline(device, &d);
+	d = ds_pipeline_desc(vertex, fragment, NULL, r->format, false, false, CRGPU_COMPARE_OP_ALWAYS, &masked, "stencil write mask");
+	s.masked_writer = ds_pipeline(device, &d);
+	d = ds_pipeline_desc(vertex, fragment, NULL, r->format, false, false, CRGPU_COMPARE_OP_ALWAYS, &low, "stencil read mask");
+	s.low_tester = ds_pipeline(device, &d);
+	uint32_t wrong = 0;
+	if (s.writer && s.tester && s.masked_writer && s.low_tester) {
+		s.which = 0;
+		run_once(queue, allocator, cmd, record_stencil, &s);
+		// Front (left) 5: red; back (right) 255: green.
+		const int faces_want[4][3] = {{255, 0, 0}, {0, 255, 0}, {255, 0, 0}, {0, 255, 0}};
+		if (!ds_quadrants_are(r, faces_want, "front REPLACE, back INVERT, two references in one pass"))
+			++wrong;
+		s.which = 1;
+		run_once(queue, allocator, cmd, record_stencil, &s);
+		// Left: 0x0F (red, then green on top through the 0x03 read mask);
+		// right: 0x00, never written or matched (the clear's grey).
+		const int masks_want[4][3] = {{0, 255, 0}, {102, 102, 102}, {255, 0, 0}, {102, 102, 102}};
+		if (!ds_quadrants_are(r, masks_want, "write mask 0x0F, read mask 0x03"))
+			++wrong;
+	}
+	CHECK(wrong == 0);
+	printf("crgpu_objects_test: stencil (%s): faces, references and both masks read back, %u wrong\n",
+	       r->format == CRGPU_FORMAT_D24_UNORM_S8_UINT ? "D24_UNORM_S8_UINT" : "D32_FLOAT_S8X24_UINT", wrong);
+	crgpu_graphics_pipeline_destroy(s.low_tester);
+	crgpu_graphics_pipeline_destroy(s.masked_writer);
+	crgpu_graphics_pipeline_destroy(s.tester);
+	crgpu_graphics_pipeline_destroy(s.writer);
+}
+
+// Every refusal of a stencil state, in the contract's order.
+static void expect_pipeline(crgpu_device device, const crgpu_graphics_pipeline_desc *desc, CR_RESULT want, const char *what) {
+	crgpu_graphics_pipeline pipeline = NULL;
+	const CR_RESULT sr               = crgpu_graphics_pipeline_create(device, desc, &pipeline);
+	if (sr != want)
+		fprintf(stderr, "  %s: %s, expected %s\n", what, cr_result_str(sr), cr_result_str(want));
+	CHECK(sr == want);
+	CHECK((sr == CR_SUCCESS) == (pipeline != NULL));
+	crgpu_graphics_pipeline_destroy(pipeline);
+}
+
+static void test_stencil_refusals(ds_run *r, crgpu_device device, crgpu_shader_module vertex, crgpu_shader_module fragment) {
+	const crgpu_stencil_face_desc keep = ds_face(CRGPU_STENCIL_OP_KEEP, CRGPU_STENCIL_OP_KEEP, CRGPU_STENCIL_OP_KEEP, CRGPU_COMPARE_OP_ALWAYS);
+	crgpu_graphics_pipeline_stencil_desc s = ds_stencil(keep, keep, 0xFF, 0xFF);
+	const CRGPU_FORMAT ds = r->stencil ? r->format : CRGPU_FORMAT_D32_FLOAT_S8X24_UINT;
+	crgpu_graphics_pipeline_desc d;
+	uint32_t n = 0;
+
+	// The chain: another type, the stencil struct twice; and a chain read
+	// before out_pipeline's null check.
+	crgpu_graphics_pipeline_stencil_desc second = s;
+	d = ds_pipeline_desc(vertex, fragment, NULL, ds, false, false, CRGPU_COMPARE_OP_ALWAYS, &s, "refused");
+	s.base.type = CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC;
+	expect_pipeline(device, &d, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "another type chained");
+	++n;
+	CHECK(crgpu_graphics_pipeline_create(device, &d, NULL) == CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN);
+	++n;
+	s.base.type = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_STENCIL_DESC;
+	s.base.next = &second.base;
+	expect_pipeline(device, &d, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "the stencil struct twice");
+	++n;
+	s.base.next = NULL;
+
+	// The format: no stencil aspect, then UNKNOWN; after the earlier checks
+	// (no fragment module wins).
+	d = ds_pipeline_desc(vertex, fragment, NULL, CRGPU_FORMAT_D32_FLOAT, false, false, CRGPU_COMPARE_OP_ALWAYS, &s, "refused");
+	expect_pipeline(device, &d, CR_RESULT_GPU_INVALID_FORMAT, "stencil on D32_FLOAT");
+	++n;
+	d.depth_format = CRGPU_FORMAT_D16_UNORM;
+	expect_pipeline(device, &d, CR_RESULT_GPU_INVALID_FORMAT, "stencil on D16_UNORM");
+	++n;
+	d.depth_format = CRGPU_FORMAT_UNKNOWN;
+	expect_pipeline(device, &d, CR_RESULT_GPU_INVALID_FORMAT, "stencil with no depth attachment");
+	++n;
+	d.fragment_module = NULL;
+	expect_pipeline(device, &d, CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED, "no fragment module before the stencil checks");
+	++n;
+
+	// Each operation and comparison, front then back, in field order: each
+	// case breaks one field and every later one, so the first is reported.
+	d = ds_pipeline_desc(vertex, fragment, NULL, ds, false, false, CRGPU_COMPARE_OP_ALWAYS, &s, "refused");
+	crgpu_stencil_face_desc *faces[2] = {&s.front, &s.back};
+	for (int f = 0; f < 2; ++f) {
+		for (int field = 0; field < 4; ++field) {
+			s.front = keep;
+			s.back  = keep;
+			// Every field from this one on, in this face and the back's.
+			for (int g = f; g < 2; ++g) {
+				for (int k = (g == f ? field : 0); k < 4; ++k) {
+					if (k == 0)
+						faces[g]->fail_op = 0;
+					if (k == 1)
+						faces[g]->pass_op = 9;
+					if (k == 2)
+						faces[g]->depth_fail_op = 0;
+					if (k == 3)
+						faces[g]->compare_op = 8;
+				}
+			}
+			const CR_RESULT want = field == 3 ? CR_RESULT_GPU_INVALID_COMPARE_OP : CR_RESULT_GPU_INVALID_STENCIL_OP;
+			expect_pipeline(device, &d, want, f == 0 ? "a front field" : "a back field");
+	++n;
+		}
+	}
+	// With every field valid it is made, where the adapter renders to a
+	// depth and stencil format.
+	s.front = keep;
+	s.back  = keep;
+	if (r->stencil) {
+		expect_pipeline(device, &d, CR_SUCCESS, "a valid stencil state");
+		++n;
+	}
+	printf("crgpu_objects_test: stencil: %u pipeline refusals in the contract's order\n", n);
+}
+
+// The read-only depth and stencil tests on the drawing device.
+static void test_depth_stencil(crgpu_adapter adapter, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
+                               crgpu_command_list cmd) {
+	crgpu_shader_module vertex    = make_module(device, &crgpu_test_objects_clip_vert, "ds vertex");
+	crgpu_shader_module fragment  = make_module(device, &crgpu_test_objects_clip_frag, "ds fragment");
+	crgpu_shader_module read      = make_module(device, &crgpu_test_objects_depth_read_frag, "ds depth read fragment");
+	crgpu_descriptor_set_layout layout = ds_make_layout(device);
+	crgpu_descriptor_pool pool    = ds_make_pool(device);
+	ds_run r;
+	memset(&r, 0, sizeof(r));
+	if (vertex && fragment && read && layout && pool && ds_setup(&r, device, adapter, vertex, fragment, read, layout, pool)) {
+		test_stencil_refusals(&r, device, vertex, fragment);
+		test_read_only_refusals(&r, device, queue, allocator, cmd);
+		test_read_only_depth(&r, device, queue, allocator, cmd);
+		test_stencil(&r, device, vertex, fragment, queue, allocator, cmd);
+	} else {
+		CHECK(!"the depth and stencil tests' objects were made");
+	}
+	ds_teardown(&r);
+	crgpu_descriptor_pool_destroy(pool);
+	crgpu_descriptor_set_layout_destroy(layout);
+	crgpu_shader_module_destroy(read);
+	crgpu_shader_module_destroy(fragment);
+	crgpu_shader_module_destroy(vertex);
+}
+
+// ---- Multisampling and resolve (card A4) ------------------------------------
+
+#define MS_SIZE 16
+
+typedef struct ms_run {
+	crgpu_device device;
+	crgpu_adapter adapter;
+	crgpu_command_queue queue;
+	crgpu_command_allocator allocator;
+	crgpu_command_list cmd;
+	crgpu_shader_module vertex, fragment;
+	crgpu_buffer vertex_buffer;
+	crgpu_buffer_view vertices;
+	crgpu_buffer probe; // ds_pass_open()'s
+	CRGPU_RESOLVE_MODES depth_modes;
+	CRGPU_FORMAT_CAPABILITIES color_caps, depth_caps;
+} ms_run;
+
+static uint32_t ms_sample_bit(uint32_t samples) {
+	return samples == 2 ? CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2 : samples == 4 ? CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4
+	                                                          : samples == 8   ? CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8
+	                                                                           : 0;
+}
+
+// The triangle every draw here is: a shallow edge from the bottom right to
+// the left side, across pixels at no sample pattern's angle, so edge pixels
+// are partly covered at any count. z 0.25. Then a quad over the whole target.
+static const float ms_vertices[9][4] = {
+    {-1.0f, -1.0f, 0.25f, 1.0f}, {0.9f, -1.0f, 0.25f, 1.0f}, {-1.0f, 0.37f, 0.25f, 1.0f},
+    {-1.0f, -1.0f, 0.5f, 1.0f},  {1.0f, -1.0f, 0.5f, 1.0f},  {1.0f, 1.0f, 0.5f, 1.0f},
+    {-1.0f, -1.0f, 0.5f, 1.0f},  {1.0f, 1.0f, 0.5f, 1.0f},   {-1.0f, 1.0f, 0.5f, 1.0f},
+};
+
+static crgpu_image ms_image(ms_run *m, CRGPU_IMAGE_USAGE usage, CRGPU_FORMAT format, uint32_t samples, uint32_t size, const char *name) {
+	crgpu_image_multisample_desc ms;
+	memset(&ms, 0, sizeof(ms));
+	ms.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC;
+	ms.sample_count = samples;
+	crgpu_image_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	desc.base.next          = &ms.base;
+	desc.usage              = usage;
+	desc.type               = CRGPU_IMAGE_TYPE_2D;
+	desc.format             = format;
+	desc.clear_value.format = format;
+	desc.width              = size;
+	desc.height             = size;
+	desc.depth              = 1;
+	desc.array_layers       = 1;
+	desc.mip_levels         = 1;
+	desc.debug_name         = name;
+	crgpu_image image       = NULL;
+	const CR_RESULT sr      = crgpu_image_create(m->device, &desc, &image);
+	if (sr != CR_SUCCESS)
+		fprintf(stderr, "  image %s: %s\n", name, cr_result_str(sr));
+	CHECK(sr == CR_SUCCESS);
+	return image;
+}
+
+static crgpu_graphics_pipeline_desc ms_pipeline_desc(ms_run *m, CRGPU_FORMAT depth_format, crgpu_graphics_pipeline_multisample_desc *ms,
+                                                     const char *name) {
+	crgpu_graphics_pipeline_desc d =
+	    ds_pipeline_desc(m->vertex, m->fragment, NULL, depth_format, depth_format != CRGPU_FORMAT_UNKNOWN, depth_format != CRGPU_FORMAT_UNKNOWN,
+	                     CRGPU_COMPARE_OP_ALWAYS, NULL, name);
+	d.base.next = ms ? &ms->base : NULL;
+	return d;
+}
+
+static crgpu_graphics_pipeline_multisample_desc ms_state(uint32_t samples, bool alpha_to_coverage) {
+	crgpu_graphics_pipeline_multisample_desc ms;
+	memset(&ms, 0, sizeof(ms));
+	ms.base.type         = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_MULTISAMPLE_DESC;
+	ms.sample_count      = samples;
+	ms.alpha_to_coverage = alpha_to_coverage;
+	return ms;
+}
+
+static void ms_expect_image(ms_run *m, const crgpu_image_desc *desc, CR_RESULT want, const char *what) {
+	crgpu_image image  = NULL;
+	const CR_RESULT sr = crgpu_image_create(m->device, desc, &image);
+	if (sr != want)
+		fprintf(stderr, "  image %s: %s, expected %s\n", what, cr_result_str(sr), cr_result_str(want));
+	CHECK(sr == want);
+	CHECK((sr == CR_SUCCESS) == (image != NULL));
+	crgpu_image_destroy(image);
+}
+
+// The first sample count of 2, 4, 8 a format with [caps] lacks, or 0.
+static uint32_t ms_missing_count(CRGPU_FORMAT_CAPABILITIES caps) {
+	const uint32_t counts[3] = {2, 4, 8};
+	const CRGPU_FORMAT_CAPABILITIES bits[3] = {CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2, CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4,
+	                                           CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8};
+	for (int i = 0; i < 3; ++i)
+		if (!(caps & bits[i]))
+			return counts[i];
+	return 0;
+}
+
+// A colour attachment format the adapter takes with fewer than all three
+// counts, and the count it lacks; UNKNOWN when every one has all three.
+static CRGPU_FORMAT ms_format_missing_a_count(crgpu_adapter adapter, uint32_t *out_count) {
+	const CRGPU_FORMAT candidates[] = {CRGPU_FORMAT_R32G32B32A32_FLOAT, CRGPU_FORMAT_R32G32B32A32_UINT, CRGPU_FORMAT_R16G16B16A16_FLOAT,
+	                                   CRGPU_FORMAT_R32G32_FLOAT,       CRGPU_FORMAT_R8G8B8A8_UNORM,    CRGPU_FORMAT_R32_FLOAT};
+	for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+		CRGPU_FORMAT_CAPABILITIES caps = 0;
+		if (crgpu_adapter_get_format_capabilities(adapter, candidates[i], &caps) != CR_SUCCESS)
+			continue;
+		if (!(caps & CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT))
+			continue;
+		const uint32_t missing = ms_missing_count(caps);
+		if (missing) {
+			*out_count = missing;
+			return candidates[i];
+		}
+	}
+	return CRGPU_FORMAT_UNKNOWN;
+}
+
+static void test_multisample_image_refusals(ms_run *m) {
+	uint32_t n = 0;
+	crgpu_image_multisample_desc ms, ms2;
+	memset(&ms, 0, sizeof(ms));
+	ms.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC;
+	ms.sample_count = 4;
+	ms2             = ms;
+	crgpu_image_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	desc.base.next    = &ms.base;
+	desc.usage        = CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT;
+	desc.type         = CRGPU_IMAGE_TYPE_2D;
+	desc.format       = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	desc.width        = MS_SIZE;
+	desc.height       = MS_SIZE;
+	desc.depth        = 1;
+	desc.array_layers = 1;
+	desc.mip_levels   = 1;
+	const crgpu_image_desc good = desc;
+
+	// The chain.
+	ms.base.next = &ms2.base;
+	ms_expect_image(m, &desc, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "the multisample struct twice");
+	++n;
+	ms.base.next = NULL;
+	ms.base.type = CR_STRUCT_TYPE_GPU_RENDERING_RESOLVE_DESC;
+	ms_expect_image(m, &desc, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "another type in the chain");
+	++n;
+	ms.base.type = CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC;
+	// The count, before everything else it decides.
+	const uint32_t bad_counts[5] = {0, 3, 5, 16, 32};
+	for (int i = 0; i < 5; ++i) {
+		ms.sample_count = bad_counts[i];
+		desc.type       = CRGPU_IMAGE_TYPE_3D; // also wrong: the count comes first
+		ms_expect_image(m, &desc, CR_RESULT_GPU_INVALID_SAMPLE_COUNT, "a sample count not 1, 2, 4 or 8");
+		++n;
+		desc.type = CRGPU_IMAGE_TYPE_2D;
+	}
+	ms.sample_count = 4;
+	// The type, then the usage, then levels, layers and cubes.
+	desc.type  = CRGPU_IMAGE_TYPE_3D;
+	desc.usage = CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_SAMPLED;
+	ms_expect_image(m, &desc, CR_RESULT_GPU_INVALID_IMAGE_TYPE, "a 3D multisampled image (usage wrong too)");
+	++n;
+	desc.type = CRGPU_IMAGE_TYPE_1D;
+	desc.height = 1;
+	ms_expect_image(m, &desc, CR_RESULT_GPU_INVALID_IMAGE_TYPE, "a 1D multisampled image");
+	++n;
+	desc        = good;
+	const CRGPU_IMAGE_USAGE bad_usages[4] = {CRGPU_IMAGE_USAGE_SAMPLED, CRGPU_IMAGE_USAGE_STORAGE, CRGPU_IMAGE_USAGE_TRANSFER_SRC,
+	                                         CRGPU_IMAGE_USAGE_TRANSFER_DST};
+	for (int i = 0; i < 4; ++i) {
+		desc.usage      = CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | bad_usages[i];
+		desc.mip_levels = 2; // also wrong: the usage comes first
+		ms_expect_image(m, &desc, CR_RESULT_GPU_INVALID_IMAGE_USAGE, "a multisampled image with a usage but the attachments'");
+		++n;
+	}
+	desc            = good;
+	desc.mip_levels = 2;
+	ms_expect_image(m, &desc, CR_RESULT_DESC_INVALID_PARAMETERS, "a multisampled image of two levels");
+	++n;
+	desc              = good;
+	desc.array_layers = 2;
+	ms_expect_image(m, &desc, CR_RESULT_DESC_INVALID_PARAMETERS, "a multisampled image of two layers");
+	++n;
+	desc              = good;
+	desc.array_layers = 6;
+	desc.cube_capable = true;
+	ms_expect_image(m, &desc, CR_RESULT_DESC_INVALID_PARAMETERS, "a cube-capable multisampled image");
+	++n;
+	// A count the format lacks, where some format lacks one.
+	uint32_t missing           = 0;
+	const CRGPU_FORMAT lacking = ms_format_missing_a_count(m->adapter, &missing);
+	if (lacking != CRGPU_FORMAT_UNKNOWN) {
+		desc            = good;
+		desc.format     = lacking;
+		ms.sample_count = missing;
+		ms_expect_image(m, &desc, CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED, "a count the format lacks");
+		++n;
+		ms.sample_count = 4;
+	} else {
+		printf("crgpu_objects_test: multisample: every colour format tried takes 2, 4 and 8 (SAMPLE_COUNT_NOT_SUPPORTED not reached)\n");
+	}
+	// A format that is no attachment: the usage is checked first, so a
+	// sampled-only format refuses on its count's bit.
+	desc        = good;
+	desc.format = CRGPU_FORMAT_R9G9B9E5_SHAREDEXP;
+	CRGPU_FORMAT_CAPABILITIES e5 = 0;
+	CHECK(crgpu_adapter_get_format_capabilities(m->adapter, desc.format, &e5) == CR_SUCCESS);
+	CHECK(!(e5 & (CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8)) ||
+	      (e5 & (CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT | CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT)));
+	if (!(e5 & CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT)) {
+		ms_expect_image(m, &desc, CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED, "a multisampled image of a format no attachment takes");
+		++n;
+	}
+	// One sample is an ordinary image, any usage.
+	desc            = good;
+	desc.usage      = CRGPU_IMAGE_USAGE_SAMPLED | CRGPU_IMAGE_USAGE_TRANSFER_DST;
+	desc.mip_levels = 2;
+	ms.sample_count = 1;
+	ms_expect_image(m, &desc, CR_SUCCESS, "a sample count of 1");
+	++n;
+	ms.sample_count = 4;
+	if (m->color_caps & CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4) {
+		desc       = good;
+		desc.usage = CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSIENT_ATTACHMENT;
+		ms_expect_image(m, &desc, CR_SUCCESS, "a transient 4x attachment");
+		++n;
+		// A view of it: 2D only.
+		crgpu_image image = ms_image(m, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT, CRGPU_FORMAT_R8G8B8A8_UNORM, 4, MS_SIZE, "4x for its views");
+		if (image) {
+			crgpu_image_view_desc vd;
+			memset(&vd, 0, sizeof(vd));
+			vd.base.type                           = CR_STRUCT_TYPE_GPU_IMAGE_VIEW_DESC;
+			vd.parent_image                        = image;
+			vd.type                                = CRGPU_IMAGE_VIEW_TYPE_2D_ARRAY;
+			vd.subresource_range.aspect_mask       = CRGPU_IMAGE_ASPECT_COLOR;
+			vd.subresource_range.mip_level_count   = 1;
+			vd.subresource_range.array_layer_count = 1;
+			crgpu_image_view view                  = NULL;
+			CHECK(crgpu_image_view_create(image, &vd, &view) == CR_RESULT_GPU_INVALID_IMAGE_VIEW_TYPE);
+			CHECK(view == NULL);
+			++n;
+			vd.type = CRGPU_IMAGE_VIEW_TYPE_2D;
+			CHECK(crgpu_image_view_create(image, &vd, &view) == CR_SUCCESS);
+			crgpu_image_view_destroy(view);
+			crgpu_image_destroy(image);
+		}
+	}
+	printf("crgpu_objects_test: multisample: %u image and view checks in the contract's order\n", n);
+}
+
+static void test_multisample_pipeline_refusals(ms_run *m) {
+	uint32_t n                                     = 0;
+	crgpu_graphics_pipeline_multisample_desc ms    = ms_state(4, false);
+	crgpu_graphics_pipeline_multisample_desc twice = ms_state(4, false);
+	crgpu_graphics_pipeline_desc d                 = ms_pipeline_desc(m, CRGPU_FORMAT_D32_FLOAT, &ms, "ms refused");
+	ms.base.next                                   = &twice.base;
+	expect_pipeline(m->device, &d, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "the multisample struct twice");
+	++n;
+	ms.base.next = NULL;
+	ms.base.type = CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC;
+	expect_pipeline(m->device, &d, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "the image's multisample struct on a pipeline");
+	++n;
+	ms.base.type = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_MULTISAMPLE_DESC;
+	// With a stencil state beside it, both in one chain.
+	const crgpu_stencil_face_desc keep = ds_face(CRGPU_STENCIL_OP_KEEP, CRGPU_STENCIL_OP_KEEP, CRGPU_STENCIL_OP_KEEP, CRGPU_COMPARE_OP_ALWAYS);
+	crgpu_graphics_pipeline_stencil_desc s = ds_stencil(keep, keep, 0xFF, 0xFF);
+	s.base.next                            = &ms.base;
+	d.base.next                            = &s.base;
+	ms.sample_count                        = 3;
+	// D32_FLOAT has no stencil: the stencil state's refusal comes first.
+	expect_pipeline(m->device, &d, CR_RESULT_GPU_INVALID_FORMAT, "a stencil state on D32_FLOAT before the count");
+	++n;
+	d.base.next = &ms.base;
+	const uint32_t bad_counts[4] = {0, 3, 6, 16};
+	for (int i = 0; i < 4; ++i) {
+		ms.sample_count = bad_counts[i];
+		expect_pipeline(m->device, &d, CR_RESULT_GPU_INVALID_SAMPLE_COUNT, "a pipeline's count not 1, 2, 4 or 8");
+		++n;
+	}
+	uint32_t missing           = 0;
+	const CRGPU_FORMAT lacking = ms_format_missing_a_count(m->adapter, &missing);
+	if (lacking != CRGPU_FORMAT_UNKNOWN) {
+		d.color_attachment_formats[0] = lacking;
+		ms.sample_count               = missing;
+		expect_pipeline(m->device, &d, CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED, "a colour format lacking the count");
+		++n;
+		d.color_attachment_formats[0] = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	}
+	const uint32_t depth_missing = ms_missing_count(m->depth_caps);
+	if (depth_missing) {
+		ms.sample_count = depth_missing;
+		expect_pipeline(m->device, &d, CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED, "D32_FLOAT (or the colour format) lacking the count");
+		++n;
+	}
+	ms.sample_count = 1;
+	ms.alpha_to_coverage = true;
+	expect_pipeline(m->device, &d, CR_SUCCESS, "one sample with alpha to coverage");
+	++n;
+	printf("crgpu_objects_test: multisample: %u pipeline checks in the contract's order\n", n);
+}
+
+// ---- The begin call's refusals with multisampled attachments and resolves ---
+
+typedef struct ms_begin_case {
+	const char *what;
+	crgpu_image_view color, depth;
+	crgpu_image_view color_resolve, depth_resolve;
+	CRGPU_RESOLVE_MODES mode;
+	bool resolve_chained, read_only, layered, open;
+} ms_begin_case;
+
+typedef struct ms_begin_run {
+	ms_run *m;
+	const ms_begin_case *cases;
+	uint32_t count;
+	uint32_t wrong;
+	crgpu_image_view barrier_views[16];
+	uint32_t barrier_count;
+	crgpu_image depth_images[4];
+	uint32_t depth_count;
+} ms_begin_run;
+
+static void record_multisample_begins(crgpu_command_list cmd, void *context) {
+	ms_begin_run *br = (ms_begin_run *)context;
+	for (uint32_t i = 0; i < br->barrier_count; ++i)
+		crgpu_command_list_image_barrier_view(cmd, br->barrier_views[i], CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	for (uint32_t i = 0; i < br->depth_count; ++i)
+		crgpu_command_list_image_barrier(cmd, br->depth_images[i], CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	for (uint32_t i = 0; i < br->count; ++i) {
+		const ms_begin_case *c = &br->cases[i];
+		crgpu_rendering_resolve_desc resolve;
+		memset(&resolve, 0, sizeof(resolve));
+		resolve.base.type              = CR_STRUCT_TYPE_GPU_RENDERING_RESOLVE_DESC;
+		resolve.color_resolve_views[0] = c->color_resolve;
+		resolve.depth_resolve_view     = c->depth_resolve;
+		resolve.depth_resolve_mode     = c->mode;
+		crgpu_rendering_depth_read_only_desc read_only;
+		memset(&read_only, 0, sizeof(read_only));
+		read_only.base.type               = CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC;
+		read_only.depth_attachment_layout = CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY;
+		read_only.base.next               = c->resolve_chained ? &resolve.base : NULL;
+		crgpu_rendering_begin_desc pass;
+		memset(&pass, 0, sizeof(pass));
+		pass.base.type = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+		pass.base.next = c->read_only ? &read_only.base : c->resolve_chained ? &resolve.base : NULL;
+		if (c->color) {
+			pass.color_attachments[0].image_view = c->color;
+			pass.color_attachments[0].load_op    = CRGPU_LOAD_OP_CLEAR;
+			pass.color_attachments[0].store_op   = CRGPU_STORE_OP_STORE;
+			pass.color_attachment_count          = 1;
+		}
+		pass.depth_attachment.image_view       = c->depth;
+		pass.depth_attachment.depth_load_op    = c->read_only ? CRGPU_LOAD_OP_LOAD : CRGPU_LOAD_OP_CLEAR;
+		pass.depth_attachment.depth_store_op   = CRGPU_STORE_OP_STORE;
+		pass.depth_attachment.stencil_load_op  = CRGPU_LOAD_OP_LOAD;
+		pass.depth_attachment.stencil_store_op = CRGPU_STORE_OP_STORE;
+		pass.depth_attachment.clear_depth      = 1.0f;
+		pass.width                             = MS_SIZE;
+		pass.height                            = MS_SIZE;
+		pass.layer_count                       = c->layered ? 1 : 0;
+		crgpu_command_list_begin_rendering(cmd, &pass);
+		const bool open = ds_pass_open(cmd, br->m->probe);
+		if (open)
+			crgpu_command_list_end_rendering(cmd);
+		if (open != c->open) {
+			fprintf(stderr, "  begin with %s: %s\n", c->what, open ? "a pass was begun" : "refused");
+			++br->wrong;
+		}
+	}
+}
+
+static crgpu_image ms_plain_image(ms_run *m, CRGPU_IMAGE_USAGE usage, CRGPU_FORMAT format, uint32_t size, const char *name) {
+	crgpu_image_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	desc.usage              = usage;
+	desc.type               = CRGPU_IMAGE_TYPE_2D;
+	desc.format             = format;
+	desc.clear_value.format = format;
+	desc.width              = size;
+	desc.height             = size;
+	desc.depth              = 1;
+	desc.array_layers       = 1;
+	desc.mip_levels         = 1;
+	desc.debug_name         = name;
+	crgpu_image image       = NULL;
+	CHECK(crgpu_image_create(m->device, &desc, &image) == CR_SUCCESS);
+	return image;
+}
+
+static void test_multisample_begin_refusals(ms_run *m, uint32_t samples) {
+	const CRGPU_FORMAT C = CRGPU_FORMAT_R8G8B8A8_UNORM, D = CRGPU_FORMAT_D32_FLOAT;
+	const CRGPU_IMAGE_USAGE CA = CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT, DA = CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT;
+	enum { MS_C, MS_D, ONE_C, ONE_D, ONE_C_SMALL, ONE_BGRA, ONE_C_NO_ATTACH, ONE_D_SMALL, MS_UINT, ONE_UINT, MS_DS, ONE_DS, MS_C_OTHER, IMAGES };
+	crgpu_image images[IMAGES] = {0};
+	crgpu_image_view views[IMAGES] = {0};
+	images[MS_C]            = ms_image(m, CA, C, samples, MS_SIZE, "begin: ms colour");
+	images[MS_D]            = ms_image(m, DA, D, samples, MS_SIZE, "begin: ms depth");
+	images[ONE_C]           = ms_plain_image(m, CA, C, MS_SIZE, "begin: colour");
+	images[ONE_D]           = ms_plain_image(m, DA, D, MS_SIZE, "begin: depth");
+	images[ONE_C_SMALL]     = ms_plain_image(m, CA, C, MS_SIZE / 2, "begin: small colour");
+	images[ONE_BGRA]        = ms_plain_image(m, CA, CRGPU_FORMAT_B8G8R8A8_UNORM, MS_SIZE, "begin: bgra");
+	images[ONE_C_NO_ATTACH] = ms_plain_image(m, CRGPU_IMAGE_USAGE_SAMPLED, C, MS_SIZE, "begin: sampled colour");
+	images[ONE_D_SMALL]     = ms_plain_image(m, DA, D, MS_SIZE / 2, "begin: small depth");
+	CRGPU_FORMAT_CAPABILITIES uint_caps = 0, ds_caps = 0;
+	CHECK(crgpu_adapter_get_format_capabilities(m->adapter, CRGPU_FORMAT_R8G8B8A8_UINT, &uint_caps) == CR_SUCCESS);
+	CHECK(!(uint_caps & CRGPU_FORMAT_CAPABILITY_RESOLVE));
+	if (uint_caps & ms_sample_bit(samples)) {
+		images[MS_UINT]  = ms_image(m, CA, CRGPU_FORMAT_R8G8B8A8_UINT, samples, MS_SIZE, "begin: ms uint");
+		images[ONE_UINT] = ms_plain_image(m, CA, CRGPU_FORMAT_R8G8B8A8_UINT, MS_SIZE, "begin: uint");
+	}
+	CHECK(crgpu_adapter_get_format_capabilities(m->adapter, CRGPU_FORMAT_D32_FLOAT_S8X24_UINT, &ds_caps) == CR_SUCCESS);
+	if (ds_caps & ms_sample_bit(samples)) {
+		images[MS_DS] = ms_image(m, DA, CRGPU_FORMAT_D32_FLOAT_S8X24_UINT, samples, MS_SIZE, "begin: ms depth-stencil");
+		images[ONE_DS] = ms_plain_image(m, DA, CRGPU_FORMAT_D32_FLOAT_S8X24_UINT, MS_SIZE, "begin: depth-stencil");
+	}
+	const uint32_t other = samples == 2 ? 4 : 2;
+	if (m->color_caps & ms_sample_bit(other))
+		images[MS_C_OTHER] = ms_image(m, CA, C, other, MS_SIZE, "begin: ms colour, another count");
+	for (int i = 0; i < IMAGES; ++i) {
+		if (!images[i])
+			continue;
+		const bool depth = i == MS_D || i == ONE_D || i == ONE_D_SMALL || i == MS_DS || i == ONE_DS;
+		const bool ds    = i == MS_DS || i == ONE_DS;
+		views[i]         = make_image_view(images[i], depth ? CRGPU_IMAGE_ASPECT_DEPTH | (ds ? CRGPU_IMAGE_ASPECT_STENCIL : 0) : CRGPU_IMAGE_ASPECT_COLOR);
+	}
+	// A depth mode the adapter lacks, if any.
+	CRGPU_RESOLVE_MODES unreported = 0;
+	const CRGPU_RESOLVE_MODES all[3] = {CRGPU_RESOLVE_MODE_SAMPLE_ZERO, CRGPU_RESOLVE_MODE_MIN, CRGPU_RESOLVE_MODE_MAX};
+	CRGPU_RESOLVE_MODES reported = 0;
+	for (int i = 0; i < 3; ++i) {
+		if (!(m->depth_modes & all[i]) && !unreported)
+			unreported = all[i];
+		if ((m->depth_modes & all[i]) && !reported)
+			reported = all[i];
+	}
+	const CRGPU_RESOLVE_MODES two = CRGPU_RESOLVE_MODE_MIN | CRGPU_RESOLVE_MODE_MAX;
+	const crgpu_image_view *v = views;
+	// what  colour depth  c-resolve d-resolve mode  chained read-only layered open
+	ms_begin_case cases[32];
+	uint32_t count = 0;
+#define MS_CASE(w, c, d, cr, dr, md, ch, ro, ly, op) cases[count++] = (ms_begin_case){w, c, d, cr, dr, md, ch, ro, ly, op}
+	MS_CASE("a multisampled colour and depth, no resolve", v[MS_C], v[MS_D], NULL, NULL, 0, false, false, false, true);
+	MS_CASE("a multisampled colour and a single-sampled depth", v[MS_C], v[ONE_D], NULL, NULL, 0, false, false, false, false);
+	MS_CASE("a single-sampled colour and a multisampled depth", v[ONE_C], v[MS_D], NULL, NULL, 0, false, false, false, false);
+	if (v[MS_C_OTHER])
+		MS_CASE("colour and depth of two counts", v[MS_C_OTHER], v[MS_D], NULL, NULL, 0, false, false, false, false);
+	MS_CASE("a resolve chained, nothing to resolve", v[MS_C], v[MS_D], NULL, NULL, 0, true, false, false, true);
+	MS_CASE("a colour resolve", v[MS_C], NULL, v[ONE_C], NULL, 0, true, false, false, true);
+	MS_CASE("a colour resolve in a layered pass", v[MS_C], NULL, v[ONE_C], NULL, 0, true, false, true, false);
+	MS_CASE("a colour resolve from a single-sampled attachment", v[ONE_C], NULL, v[ONE_C_SMALL], NULL, 0, true, false, false, false);
+	MS_CASE("a colour resolve into a multisampled image", v[MS_C], NULL, v[MS_C], NULL, 0, true, false, false, false);
+	MS_CASE("a colour resolve into another format", v[MS_C], NULL, v[ONE_BGRA], NULL, 0, true, false, false, false);
+	MS_CASE("a colour resolve into another size", v[MS_C], NULL, v[ONE_C_SMALL], NULL, 0, true, false, false, false);
+	MS_CASE("a colour resolve into an image with no attachment usage", v[MS_C], NULL, v[ONE_C_NO_ATTACH], NULL, 0, true, false, false, false);
+	if (v[MS_UINT])
+		MS_CASE("a colour resolve of an integer format", v[MS_UINT], NULL, v[ONE_UINT], NULL, 0, true, false, false, false);
+	if (reported) {
+		MS_CASE("a depth resolve", v[MS_C], v[MS_D], v[ONE_C], v[ONE_D], reported, true, false, false, true);
+		MS_CASE("a depth resolve with no depth attachment", v[MS_C], NULL, NULL, v[ONE_D], reported, true, false, false, false);
+		MS_CASE("a depth resolve with the depth read-only", NULL, v[MS_D], NULL, v[ONE_D], reported, true, true, false, false);
+		if (v[MS_DS])
+			MS_CASE("a depth resolve of a format with stencil", NULL, v[MS_DS], NULL, v[ONE_DS], reported, true, false, false, false);
+		MS_CASE("a depth resolve of mode 0", NULL, v[MS_D], NULL, v[ONE_D], 0, true, false, false, false);
+		MS_CASE("a depth resolve of two modes", NULL, v[MS_D], NULL, v[ONE_D], two, true, false, false, false);
+		MS_CASE("a depth resolve of a mode past the three", NULL, v[MS_D], NULL, v[ONE_D], 1u << 3, true, false, false, false);
+		if (unreported)
+			MS_CASE("a depth resolve of a mode the adapter lacks", NULL, v[MS_D], NULL, v[ONE_D], unreported, true, false, false, false);
+		MS_CASE("a depth resolve into a multisampled image", NULL, v[MS_D], NULL, v[MS_D], reported, true, false, false, false);
+		MS_CASE("a depth resolve into another size", NULL, v[MS_D], NULL, v[ONE_D_SMALL], reported, true, false, false, false);
+		MS_CASE("a depth resolve into a colour image", NULL, v[MS_D], NULL, v[ONE_C], reported, true, false, false, false);
+	} else {
+		printf("crgpu_objects_test: multisample: the adapter reports no depth resolve mode (its refusals not reached)\n");
+	}
+	// No depth here: the depth resolve case wrote ONE_D, and a pass clearing
+	// it again would need a barrier between the two.
+	MS_CASE("the plain single-sampled pass", v[ONE_C], NULL, NULL, NULL, 0, false, false, false, true);
+#undef MS_CASE
+	ms_begin_run br;
+	memset(&br, 0, sizeof(br));
+	br.m     = m;
+	br.cases = cases;
+	br.count = count;
+	const int colour_views[] = {MS_C, ONE_C, ONE_C_SMALL, ONE_BGRA, MS_UINT, ONE_UINT, MS_C_OTHER};
+	for (size_t i = 0; i < sizeof(colour_views) / sizeof(colour_views[0]); ++i)
+		if (views[colour_views[i]])
+			br.barrier_views[br.barrier_count++] = views[colour_views[i]];
+	const int depth_images[] = {MS_D, ONE_D, ONE_D_SMALL, MS_DS};
+	for (size_t i = 0; i < sizeof(depth_images) / sizeof(depth_images[0]); ++i)
+		if (images[depth_images[i]])
+			br.depth_images[br.depth_count++] = images[depth_images[i]];
+	if (images[ONE_DS] && br.depth_count < 4)
+		br.depth_images[br.depth_count++] = images[ONE_DS];
+	bool made = true;
+	for (int i = 0; i < ONE_D_SMALL + 1; ++i)
+		made = made && views[i];
+	CHECK(made);
+	if (made) {
+		run_once(m->queue, m->allocator, m->cmd, record_multisample_begins, &br);
+		CHECK(br.wrong == 0);
+		printf("crgpu_objects_test: multisample %ux: %u begins, each begun or refused as the contract says\n", samples, count);
+	}
+	for (int i = 0; i < IMAGES; ++i) {
+		crgpu_image_view_destroy(views[i]);
+		crgpu_image_destroy(images[i]);
+	}
+}
+
+// ---- Drawn and resolved, read back -------------------------------------------
+
+typedef struct ms_draw {
+	ms_run *m;
+	uint32_t samples;
+	bool transient;          // the multisampled colour is transient, not stored
+	bool alpha_to_coverage;  // the full quad at alpha 0.5, not the triangle
+	bool bundle;             // the draw is a bundle's
+	bool mismatch;           // the pipeline is of one sample: the provoked misuse
+	CRGPU_RESOLVE_MODES depth_mode; // 0: no depth attachment
+	crgpu_image ms_color, ms_depth, color, depth;
+	crgpu_image_view ms_color_view, ms_depth_view, color_view, depth_view;
+	crgpu_graphics_pipeline pipeline;
+	crgpu_command_allocator bundle_allocator;
+	crgpu_command_list bundle_list;
+	crgpu_buffer color_readback, depth_readback;
+	uint64_t color_pitch, depth_pitch;
+} ms_draw;
+
+static void ms_copy_out(crgpu_command_list cmd, crgpu_image_view view, crgpu_image image, crgpu_buffer readback, uint64_t pitch, bool depth) {
+	if (depth)
+		crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+	else
+		crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = MS_SIZE;
+	copy.height            = MS_SIZE;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_image_to_buffer(cmd, image, readback, &copy) == CR_SUCCESS);
+}
+
+static void ms_draw_commands(ms_draw *d, crgpu_command_list cmd) {
+	crgpu_command_list_bind_graphics_pipeline(cmd, d->pipeline);
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &d->m->vertices);
+	const float color[4] = {1.0f, 1.0f, 1.0f, d->alpha_to_coverage ? 0.5f : 1.0f};
+	crgpu_command_list_push_graphics_constants(cmd, d->pipeline, 0, sizeof(color), color);
+	if (d->alpha_to_coverage)
+		crgpu_command_list_draw(cmd, 6, 3);
+	else
+		crgpu_command_list_draw(cmd, 3, 0);
+}
+
+static void record_multisample_draw(crgpu_command_list cmd, void *context) {
+	ms_draw *d = (ms_draw *)context;
+	crgpu_command_list_image_barrier_view(cmd, d->ms_color_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	crgpu_command_list_image_barrier_view(cmd, d->color_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	if (d->depth_mode) {
+		crgpu_command_list_image_barrier(cmd, d->ms_depth, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+		crgpu_command_list_image_barrier(cmd, d->depth, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	}
+	crgpu_rendering_resolve_desc resolve;
+	memset(&resolve, 0, sizeof(resolve));
+	resolve.base.type              = CR_STRUCT_TYPE_GPU_RENDERING_RESOLVE_DESC;
+	resolve.color_resolve_views[0] = d->color_view;
+	resolve.depth_resolve_view     = d->depth_mode ? d->depth_view : NULL;
+	resolve.depth_resolve_mode     = d->depth_mode;
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                           = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.base.next                           = &resolve.base;
+	pass.color_attachments[0].image_view     = d->ms_color_view;
+	pass.color_attachments[0].load_op        = CRGPU_LOAD_OP_CLEAR;
+	pass.color_attachments[0].store_op       = d->transient ? CRGPU_STORE_OP_DONT_CARE : CRGPU_STORE_OP_STORE;
+	pass.color_attachments[0].clear_color[3] = 1.0f;
+	pass.color_attachment_count              = 1;
+	if (d->depth_mode) {
+		pass.depth_attachment.image_view       = d->ms_depth_view;
+		pass.depth_attachment.depth_load_op    = CRGPU_LOAD_OP_CLEAR;
+		pass.depth_attachment.depth_store_op   = CRGPU_STORE_OP_DONT_CARE;
+		pass.depth_attachment.stencil_load_op  = CRGPU_LOAD_OP_DONT_CARE;
+		pass.depth_attachment.stencil_store_op = CRGPU_STORE_OP_DONT_CARE;
+		pass.depth_attachment.clear_depth      = 1.0f;
+	}
+	pass.width                = MS_SIZE;
+	pass.height               = MS_SIZE;
+	pass.will_execute_bundles = d->bundle;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	CRGPU_VIEWPORT viewport = {0.0f, 0.0f, (float)MS_SIZE, (float)MS_SIZE, 0.0f, 1.0f};
+	crgpu_command_list_set_viewports(cmd, 0, 1, &viewport);
+	CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)MS_SIZE, (float)MS_SIZE};
+	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
+#if CRGPU_EXT_BUNDLES
+	if (d->bundle)
+		crgpu_command_list_execute_bundle(cmd, d->bundle_list);
+	else
+#endif
+		ms_draw_commands(d, cmd);
+	crgpu_command_list_end_rendering(cmd);
+	ms_copy_out(cmd, d->color_view, d->color, d->color_readback, d->color_pitch, false);
+	if (d->depth_mode)
+		ms_copy_out(cmd, d->depth_view, d->depth, d->depth_readback, d->depth_pitch, true);
+}
+
+static bool ms_draw_setup(ms_draw *d) {
+	ms_run *m              = d->m;
+	CRGPU_IMAGE_USAGE usage = CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | (d->transient ? CRGPU_IMAGE_USAGE_TRANSIENT_ATTACHMENT : 0);
+	d->ms_color             = ms_image(m, usage, CRGPU_FORMAT_R8G8B8A8_UNORM, d->samples, MS_SIZE, "ms colour");
+	d->color      = ms_plain_image(m, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC, CRGPU_FORMAT_R8G8B8A8_UNORM, MS_SIZE,
+	                               "ms resolved colour");
+	d->ms_color_view = make_image_view(d->ms_color, CRGPU_IMAGE_ASPECT_COLOR);
+	d->color_view    = make_image_view(d->color, CRGPU_IMAGE_ASPECT_COLOR);
+	uint64_t total   = 0;
+	if (d->color)
+		crgpu_image_get_buffer_copy_size(d->color, 0, &d->color_pitch, &total);
+	d->color_readback = make_buffer(m->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, total ? total : 4, NULL);
+	if (d->depth_mode) {
+		d->ms_depth = ms_image(m, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, CRGPU_FORMAT_D32_FLOAT, d->samples, MS_SIZE, "ms depth");
+		d->depth    = ms_plain_image(m, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC, CRGPU_FORMAT_D32_FLOAT, MS_SIZE,
+		                             "ms resolved depth");
+		d->ms_depth_view = make_image_view(d->ms_depth, CRGPU_IMAGE_ASPECT_DEPTH);
+		d->depth_view    = make_image_view(d->depth, CRGPU_IMAGE_ASPECT_DEPTH);
+		total            = 0;
+		if (d->depth)
+			crgpu_image_get_buffer_copy_size(d->depth, 0, &d->depth_pitch, &total);
+		d->depth_readback = make_buffer(m->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, total ? total : 4, NULL);
+	}
+	crgpu_graphics_pipeline_multisample_desc ms = ms_state(d->mismatch ? 1 : d->samples, d->alpha_to_coverage);
+	crgpu_graphics_pipeline_desc pd = ms_pipeline_desc(m, d->depth_mode ? CRGPU_FORMAT_D32_FLOAT : CRGPU_FORMAT_UNKNOWN, &ms, "ms draw");
+	d->pipeline = ds_pipeline(m->device, &pd);
+#if CRGPU_EXT_BUNDLES
+	if (d->bundle && d->pipeline) {
+		crgpu_command_allocator_desc ad;
+		memset(&ad, 0, sizeof(ad));
+		ad.base.type = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+		ad.type      = CRGPU_COMMAND_LIST_TYPE_BUNDLE;
+		CHECK(crgpu_command_allocator_create(m->device, &ad, &d->bundle_allocator) == CR_SUCCESS);
+		if (d->bundle_allocator)
+			CHECK(crgpu_command_list_create(d->bundle_allocator, &d->bundle_list) == CR_SUCCESS);
+		if (d->bundle_list) {
+			crgpu_bundle_multisample_desc bms;
+			memset(&bms, 0, sizeof(bms));
+			bms.base.type    = CR_STRUCT_TYPE_GPU_BUNDLE_MULTISAMPLE_DESC;
+			bms.sample_count = d->samples;
+			crgpu_bundle_inheritance_desc inherit;
+			memset(&inherit, 0, sizeof(inherit));
+			inherit.base.type                   = CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC;
+			inherit.base.next                   = &bms.base;
+			inherit.color_attachment_formats[0] = CRGPU_FORMAT_R8G8B8A8_UNORM;
+			inherit.color_attachment_count      = 1;
+			inherit.depth_format                = CRGPU_FORMAT_UNKNOWN;
+			inherit.viewport                    = (CRGPU_VIEWPORT){0.0f, 0.0f, (float)MS_SIZE, (float)MS_SIZE, 0.0f, 1.0f};
+			inherit.scissor_rect                = (CRGPU_SCISSOR_RECT){0.0f, 0.0f, (float)MS_SIZE, (float)MS_SIZE};
+			crgpu_command_list_begin_bundle(d->bundle_list, &inherit);
+			ms_draw_commands(d, d->bundle_list);
+			crgpu_command_list_end(d->bundle_list);
+		}
+	}
+#endif
+	return d->ms_color_view && d->color_view && d->color_readback && d->pipeline && (!d->bundle || d->bundle_list) &&
+	       (!d->depth_mode || (d->ms_depth_view && d->depth_view && d->depth_readback));
+}
+
+static void ms_draw_teardown(ms_draw *d) {
+	crgpu_command_list_destroy(d->bundle_list);
+	crgpu_command_allocator_destroy(d->bundle_allocator);
+	crgpu_graphics_pipeline_destroy(d->pipeline);
+	crgpu_buffer_destroy(d->depth_readback);
+	crgpu_buffer_destroy(d->color_readback);
+	crgpu_image_view_destroy(d->depth_view);
+	crgpu_image_view_destroy(d->ms_depth_view);
+	crgpu_image_view_destroy(d->color_view);
+	crgpu_image_view_destroy(d->ms_color_view);
+	crgpu_image_destroy(d->depth);
+	crgpu_image_destroy(d->ms_depth);
+	crgpu_image_destroy(d->color);
+	crgpu_image_destroy(d->ms_color);
+}
+
+// The resolved triangle: inside white, outside black, and edge pixels at k
+// of [samples] covered (red k * 255 / samples, within 2), at least 2 of
+// them (2x leaves few on this edge). [edge] marks the partly covered pixels for the depth check.
+static bool ms_check_edges(ms_draw *d, const uint8_t *pixels, bool edge[MS_SIZE][MS_SIZE], const char *what) {
+	uint32_t partial = 0, bad = 0;
+	for (uint32_t y = 0; y < MS_SIZE; ++y) {
+		for (uint32_t x = 0; x < MS_SIZE; ++x) {
+			const uint8_t r = pixels[(size_t)y * d->color_pitch + (size_t)x * 4];
+			edge[y][x]      = r != 0 && r != 255;
+			if (!edge[y][x])
+				continue;
+			++partial;
+			bool step = false;
+			for (uint32_t k = 1; k < d->samples; ++k) {
+				const int want = (int)((k * 255u + d->samples / 2) / d->samples);
+				if (r >= want - 2 && r <= want + 2)
+					step = true;
+			}
+			if (!step) {
+				if (bad < 4)
+					fprintf(stderr, "  %s: pixel %u,%u red %u is no step of %u samples\n", what, x, y, r, d->samples);
+				++bad;
+			}
+		}
+	}
+	// The far corners: bottom left inside, top right outside.
+	const uint8_t inside  = pixels[(size_t)(MS_SIZE - 1) * d->color_pitch];
+	const uint8_t outside = pixels[(size_t)(MS_SIZE - 1) * 4];
+	if (inside != 255 || outside != 0)
+		fprintf(stderr, "  %s: bottom left %u (255), top right %u (0)\n", what, inside, outside);
+	if (partial < 2)
+		fprintf(stderr, "  %s: %u partly covered pixels (2 at least)\n", what, partial);
+	return bad == 0 && partial >= 2 && inside == 255 && outside == 0;
+}
+
+static void ms_draw_run(ms_draw *d, const char *what) {
+	ms_run *m = d->m;
+	if (!ms_draw_setup(d)) {
+		CHECK(!"the multisample draw's objects were made");
+		ms_draw_teardown(d);
+		return;
+	}
+	run_once(m->queue, m->allocator, m->cmd, record_multisample_draw, d);
+	if (d->mismatch) {
+		// Undefined: nothing to check but that the run ends.
+		ms_draw_teardown(d);
+		return;
+	}
+	const uint64_t total = d->color_pitch * MS_SIZE;
+	void *mapped         = NULL;
+	CHECK(crgpu_buffer_map(d->color_readback, 0, total, &mapped) == CR_SUCCESS);
+	if (mapped) {
+		CHECK(crgpu_buffer_invalidate(d->color_readback, 0, total) == CR_SUCCESS);
+		const uint8_t *pixels = (const uint8_t *)mapped;
+		static bool edge[MS_SIZE][MS_SIZE];
+		if (d->alpha_to_coverage) {
+			// Alpha 0.5 covers about half of each pixel's samples.
+			uint64_t sum = 0;
+			for (uint32_t y = 0; y < MS_SIZE; ++y)
+				for (uint32_t x = 0; x < MS_SIZE; ++x)
+					sum += pixels[(size_t)y * d->color_pitch + (size_t)x * 4];
+			const double mean = (double)sum / (MS_SIZE * MS_SIZE);
+			printf("crgpu_objects_test: multisample %ux: alpha to coverage at 0.5 resolves to %.1f of 255\n", d->samples, mean);
+			if (!(mean > 255.0 * 0.3 && mean < 255.0 * 0.7))
+				fprintf(stderr, "  %s: mean %.1f, not about half\n", what, mean);
+			CHECK(mean > 255.0 * 0.3 && mean < 255.0 * 0.7);
+		} else {
+			CHECK(ms_check_edges(d, pixels, edge, what));
+		}
+		crgpu_buffer_unmap(d->color_readback);
+		if (d->depth_mode && !d->alpha_to_coverage) {
+			const uint64_t depth_total = d->depth_pitch * MS_SIZE;
+			void *depth_mapped         = NULL;
+			CHECK(crgpu_buffer_map(d->depth_readback, 0, depth_total, &depth_mapped) == CR_SUCCESS);
+			if (depth_mapped) {
+				CHECK(crgpu_buffer_invalidate(d->depth_readback, 0, depth_total) == CR_SUCCESS);
+				uint32_t wrong = 0, edges = 0;
+				for (uint32_t y = 0; y < MS_SIZE; ++y) {
+					for (uint32_t x = 0; x < MS_SIZE; ++x) {
+						float z;
+						memcpy(&z, (const uint8_t *)depth_mapped + (size_t)y * d->depth_pitch + (size_t)x * 4, sizeof(z));
+						// Inside 0.25, outside the clear's 1; an edge pixel's
+						// samples are both, so MIN 0.25, MAX 1, SAMPLE_ZERO one of them.
+						bool ok;
+						if (edge[y][x]) {
+							++edges;
+							ok = d->depth_mode == CRGPU_RESOLVE_MODE_MIN   ? z == 0.25f
+							     : d->depth_mode == CRGPU_RESOLVE_MODE_MAX ? z == 1.0f
+							                                               : (z == 0.25f || z == 1.0f);
+						} else {
+							ok = z == 0.25f || z == 1.0f;
+						}
+						if (!ok) {
+							if (wrong < 4)
+								fprintf(stderr, "  %s: depth at %u,%u is %f\n", what, x, y, (double)z);
+							++wrong;
+						}
+					}
+				}
+				CHECK(wrong == 0 && edges >= 2);
+				crgpu_buffer_unmap(d->depth_readback);
+			}
+		}
+	}
+	ms_draw_teardown(d);
+}
+
+
+static void test_multisample(crgpu_adapter adapter, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
+                             crgpu_command_list cmd) {
+	ms_run m;
+	memset(&m, 0, sizeof(m));
+	m.device    = device;
+	m.adapter   = adapter;
+	m.queue     = queue;
+	m.allocator = allocator;
+	m.cmd       = cmd;
+	CRGPU_ADAPTER_PROPERTIES properties;
+	memset(&properties, 0, sizeof(properties));
+	properties.base.type = CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES;
+	CHECK(crgpu_adapter_get_properties(adapter, &properties) == CR_SUCCESS);
+	m.depth_modes = properties.depth_resolve_modes;
+	CHECK((m.depth_modes & ~(CRGPU_RESOLVE_MODES)(CRGPU_RESOLVE_MODE_SAMPLE_ZERO | CRGPU_RESOLVE_MODE_MIN | CRGPU_RESOLVE_MODE_MAX)) == 0);
+	CHECK(crgpu_adapter_get_format_capabilities(adapter, CRGPU_FORMAT_R8G8B8A8_UNORM, &m.color_caps) == CR_SUCCESS);
+	CHECK(crgpu_adapter_get_format_capabilities(adapter, CRGPU_FORMAT_D32_FLOAT, &m.depth_caps) == CR_SUCCESS);
+	printf("crgpu_objects_test: multisample: R8G8B8A8_UNORM takes%s%s%s%s, D32_FLOAT%s%s%s; depth resolve modes 0x%x\n",
+	       (m.color_caps & CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2) ? " 2" : "", (m.color_caps & CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4) ? " 4" : "",
+	       (m.color_caps & CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8) ? " 8" : "", (m.color_caps & CRGPU_FORMAT_CAPABILITY_RESOLVE) ? ", resolved" : "",
+	       (m.depth_caps & CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2) ? " 2" : "", (m.depth_caps & CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4) ? " 4" : "",
+	       (m.depth_caps & CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8) ? " 8" : "", (unsigned)m.depth_modes);
+	// A sample count bit never without an attachment bit; resolve never
+	// without a count, or for an integer format.
+	CHECK(!(m.color_caps & CRGPU_FORMAT_CAPABILITY_RESOLVE) ||
+	      (m.color_caps & (CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8)));
+	CHECK(!(m.depth_caps & CRGPU_FORMAT_CAPABILITY_RESOLVE));
+	m.vertex   = make_module(device, &crgpu_test_objects_clip_vert, "ms vertex");
+	m.fragment = make_module(device, &crgpu_test_objects_clip_frag, "ms fragment");
+	m.vertex_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(ms_vertices), ms_vertices);
+	m.vertices      = make_view(m.vertex_buffer, 0, 4 * sizeof(float), sizeof(ms_vertices));
+	m.probe         = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE, 64, NULL);
+	if (m.vertex && m.fragment && m.vertices && m.probe) {
+		test_multisample_image_refusals(&m);
+		test_multisample_pipeline_refusals(&m);
+		const uint32_t counts[3] = {2, 4, 8};
+		uint32_t drawn           = 0;
+		for (int i = 0; i < 3; ++i) {
+			const uint32_t s = counts[i];
+			if (!(m.color_caps & ms_sample_bit(s)) || !(m.color_caps & CRGPU_FORMAT_CAPABILITY_RESOLVE))
+				continue;
+			if (s == 4 && (m.depth_caps & ms_sample_bit(s)))
+				test_multisample_begin_refusals(&m, s);
+			ms_draw d;
+			memset(&d, 0, sizeof(d));
+			d.m       = &m;
+			d.samples = s;
+			ms_draw_run(&d, "a triangle edge resolved");
+			++drawn;
+			memset(&d, 0, sizeof(d));
+			d.m                 = &m;
+			d.samples           = s;
+			d.alpha_to_coverage = true;
+			ms_draw_run(&d, "alpha to coverage at 0.5");
+			if (s == 4) {
+				memset(&d, 0, sizeof(d));
+				d.m         = &m;
+				d.samples   = s;
+				d.transient = true;
+				ms_draw_run(&d, "a transient attachment resolved");
+#if CRGPU_EXT_BUNDLES
+				memset(&d, 0, sizeof(d));
+				d.m       = &m;
+				d.samples = s;
+				d.bundle  = true;
+				ms_draw_run(&d, "a bundle in a 4x pass");
+#endif
+			}
+			if (m.depth_caps & ms_sample_bit(s)) {
+				const CRGPU_RESOLVE_MODES modes[3] = {CRGPU_RESOLVE_MODE_SAMPLE_ZERO, CRGPU_RESOLVE_MODE_MIN, CRGPU_RESOLVE_MODE_MAX};
+				for (int k = 0; k < 3; ++k) {
+					if (!(m.depth_modes & modes[k]))
+						continue;
+					memset(&d, 0, sizeof(d));
+					d.m          = &m;
+					d.samples    = s;
+					d.depth_mode = modes[k];
+					ms_draw_run(&d, k == 0 ? "depth resolved by sample zero" : k == 1 ? "depth resolved by min" : "depth resolved by max");
+				}
+			}
+		}
+		printf("crgpu_objects_test: multisample: %u sample counts drawn, resolved and read back\n", drawn);
+	} else {
+		CHECK(!"the multisample tests' objects were made");
+	}
+	crgpu_buffer_destroy(m.probe);
+	crgpu_buffer_view_destroy(m.vertices);
+	crgpu_buffer_destroy(m.vertex_buffer);
+	crgpu_shader_module_destroy(m.fragment);
+	crgpu_shader_module_destroy(m.vertex);
+}
+
+// A misuse made on purpose for tests/run_validated.sh (card A11): a
+// depth-writing pipeline drawn in a read-only pass, which crgpu.h leaves
+// undefined (crgpu_rendering_depth_read_only_desc) until card S2's message
+// callback, and Vulkan's validation layer reports. Its ctest passes only
+// if the layer's log names the VUID tests/validated_expect.txt gives it.
+static int provoke_depth_write_in_read_only_pass(crgpu_adapter adapter) {
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.direct_queue_count = 1;
+	desc.max_descriptors    = 4;
+	desc.max_samplers       = 1;
+	desc.debug_name         = "crgpu_objects_test provoke";
+	crgpu_device device     = NULL;
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+	if (!device)
+		return 1;
+	crgpu_command_queue queue = NULL;
+	CHECK(crgpu_command_queue_get(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &queue) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type          = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type               = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator allocator = NULL;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+	crgpu_command_list cmd = NULL;
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &cmd) == CR_SUCCESS);
+	crgpu_shader_module vertex   = make_module(device, &crgpu_test_objects_clip_vert, "provoke vertex");
+	crgpu_shader_module fragment = make_module(device, &crgpu_test_objects_clip_frag, "provoke fragment");
+	ds_run r;
+	memset(&r, 0, sizeof(r));
+	// Depth alone, so the one message is depth's (VUID-vkCmdDraw-None-06886);
+	// a stencil-writing pipeline in a read-only stencil pass is 06887.
+	r.depth_only = true;
+	if (queue && cmd && vertex && fragment && ds_setup(&r, device, adapter, vertex, fragment, fragment, NULL, NULL)) {
+		r.which   = DS_RO_IMAGE_BARRIER;
+		r.provoke = true;
+		run_once(queue, allocator, cmd, record_read_only_depth, &r);
+		printf("crgpu_objects_test: provoked: a depth-writing pipeline drawn in a read-only pass\n");
+	}
+	ds_teardown(&r);
+	crgpu_shader_module_destroy(fragment);
+	crgpu_shader_module_destroy(vertex);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+	crgpu_device_destroy(device);
+	return failures ? 1 : 0;
+}
+
+// A misuse made on purpose for tests/run_validated.sh (card A4): a
+// pipeline of one sample drawn in a pass of four, which crgpu.h leaves
+// undefined (crgpu_graphics_pipeline_multisample_desc) until card S2's
+// message callback, and Vulkan's validation layer reports.
+static int provoke_sample_count_mismatch(crgpu_adapter adapter) {
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.direct_queue_count = 1;
+	desc.max_descriptors    = 4;
+	desc.max_samplers       = 1;
+	desc.debug_name         = "crgpu_objects_test provoke samples";
+	crgpu_device device     = NULL;
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+	if (!device)
+		return 1;
+	CRGPU_FORMAT_CAPABILITIES caps = 0;
+	CHECK(crgpu_adapter_get_format_capabilities(adapter, CRGPU_FORMAT_R8G8B8A8_UNORM, &caps) == CR_SUCCESS);
+	if (!(caps & CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4) || !(caps & CRGPU_FORMAT_CAPABILITY_RESOLVE)) {
+		printf("crgpu_objects_test: no 4x resolve on this adapter, the provoked misuse skipped\n");
+		crgpu_device_destroy(device);
+		return SKIPPED;
+	}
+	ms_run m;
+	memset(&m, 0, sizeof(m));
+	m.device  = device;
+	m.adapter = adapter;
+	CHECK(crgpu_command_queue_get(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &m.queue) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type      = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &m.allocator) == CR_SUCCESS);
+	if (m.allocator)
+		CHECK(crgpu_command_list_create(m.allocator, &m.cmd) == CR_SUCCESS);
+	m.vertex        = make_module(device, &crgpu_test_objects_clip_vert, "provoke vertex");
+	m.fragment      = make_module(device, &crgpu_test_objects_clip_frag, "provoke fragment");
+	m.vertex_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(ms_vertices), ms_vertices);
+	m.vertices      = make_view(m.vertex_buffer, 0, 4 * sizeof(float), sizeof(ms_vertices));
+	if (m.queue && m.cmd && m.vertex && m.fragment && m.vertices) {
+		ms_draw d;
+		memset(&d, 0, sizeof(d));
+		d.m        = &m;
+		d.samples  = 4;
+		d.mismatch = true;
+		ms_draw_run(&d, "provoked");
+		printf("crgpu_objects_test: provoked: a pipeline of one sample drawn in a pass of four\n");
+	}
+	crgpu_buffer_view_destroy(m.vertices);
+	crgpu_buffer_destroy(m.vertex_buffer);
+	crgpu_shader_module_destroy(m.fragment);
+	crgpu_shader_module_destroy(m.vertex);
+	crgpu_command_list_destroy(m.cmd);
+	crgpu_command_allocator_destroy(m.allocator);
+	crgpu_device_destroy(device);
+	return failures ? 1 : 0;
+}
+
 // ---- A lost device (card S85) -----------------------------------------------
 
 #if CRGPU_COMPILE_METAL_API && _DEBUG
@@ -2546,6 +4423,10 @@ static void test_lost_device(crgpu_adapter adapter) {
 }
 #endif
 
+// Card A3's dynamic uniform offsets, below.
+static void test_dynamic_offsets(crgpu_adapter adapter, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
+                                 crgpu_command_list cmd);
+
 static void test_drawing(crgpu_adapter adapter, CRGPU_FEATURES supported) {
 	crgpu_device_desc desc;
 	memset(&desc, 0, sizeof(desc));
@@ -2578,10 +4459,497 @@ static void test_drawing(crgpu_adapter adapter, CRGPU_FEATURES supported) {
 		test_attachment_first_use(device, queue, allocator, cmd);
 		test_set_bindings(device, queue, allocator, cmd);
 		test_clip_depth(device, queue, allocator, cmd);
+		test_depth_stencil(adapter, device, queue, allocator, cmd);
+		test_dynamic_offsets(adapter, device, queue, allocator, cmd);
+		test_multisample(adapter, device, queue, allocator, cmd);
 	}
 	crgpu_command_list_destroy(cmd);
 	crgpu_command_allocator_destroy(allocator);
 	crgpu_device_destroy(device);
+}
+
+// ---- Dynamic uniform offsets (card A3) --------------------------------------
+
+// One upload buffer of DYN_SLOTS slots, `stride` apart (the adapter's
+// uniform offset alignment, at least 32), slot k holding uint4(100 + k, ...)
+// for the compute shader and a rectangle and colour for the draws.
+#define DYN_SLOTS 8u
+#define DYN_SIZE 16u
+#define DYN_DISPATCHES 4u
+
+typedef struct dyn_run {
+	crgpu_compute_pipeline compute;
+	crgpu_graphics_pipeline graphics;
+	crgpu_descriptor_set sets[2];  // the compute pipeline's set 0 and 1
+	crgpu_descriptor_set draw_set; // the draws' set 0
+	crgpu_buffer uniform, output, readback, pixels;
+	crgpu_descriptor_set fresh; // a set of set 0's layout never written
+	uint32_t alignment;
+	crgpu_image target;
+	crgpu_image_view target_view;
+	uint64_t row_pitch;
+	uint32_t stride;
+} dyn_run;
+
+static crgpu_descriptor_set_layout dyn_layout(crgpu_device device, const uint32_t *bindings, const CRGPU_DESCRIPTOR_TYPE *types,
+                                              const uint32_t *counts, uint32_t n, CRGPU_SHADER_STAGE stages, CR_RESULT want) {
+	crgpu_descriptor_set_layout_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC;
+	for (uint32_t i = 0; i < n; ++i) {
+		desc.bindings[i].binding         = bindings[i];
+		desc.bindings[i].descriptor_type = types[i];
+		desc.bindings[i].count           = counts ? counts[i] : 1;
+		desc.bindings[i].stage_flags     = stages;
+	}
+	desc.binding_count                 = n;
+	crgpu_descriptor_set_layout layout = NULL;
+	const CR_RESULT sr                 = crgpu_descriptor_set_layout_create(device, &desc, &layout);
+	if (sr != want)
+		fprintf(stderr, "  layout of %u bindings: %s, expected %s\n", n, cr_result_str(sr), cr_result_str(want));
+	CHECK(sr == want);
+	CHECK((sr == CR_SUCCESS) == (layout != NULL));
+	return layout;
+}
+
+// [n] dynamic uniform buffers at bindings 0 to n - 1.
+static crgpu_descriptor_set_layout dyn_layout_of(crgpu_device device, uint32_t n, CR_RESULT want) {
+	uint32_t bindings[CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET];
+	CRGPU_DESCRIPTOR_TYPE types[CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET];
+	for (uint32_t i = 0; i < n; ++i) {
+		bindings[i] = i;
+		types[i]    = CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+	}
+	return dyn_layout(device, bindings, types, NULL, n, CRGPU_SHADER_STAGE_COMPUTE, want);
+}
+
+static void dyn_write(crgpu_device device, crgpu_descriptor_set set, uint32_t binding, CRGPU_DESCRIPTOR_TYPE type, crgpu_buffer buffer,
+                      uint64_t offset, uint64_t range, uint32_t count) {
+	crgpu_descriptor_buffer_info info[2] = {{buffer, offset, range}, {buffer, offset, range}};
+	crgpu_write_descriptor_set write;
+	memset(&write, 0, sizeof(write));
+	write.base.type        = CR_STRUCT_TYPE_GPU_WRITE_DESCRIPTOR_SET;
+	write.dst_set          = set;
+	write.dst_binding      = binding;
+	write.descriptor_count = count;
+	write.descriptor_type  = type;
+	write.buffer_info      = info;
+	crgpu_device_update_descriptor_sets(device, &write, 1);
+}
+
+static void dyn_buffer_barrier(crgpu_command_list cmd, crgpu_buffer buffer, CRGPU_RESOURCE_STATE before, CRGPU_RESOURCE_STATE after) {
+	crgpu_buffer_barrier barrier;
+	memset(&barrier, 0, sizeof(barrier));
+	barrier.base.type    = CR_STRUCT_TYPE_GPU_BUFFER_BARRIER;
+	barrier.buffer       = buffer;
+	barrier.state_before = before;
+	barrier.state_after  = after;
+	crgpu_command_list_pipeline_barrier(cmd, &barrier, 1, NULL, 0);
+}
+
+// Four dispatches, each writing what it read into its slot of the output:
+// both sets with offsets (twice), set 1 alone at first_set 1 (set 0's kept),
+// and a bind without offsets, which records nothing (the last offsets kept).
+static void record_dynamic_compute(crgpu_command_list cmd, void *context) {
+	dyn_run *r       = (dyn_run *)context;
+	const uint32_t s = r->stride;
+	dyn_buffer_barrier(cmd, r->output, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+	crgpu_command_list_bind_compute_pipeline(cmd, r->compute);
+	// Set 0's offsets in binding order (1, then 3), whatever its layout's
+	// order (3, 0, 1); then set 1's.
+	const uint32_t first[3]  = {0, 2 * s, 3 * s};
+	const uint32_t second[3] = {s, 0, 5 * s};
+	const uint32_t third[1]  = {7 * s};
+	for (uint32_t d = 0; d < DYN_DISPATCHES; ++d) {
+		if (d == 0)
+			CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, r->compute, 0, r->sets, 2, first, 3) == CR_SUCCESS);
+		else if (d == 1)
+			CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, r->compute, 0, r->sets, 2, second, 3) == CR_SUCCESS);
+		else if (d == 2)
+			CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, r->compute, 1, &r->sets[1], 1, third, 1) == CR_SUCCESS);
+		else
+			crgpu_command_list_bind_compute_descriptor_sets(cmd, r->compute, 0, r->sets, 2);
+		crgpu_command_list_push_compute_constants(cmd, r->compute, 0, sizeof(d), &d);
+		crgpu_command_list_dispatch(cmd, 1, 1, 1);
+		dyn_buffer_barrier(cmd, r->output, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+	}
+	dyn_buffer_barrier(cmd, r->output, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+	crgpu_command_list_copy_buffer(cmd, r->output, r->readback, 0, 0, DYN_DISPATCHES * DYN_SIZE);
+}
+
+// Two draws of one pipeline and one set, each a rectangle in its own colour
+// from its own slot: the left half red, the right half green.
+#define DYN_WIDTH 16u
+#define DYN_HEIGHT 8u
+static void record_dynamic_draws(crgpu_command_list cmd, void *context) {
+	dyn_run *r = (dyn_run *)context;
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                       = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.color_attachments[0].image_view = r->target_view;
+	pass.color_attachments[0].load_op    = CRGPU_LOAD_OP_CLEAR;
+	pass.color_attachments[0].store_op   = CRGPU_STORE_OP_STORE;
+	pass.color_attachment_count          = 1;
+	pass.width                           = DYN_WIDTH;
+	pass.height                          = DYN_HEIGHT;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	CRGPU_VIEWPORT viewport = {0.0f, 0.0f, (float)DYN_WIDTH, (float)DYN_HEIGHT, 0.0f, 1.0f};
+	crgpu_command_list_set_viewports(cmd, 0, 1, &viewport);
+	CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)DYN_WIDTH, (float)DYN_HEIGHT};
+	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->graphics);
+	for (uint32_t i = 0; i < 2; ++i) {
+		const uint32_t offset = i * r->stride;
+		CHECK(crgpu_command_list_bind_graphics_descriptor_sets_dynamic(cmd, r->graphics, 0, &r->draw_set, 1, &offset, 1) == CR_SUCCESS);
+		crgpu_command_list_draw(cmd, 6, 0);
+	}
+	crgpu_command_list_end_rendering(cmd);
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(r->row_pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = DYN_WIDTH;
+	copy.height            = DYN_HEIGHT;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_image_to_buffer(cmd, r->target, r->pixels, &copy) == CR_SUCCESS);
+}
+
+// Each bind refusal, in the contract's order, on the list being recorded;
+// a refusal records nothing (the layer would report a bind without its
+// offsets, and the list is ended and never submitted).
+static void record_dynamic_refusals(crgpu_command_list cmd, void *context) {
+	dyn_run *r                   = (dyn_run *)context;
+	const uint32_t s             = r->stride;
+	const uint32_t zero[4]       = {0, 0, 0, 0};
+	crgpu_descriptor_set null2[2] = {r->sets[0], NULL};
+	crgpu_compute_pipeline p     = r->compute;
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(NULL, p, 0, r->sets, 2, zero, 3) == CR_RESULT_GPU_INVALID_COMMAND_LIST);
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, NULL, 0, r->sets, 2, zero, 3) == CR_RESULT_GPU_INVALID_COMPUTE_PIPELINE);
+	CHECK(crgpu_command_list_bind_graphics_descriptor_sets_dynamic(cmd, NULL, 0, &r->draw_set, 1, zero, 1) ==
+	      CR_RESULT_GPU_INVALID_GRAPHICS_PIPELINE);
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, NULL, 2, zero, 3) == CR_RESULT_GPU_INVALID_DESCRIPTOR_SET);
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, r->sets, 0, zero, 3) == CR_RESULT_ZERO_SIZE);
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 3, r->sets, 2, zero, 3) ==
+	      CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_SET_LAYOUTS);
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, null2, 2, zero, 3) == CR_RESULT_GPU_INVALID_DESCRIPTOR_SET);
+	// Too few, too many, and none given for three.
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, r->sets, 2, zero, 2) == CR_RESULT_GPU_DYNAMIC_OFFSET_COUNT);
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, r->sets, 2, zero, 4) == CR_RESULT_GPU_DYNAMIC_OFFSET_COUNT);
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, r->sets, 2, NULL, 3) == CR_RESULT_GPU_DYNAMIC_OFFSET_COUNT);
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, &r->sets[1], 1, zero, 0) == CR_RESULT_GPU_DYNAMIC_OFFSET_COUNT);
+	// The buffer is DYN_SLOTS slots. Set 0's binding 1 has base offset s
+	// and range DYN_SIZE, so its last offset in range leaves DYN_SIZE bytes
+	// at the end; one alignment more runs past it.
+	const uint32_t last = ((DYN_SLOTS - 1) * s - DYN_SIZE) / r->alignment * r->alignment;
+	const uint32_t fits[3] = {last, 0, 0};
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, r->sets, 2, fits, 3) == CR_SUCCESS);
+	const uint32_t past[3] = {last + r->alignment, 0, 0};
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, r->sets, 2, past, 3) == CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE);
+	// Set 1's binding, last in the order, past its end alone.
+	const uint32_t past_last[3] = {0, 0, DYN_SLOTS * s};
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, r->sets, 2, past_last, 3) == CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE);
+	// Misaligned by half the reported alignment (never a constant); an
+	// alignment of 1 has no misaligned offset.
+	if (r->alignment > 1) {
+		const uint32_t half = r->alignment / 2;
+		const uint32_t misaligned[3] = {0, half, 0};
+		CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, r->sets, 2, misaligned, 3) ==
+		      CR_RESULT_GPU_DYNAMIC_OFFSET_ALIGNMENT);
+		// The offsets in order: a misaligned one after one past the end is
+		// the range's, and one before it the alignment's.
+		const uint32_t range_first[3] = {last + r->alignment, half, 0};
+		CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, r->sets, 2, range_first, 3) ==
+		      CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE);
+		const uint32_t alignment_first[3] = {half, 0, DYN_SLOTS * s};
+		CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, r->sets, 2, alignment_first, 3) ==
+		      CR_RESULT_GPU_DYNAMIC_OFFSET_ALIGNMENT);
+	}
+	// A set whose dynamic bindings were never written.
+	crgpu_descriptor_set unwritten[2] = {r->fresh, r->sets[1]};
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, p, 0, unwritten, 2, zero, 3) == CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE);
+}
+
+// Each write refusal leaves the binding as it was, which the bind then
+// shows: still unwritten (a range refusal), until a good write.
+static void dyn_write_refusals(dyn_run *r, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
+                               crgpu_command_list cmd) {
+	const uint32_t s = r->stride;
+	(void)queue;
+	// [fresh]'s bindings: 3 (dynamic), 0 (storage), 1 (dynamic).
+	dyn_write(device, r->fresh, 1, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, r->uniform, 0, 0, 1);                      // range 0
+	dyn_write(device, r->fresh, 1, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, r->uniform, 0, DYN_SIZE, 2);               // two
+	dyn_write(device, r->fresh, 1, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, NULL, 0, DYN_SIZE, 1);                     // no buffer
+	dyn_write(device, r->fresh, 1, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, r->uniform, DYN_SLOTS * s, DYN_SIZE, 1);   // past the end
+	if (r->alignment > 1)
+		dyn_write(device, r->fresh, 1, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, r->uniform, r->alignment / 2, DYN_SIZE, 1);
+	dyn_write(device, r->fresh, 3, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, r->uniform, 0, DYN_SIZE, 1);
+	const uint32_t zero[3] = {0, 0, 0};
+	crgpu_descriptor_set both[2] = {r->fresh, r->sets[1]};
+	CHECK(crgpu_command_allocator_reset(allocator) == CR_SUCCESS);
+	crgpu_command_list_begin(cmd);
+	crgpu_command_list_bind_compute_pipeline(cmd, r->compute);
+	// Binding 1 still unwritten after each refused write.
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, r->compute, 0, both, 2, zero, 3) == CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE);
+	dyn_write(device, r->fresh, 1, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, r->uniform, (DYN_SLOTS - 1) * s, DYN_SIZE, 1);
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, r->compute, 0, both, 2, zero, 3) == CR_SUCCESS);
+	const uint32_t one[3] = {s, 0, 0};
+	CHECK(crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, r->compute, 0, both, 2, one, 3) == CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE);
+	crgpu_command_list_end(cmd);
+}
+
+// Layout and pipeline refusals: a dynamic array, more than the adapter's
+// most in a layout and across a pipeline's layouts.
+static void dyn_layout_refusals(crgpu_device device, crgpu_shader_module module, crgpu_shader_module vertex, crgpu_shader_module fragment,
+                                uint32_t max) {
+	const uint32_t bindings[2]           = {0, 1};
+	const uint32_t two_one[2]            = {2, 1};
+	const uint32_t one_one[2]            = {1, 1};
+	const CRGPU_DESCRIPTOR_TYPE dyn_bad[2] = {CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 99};
+	const CRGPU_DESCRIPTOR_TYPE bad_dyn[2] = {99, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC};
+	const uint32_t one_two[2]            = {1, 2};
+	// The bindings in order, each for its type and then its count.
+	dyn_layout(device, bindings, dyn_bad, two_one, 2, CRGPU_SHADER_STAGE_COMPUTE, CR_RESULT_GPU_DYNAMIC_UNIFORM_BUFFER_ARRAY);
+	dyn_layout(device, bindings, bad_dyn, one_two, 2, CRGPU_SHADER_STAGE_COMPUTE, CR_RESULT_GPU_CANNOT_RESOLVE_API_SPECIFIC_DESCRIPTOR_TYPE);
+	const uint32_t zero_one[2] = {0, 1};
+	const CRGPU_DESCRIPTOR_TYPE dyn_dyn[2] = {CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC};
+	dyn_layout(device, bindings, dyn_dyn, zero_one, 2, CRGPU_SHADER_STAGE_COMPUTE, CR_RESULT_GPU_DYNAMIC_UNIFORM_BUFFER_ARRAY);
+	crgpu_descriptor_set_layout_destroy(dyn_layout(device, bindings, dyn_dyn, one_one, 2, CRGPU_SHADER_STAGE_COMPUTE, CR_SUCCESS));
+	// One layout over the most: only where the most is below a set's
+	// bindings (16).
+	if (max < CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET) {
+		dyn_layout_of(device, max + 1, CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS);
+	} else {
+		printf("crgpu_objects_test: a layout can't hold more than the adapter's %u dynamic uniform buffers (16 bindings a set)\n", max);
+	}
+	crgpu_descriptor_set_layout_destroy(dyn_layout_of(device, max < CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET ? max : CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET,
+	                                                  CR_SUCCESS));
+	// Across a pipeline's layouts: two that are one over together (fewer
+	// are taken by the pipelines below, which have three and one).
+	const uint32_t half_up   = (max + 2) / 2;
+	const uint32_t half_down = max + 1 - half_up;
+	if (half_up <= CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET && module) {
+		crgpu_descriptor_set_layout a = dyn_layout_of(device, half_up, CR_SUCCESS);
+		crgpu_descriptor_set_layout b = dyn_layout_of(device, half_down, CR_SUCCESS);
+		crgpu_compute_pipeline_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type                   = CR_STRUCT_TYPE_GPU_COMPUTE_PIPELINE_DESC;
+		desc.compute_module              = module;
+		desc.descriptor_set_layouts[0]   = a;
+		desc.descriptor_set_layouts[1]   = b;
+		desc.descriptor_set_layout_count = 2;
+		crgpu_compute_pipeline pipeline  = NULL;
+		CHECK(crgpu_compute_pipeline_create(device, &desc, &pipeline) == CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS);
+		CHECK(pipeline == NULL);
+		if (vertex && fragment) {
+			crgpu_graphics_pipeline_desc gdesc;
+			memset(&gdesc, 0, sizeof(gdesc));
+			gdesc.base.type                   = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC;
+			gdesc.vertex_module               = vertex;
+			gdesc.fragment_module             = fragment;
+			gdesc.primitive_topology          = CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+			gdesc.cull_mode                   = CRGPU_CULL_MODE_NONE;
+			gdesc.color_attachment_formats[0] = CRGPU_FORMAT_R8G8B8A8_UNORM;
+			gdesc.color_attachment_count      = 1;
+			gdesc.descriptor_set_layouts[0]   = a;
+			gdesc.descriptor_set_layouts[1]   = b;
+			gdesc.descriptor_set_layout_count = 2;
+			crgpu_graphics_pipeline graphics  = NULL;
+			CHECK(crgpu_graphics_pipeline_create(device, &gdesc, &graphics) == CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS);
+			CHECK(graphics == NULL);
+		}
+		crgpu_descriptor_set_layout_destroy(a);
+		crgpu_descriptor_set_layout_destroy(b);
+	}
+}
+
+static void test_dynamic_offsets(crgpu_adapter adapter, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
+                                 crgpu_command_list cmd) {
+	CRGPU_ADAPTER_PROPERTIES properties;
+	memset(&properties, 0, sizeof(properties));
+	properties.base.type = CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES;
+	CHECK(crgpu_adapter_get_properties(adapter, &properties) == CR_SUCCESS);
+	CHECK(properties.max_dynamic_uniform_buffers >= 8);
+	printf("crgpu_objects_test: dynamic uniform buffers: at most %u a pipeline, offsets a multiple of %u\n",
+	       properties.max_dynamic_uniform_buffers, properties.uniform_buffer_offset_alignment);
+	dyn_run r;
+	memset(&r, 0, sizeof(r));
+	r.alignment = properties.uniform_buffer_offset_alignment;
+	r.stride    = r.alignment < 32 ? 32 : r.alignment;
+	crgpu_shader_module module   = make_module(device, &crgpu_test_objects_dynamic_comp, "dynamic");
+	crgpu_shader_module vertex   = make_module(device, &crgpu_test_objects_dynamic_vert, "dynamic vertex");
+	crgpu_shader_module fragment = make_module(device, &crgpu_test_objects_dynamic_frag, "dynamic fragment");
+	dyn_layout_refusals(device, module, vertex, fragment, properties.max_dynamic_uniform_buffers);
+
+	// Set 0 lists its bindings out of order: 3 (dynamic), 0 (the output), 1
+	// (dynamic). Set 1 is one dynamic binding.
+	const uint32_t bindings0[3]                = {3, 0, 1};
+	const CRGPU_DESCRIPTOR_TYPE types0[3]      = {CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	                                              CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC};
+	crgpu_descriptor_set_layout layout0        = dyn_layout(device, bindings0, types0, NULL, 3, CRGPU_SHADER_STAGE_COMPUTE, CR_SUCCESS);
+	crgpu_descriptor_set_layout layout1        = dyn_layout_of(device, 1, CR_SUCCESS);
+	const uint32_t draw_binding[1]             = {0};
+	const CRGPU_DESCRIPTOR_TYPE draw_type[1]   = {CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC};
+	crgpu_descriptor_set_layout draw_layout    = dyn_layout(device, draw_binding, draw_type, NULL, 1,
+	                                                        CRGPU_SHADER_STAGE_VERTEX | CRGPU_SHADER_STAGE_FRAGMENT, CR_SUCCESS);
+	if (module && layout0 && layout1) {
+		crgpu_compute_pipeline_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type                           = CR_STRUCT_TYPE_GPU_COMPUTE_PIPELINE_DESC;
+		desc.compute_module                      = module;
+		desc.descriptor_set_layouts[0]           = layout0;
+		desc.descriptor_set_layouts[1]           = layout1;
+		desc.descriptor_set_layout_count         = 2;
+		desc.push_constant_ranges[0].stage_flags = CRGPU_SHADER_STAGE_COMPUTE;
+		desc.push_constant_ranges[0].size        = sizeof(uint32_t);
+		desc.push_constant_range_count           = 1;
+		desc.debug_name                          = "dynamic";
+		CHECK(crgpu_compute_pipeline_create(device, &desc, &r.compute) == CR_SUCCESS);
+	}
+	if (vertex && fragment && draw_layout) {
+		crgpu_graphics_pipeline_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type                   = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC;
+		desc.vertex_module               = vertex;
+		desc.fragment_module             = fragment;
+		desc.primitive_topology          = CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+		desc.cull_mode                   = CRGPU_CULL_MODE_NONE;
+		desc.color_attachment_formats[0] = CRGPU_FORMAT_R8G8B8A8_UNORM;
+		desc.color_attachment_count      = 1;
+		desc.descriptor_set_layouts[0]   = draw_layout;
+		desc.descriptor_set_layout_count = 1;
+		desc.debug_name                  = "dynamic draws";
+		CHECK(crgpu_graphics_pipeline_create(device, &desc, &r.graphics) == CR_SUCCESS);
+	}
+
+	crgpu_descriptor_pool_desc pool_desc;
+	memset(&pool_desc, 0, sizeof(pool_desc));
+	pool_desc.base.type                     = CR_STRUCT_TYPE_GPU_DESCRIPTOR_POOL_DESC;
+	pool_desc.max_sets                      = 4;
+	pool_desc.pool_sizes[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+	pool_desc.pool_sizes[0].count           = 6;
+	pool_desc.pool_sizes[1].descriptor_type = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	pool_desc.pool_sizes[1].count           = 2;
+	pool_desc.pool_size_count               = 2;
+	crgpu_descriptor_pool pool            = NULL;
+	CHECK(crgpu_descriptor_pool_create(device, &pool_desc, &pool) == CR_SUCCESS);
+	if (pool && layout0 && layout1 && draw_layout) {
+		crgpu_descriptor_set_desc set_desc;
+		memset(&set_desc, 0, sizeof(set_desc));
+		set_desc.base.type          = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_DESC;
+		set_desc.pool               = pool;
+		set_desc.set_layouts[0]     = layout0;
+		set_desc.set_layouts[1]     = layout1;
+		set_desc.set_layouts[2]     = draw_layout;
+		set_desc.set_layouts[3]     = layout0;
+		set_desc.set_count          = 4;
+		crgpu_descriptor_set sets[4] = {NULL, NULL, NULL, NULL};
+		CHECK(crgpu_descriptor_set_create(device, &set_desc, sets) == CR_SUCCESS);
+		r.sets[0]  = sets[0];
+		r.sets[1]  = sets[1];
+		r.draw_set = sets[2];
+		r.fresh    = sets[3];
+	}
+
+	// Slot k: uint4(100 + k, ...) for the compute shader; slots 0 and 1 are
+	// also the draws' rectangles and colours (a float4 rect, a float4 colour),
+	// which the compute dispatches never read past their first uint.
+	const uint64_t size = (uint64_t)DYN_SLOTS * r.stride;
+	uint8_t contents[DYN_SLOTS * 256];
+	memset(contents, 0, sizeof(contents));
+	for (uint32_t k = 0; k < DYN_SLOTS; ++k) {
+		const uint32_t v[4] = {100 + k, 200 + k, 300 + k, 400 + k};
+		memcpy(contents + (size_t)k * r.stride, v, sizeof(v));
+	}
+	uint8_t draws[2 * 256];
+	memset(draws, 0, sizeof(draws));
+	const float left[8]  = {-1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+	const float right[8] = {0.0f, -1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f};
+	memcpy(draws, left, sizeof(left));
+	memcpy(draws + r.stride, right, sizeof(right));
+	if (r.stride <= 256) {
+		r.uniform                = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_UNIFORM, size, contents);
+		crgpu_buffer draw_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_UNIFORM, 2 * (uint64_t)r.stride, draws);
+		r.output   = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE | CRGPU_BUFFER_USAGE_TRANSFER_SRC,
+		                         DYN_DISPATCHES * DYN_SIZE, NULL);
+		r.readback = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, DYN_DISPATCHES * DYN_SIZE, NULL);
+		r.target   = make_image(device, NULL, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC, CRGPU_FORMAT_R8G8B8A8_UNORM,
+		                        DYN_WIDTH, DYN_HEIGHT, "dynamic target");
+		r.target_view = make_image_view(r.target, CRGPU_IMAGE_ASPECT_COLOR);
+		uint64_t total = 0;
+		if (r.target)
+			crgpu_image_get_buffer_copy_size(r.target, 0, &r.row_pitch, &total);
+		r.pixels = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, total ? total : 4, NULL);
+
+		if (r.compute && r.sets[0] && r.sets[1] && r.uniform && r.output && r.readback) {
+			// Binding 1's base offset is a slot in, so its reads are one slot
+			// past its offsets; 3's and set 1's start at 0.
+			dyn_write(device, r.sets[0], 1, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, r.uniform, r.stride, DYN_SIZE, 1);
+			dyn_write(device, r.sets[0], 3, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, r.uniform, 0, DYN_SIZE, 1);
+			dyn_write(device, r.sets[0], 0, CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER, r.output, 0, DYN_DISPATCHES * DYN_SIZE, 1);
+			dyn_write(device, r.sets[1], 0, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, r.uniform, 0, DYN_SIZE, 1);
+			run_once(queue, allocator, cmd, record_dynamic_compute, &r);
+			void *mapped = NULL;
+			CHECK(crgpu_buffer_map(r.readback, 0, DYN_DISPATCHES * DYN_SIZE, &mapped) == CR_SUCCESS);
+			if (mapped) {
+				CHECK(crgpu_buffer_invalidate(r.readback, 0, DYN_DISPATCHES * DYN_SIZE) == CR_SUCCESS);
+				const uint32_t *out = (const uint32_t *)mapped;
+				// (a, b, c) each dispatch read: a = slot 1 + its offset's.
+				const uint32_t want[DYN_DISPATCHES][3] = {{101, 102, 103}, {102, 100, 105}, {102, 100, 107}, {102, 100, 107}};
+				for (uint32_t d = 0; d < DYN_DISPATCHES; ++d) {
+					const bool right_values = out[d * 4] == want[d][0] && out[d * 4 + 1] == want[d][1] && out[d * 4 + 2] == want[d][2] &&
+					                          out[d * 4 + 3] == 0xD1u;
+					if (!right_values)
+						fprintf(stderr, "  dispatch %u read (%u, %u, %u, %#x), expected (%u, %u, %u, 0xd1)\n", d, out[d * 4], out[d * 4 + 1],
+						        out[d * 4 + 2], out[d * 4 + 3], want[d][0], want[d][1], want[d][2]);
+					CHECK(right_values);
+				}
+				printf("crgpu_objects_test: four dispatches read their dynamic offsets (%u, %u, %u / %u, %u, %u / %u, %u, %u / %u, %u, %u)\n",
+				       out[0], out[1], out[2], out[4], out[5], out[6], out[8], out[9], out[10], out[12], out[13], out[14]);
+				crgpu_buffer_unmap(r.readback);
+			}
+			CHECK(crgpu_command_allocator_reset(allocator) == CR_SUCCESS);
+			crgpu_command_list_begin(cmd);
+			record_dynamic_refusals(cmd, &r);
+			crgpu_command_list_end(cmd);
+			if (r.fresh)
+				dyn_write_refusals(&r, device, queue, allocator, cmd);
+		}
+		if (r.graphics && r.draw_set && draw_buffer && r.target_view && r.pixels) {
+			dyn_write(device, r.draw_set, 0, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, draw_buffer, 0, 32, 1);
+			run_once(queue, allocator, cmd, record_dynamic_draws, &r);
+			void *mapped = NULL;
+			CHECK(crgpu_buffer_map(r.pixels, 0, r.row_pitch * DYN_HEIGHT, &mapped) == CR_SUCCESS);
+			if (mapped) {
+				CHECK(crgpu_buffer_invalidate(r.pixels, 0, r.row_pitch * DYN_HEIGHT) == CR_SUCCESS);
+				const uint8_t *p = (const uint8_t *)mapped;
+				CHECK(pixel_is(p, (uint32_t)r.row_pitch, 3, 4, 255, 0, 0, 255));
+				CHECK(pixel_is(p, (uint32_t)r.row_pitch, 12, 4, 0, 255, 0, 255));
+				printf("crgpu_objects_test: two draws, one set, each its own offset: left (%u, %u, %u), right (%u, %u, %u)\n", p[4 * r.row_pitch + 12],
+				       p[4 * r.row_pitch + 13], p[4 * r.row_pitch + 14], p[4 * r.row_pitch + 48], p[4 * r.row_pitch + 49], p[4 * r.row_pitch + 50]);
+				crgpu_buffer_unmap(r.pixels);
+			}
+		}
+		crgpu_buffer_destroy(draw_buffer);
+	} else {
+		printf("crgpu_objects_test: a uniform offset alignment of %u is past the test's slots: not run\n", r.alignment);
+	}
+	crgpu_buffer_destroy(r.pixels);
+	crgpu_image_view_destroy(r.target_view);
+	crgpu_image_destroy(r.target);
+	crgpu_buffer_destroy(r.readback);
+	crgpu_buffer_destroy(r.output);
+	crgpu_buffer_destroy(r.uniform);
+	crgpu_descriptor_pool_destroy(pool);
+	crgpu_graphics_pipeline_destroy(r.graphics);
+	crgpu_compute_pipeline_destroy(r.compute);
+	crgpu_descriptor_set_layout_destroy(draw_layout);
+	crgpu_descriptor_set_layout_destroy(layout1);
+	crgpu_descriptor_set_layout_destroy(layout0);
+	crgpu_shader_module_destroy(fragment);
+	crgpu_shader_module_destroy(vertex);
+	crgpu_shader_module_destroy(module);
 }
 
 // ---- Dual-source blending (card S50) ---------------------------------------
@@ -8286,11 +10654,19 @@ static void test_queries(crgpu_instance instance) {
 
 int main(int argc, char **argv) {
 	uint32_t adapter_index = 0;
+	bool provoke             = false;
+	bool provoke_samples     = false;
 	for (int i = 1; i < argc; ++i) {
 		if (strcmp(argv[i], "--adapter") == 0 && i + 1 < argc) {
 			adapter_index = (uint32_t)strtoul(argv[++i], NULL, 10);
+		} else if (strcmp(argv[i], "--provoke-depth-write-in-read-only-pass") == 0) {
+			// For tests/run_validated.sh alone: see the function.
+			provoke = true;
+		} else if (strcmp(argv[i], "--provoke-sample-count-mismatch") == 0) {
+			// For tests/run_validated.sh alone: see the function.
+			provoke_samples = true;
 		} else {
-			fprintf(stderr, "usage: crgpu_objects_test [--adapter N]\n");
+			fprintf(stderr, "usage: crgpu_objects_test [--adapter N] [--provoke-depth-write-in-read-only-pass] [--provoke-sample-count-mismatch]\n");
 			return 2;
 		}
 	}
@@ -8343,6 +10719,16 @@ int main(int argc, char **argv) {
 	test_shader_format = crgpu_test_shader_format(properties.shader_formats);
 	CHECK(test_shader_format != CRGPU_SHADER_FORMAT_NONE);
 	CHECK(properties.shader_formats == (1u << test_shader_format));
+	if (provoke_samples) {
+		const int code = provoke_sample_count_mismatch(adapter);
+		crgpu_instance_destroy(instance);
+		return code;
+	}
+	if (provoke) {
+		const int code = provoke_depth_write_in_read_only_pass(adapter);
+		crgpu_instance_destroy(instance);
+		return code;
+	}
 
 	CHECK(crgpu_device_create(adapter, &device_desc, &device) == CR_SUCCESS);
 	if (device) {

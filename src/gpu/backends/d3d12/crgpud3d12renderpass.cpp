@@ -91,90 +91,145 @@ static UINT crgpu_d3d12_format_plane_count(DXGI_FORMAT format) {
 	}
 }
 
-// One transition barrier for every plane of (mip, layer) of [image]. False,
-// with some of them pushed, if [barriers] couldn't grow.
-static bool crgpu_d3d12_push_subresource_barriers(
-    eq::array<D3D12_RESOURCE_BARRIER> &barriers,
+// The state [layout] puts plane [plane] of [image] in. The mixed depth
+// layouts (card A11) put the depth plane (0) and the stencil plane (1) in
+// different states; every other layout puts each plane in the same one.
+static D3D12_RESOURCE_STATES crgpu_d3d12_image_plane_state(
+    const crgpu_image_d3d12 *image,
+    CRGPU_IMAGE_LAYOUT layout,
+    UINT plane) {
+	const D3D12_RESOURCE_STATES read =
+	    D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	switch (layout) {
+	case CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY:
+		return read;
+	case CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT:
+		return plane == 0 ? read : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	case CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY:
+		return plane == 0 ? D3D12_RESOURCE_STATE_DEPTH_WRITE : read;
+	default:
+		return crgpu_d3d12_image_layout_state(image, layout);
+	}
+}
+
+// One transition barrier for subresource [index] of [image].
+static D3D12_RESOURCE_BARRIER crgpu_d3d12_transition(
     crgpu_image_d3d12 *image,
-    UINT mip,
-    UINT layer,
+    UINT index,
     D3D12_RESOURCE_STATES stateBefore,
     D3D12_RESOURCE_STATES stateAfter) {
+	D3D12_RESOURCE_BARRIER barrier = {};
+	barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Flags                  = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+	barrier.Transition.pResource   = image->_d3d_resource.Get();
+	barrier.Transition.StateBefore = stateBefore;
+	barrier.Transition.StateAfter  = stateAfter;
+	barrier.Transition.Subresource = index;
+	return barrier;
+}
+
+// The image's states, one a subresource (D3D12CalcSubresource's numbering,
+// planes included), from its one state; false, nothing changed, if there
+// is no memory for them. Already tracked that way: true.
+static bool crgpu_d3d12_track_subresources(crgpu_image_d3d12 *image) {
+	if (!image->_subresource_states.empty())
+		return true;
+	const size_t count = (size_t)image->_desc.mip_levels * image->_desc.array_layers *
+	                     crgpu_d3d12_format_plane_count(image->_d3d_resource_desc.Format);
+	if (image->_subresource_states.resize(count) != EQ_SUCCESS)
+		return false;
+	for (D3D12_RESOURCE_STATES &state : image->_subresource_states)
+		state = image->_current_state;
+	return true;
+}
+
+// Back to one state for the whole image where every subresource agrees.
+static void crgpu_d3d12_untrack_if_uniform(crgpu_image_d3d12 *image) {
+	const D3D12_RESOURCE_STATES first = image->_subresource_states.data[0];
+	for (D3D12_RESOURCE_STATES state : image->_subresource_states)
+		if (state != first)
+			return;
+	image->_subresource_states.clear();
+	image->_current_state = first;
+}
+
+// Moves mips [mip0, mip0 + mips) of layers [layer0, layer0 + layers) of
+// [image], every plane, to [new_layout], from the states tracked for them
+// (never old_layout: see above). Room for every barrier is made before any
+// tracked state changes; out of memory, nothing is recorded and the
+// tracked states stay as they were.
+static void crgpu_d3d12_move_subresources(
+    crgpu_command_list_d3d12 *cmd,
+    crgpu_image_d3d12 *image,
+    UINT mip0,
+    UINT mips,
+    UINT layer0,
+    UINT layers,
+    CRGPU_IMAGE_LAYOUT new_layout,
+    const char *call) {
 	const UINT mipLevels = image->_desc.mip_levels;
 	const UINT arraySize = image->_desc.array_layers;
 	const UINT planes    = crgpu_d3d12_format_plane_count(image->_d3d_resource_desc.Format);
-	for (UINT plane = 0; plane < planes; ++plane) {
-		D3D12_RESOURCE_BARRIER barrier = {};
-		barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-		barrier.Flags                  = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-		barrier.Transition.pResource   = image->_d3d_resource.Get();
-		barrier.Transition.StateBefore = stateBefore;
-		barrier.Transition.StateAfter  = stateAfter;
-		barrier.Transition.Subresource = D3D12CalcSubresource(mip, layer, plane, mipLevels, arraySize);
-		if (barriers.push(barrier) != EQ_SUCCESS)
-			return false;
+	D3D12_RESOURCE_STATES after[2];
+	for (UINT plane = 0; plane < planes; ++plane)
+		after[plane] = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12_image_plane_state(image, new_layout, plane));
+	const bool whole = mip0 == 0 && mips == mipLevels && layer0 == 0 && layers == arraySize;
+	const bool split = planes == 2 && after[0] != after[1];
+
+	// The whole image, every plane alike, and nothing of it out of step:
+	// one barrier for all of it.
+	if (image->_subresource_states.empty() && whole && !split) {
+		if (image->_current_state == after[0]) {
+			// Already there: for the storage state that is the ordering
+			// barrier, for any other state it is nothing.
+			if (after[0] == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+				D3D12_RESOURCE_BARRIER barrier = crgpu_d3d12_uav_barrier(image);
+				cmd->_d3d_cmd_list->ResourceBarrier(1, &barrier);
+			}
+			return;
+		}
+		D3D12_RESOURCE_BARRIER barrier =
+		    crgpu_d3d12_transition(image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, image->_current_state, after[0]);
+		cmd->_d3d_cmd_list->ResourceBarrier(1, &barrier);
+		image->_current_state = after[0];
+		return;
 	}
-	return true;
+
+	eq::array<D3D12_RESOURCE_BARRIER> &barriers = cmd->_scratch_barriers;
+	barriers.clear();
+	// One more than the transitions, for the ordering barrier below.
+	if (barriers.reserve((size_t)mips * layers * planes + 1) != EQ_SUCCESS || !crgpu_d3d12_track_subresources(image)) {
+		printf("crgpu: %s - out of memory building barriers; nothing recorded\n", call);
+		return;
+	}
+	for (UINT plane = 0; plane < planes; ++plane) {
+		for (UINT layer = layer0; layer < layer0 + layers; ++layer) {
+			for (UINT mip = mip0; mip < mip0 + mips; ++mip) {
+				const UINT index               = D3D12CalcSubresource(mip, layer, plane, mipLevels, arraySize);
+				D3D12_RESOURCE_STATES &tracked = image->_subresource_states.data[index];
+				if (tracked == after[plane])
+					continue;
+				// Room was made above, so the push can't fail.
+				(void)barriers.push(crgpu_d3d12_transition(image, index, tracked, after[plane]));
+				tracked = after[plane];
+			}
+		}
+	}
+	// Nothing had to move and it is in the storage state: the header's
+	// ordering barrier.
+	if (barriers.empty() && !split && after[0] == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+		(void)barriers.push(crgpu_d3d12_uav_barrier(image));
+	if (!barriers.empty())
+		cmd->_d3d_cmd_list->ResourceBarrier((UINT)barriers.size(), barriers.data);
+	crgpu_d3d12_untrack_if_uniform(image);
 }
 
 static void crgpu_d3d12_resource_barrier(
     crgpu_command_list_d3d12 *cmd,
     crgpu_image_d3d12 *image,
     CRGPU_IMAGE_LAYOUT new_layout) {
-	D3D12_RESOURCE_STATES stateAfter = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12_image_layout_state(image, new_layout));
-	// Already there and staying: for the storage state that is the ordering
-	// barrier, for any other state it is nothing.
-	const bool is_storage_state = stateAfter == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-
-	if (!image->_subresource_states.empty()) {
-		// The subresources are in different states: each that isn't in the
-		// new one already is moved from its own, and the image is whole
-		// again afterwards.
-		const UINT mipLevels = image->_desc.mip_levels;
-		const UINT arraySize = image->_desc.array_layers;
-		eq::array<D3D12_RESOURCE_BARRIER> &barriers = cmd->_scratch_barriers;
-		barriers.clear();
-		bool built = true;
-		for (UINT layer = 0; layer < arraySize && built; ++layer) {
-			for (UINT mip = 0; mip < mipLevels && built; ++mip) {
-				const D3D12_RESOURCE_STATES stateBefore = image->_subresource_states.data[mip + (size_t)layer * mipLevels];
-				if (stateBefore != stateAfter)
-					built = crgpu_d3d12_push_subresource_barriers(barriers, image, mip, layer, stateBefore, stateAfter);
-			}
-		}
-		if (built && barriers.empty() && is_storage_state)
-			built = barriers.push(crgpu_d3d12_uav_barrier(image)) == EQ_SUCCESS;
-		// Out of memory: nothing is recorded, and the tracked states stay as
-		// they were.
-		if (!built) {
-			printf("crgpu: crgpu_command_list_image_barrier - out of memory building barriers; nothing recorded\n");
-			return;
-		}
-		if (!barriers.empty())
-			cmd->_d3d_cmd_list->ResourceBarrier((UINT)barriers.size(), barriers.data);
-		image->_subresource_states.clear();
-		image->_current_state = stateAfter;
-		return;
-	}
-
-	D3D12_RESOURCE_STATES stateBefore = image->_current_state;
-	if (stateBefore == stateAfter) {
-		if (is_storage_state) {
-			D3D12_RESOURCE_BARRIER barrier = crgpu_d3d12_uav_barrier(image);
-			cmd->_d3d_cmd_list->ResourceBarrier(1, &barrier);
-		}
-		return;
-	}
-
-	D3D12_RESOURCE_BARRIER barrier           = {};
-	barrier.Type                             = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-	barrier.Flags                            = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-	barrier.Transition.pResource             = image->_d3d_resource.Get();
-	barrier.Transition.StateBefore           = stateBefore;
-	barrier.Transition.StateAfter            = stateAfter;
-	barrier.Transition.Subresource           = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-	cmd->_d3d_cmd_list->ResourceBarrier(1, &barrier);
-	image->_current_state = stateAfter;
+	crgpu_d3d12_move_subresources(cmd, image, 0, image->_desc.mip_levels, 0, image->_desc.array_layers, new_layout,
+	                              "crgpu_command_list_image_barrier");
 }
 
 extern "C" {
@@ -225,9 +280,8 @@ void crgpu_command_list_image_barrier_subresource(
 	if (CR_STALE(image, "crgpu_command_list_image_barrier_subresource", "image"))
 		return;
 
-	const D3D12_RESOURCE_STATES stateAfter = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12_image_layout_state(image, new_layout));
-	const UINT mipLevels                   = image->_desc.mip_levels;
-	const UINT arraySize                   = image->_desc.array_layers;
+	const UINT mipLevels = image->_desc.mip_levels;
+	const UINT arraySize = image->_desc.array_layers;
 
 	// A range past the end of the image has nothing to move. Checked before
 	// any arithmetic, so an oversized count can't wrap.
@@ -238,69 +292,8 @@ void crgpu_command_list_image_barrier_subresource(
 	if (range->array_layer_count > arraySize - range->base_array_layer)
 		return;
 
-	// The whole image, and nothing of it out of step: the one-barrier path.
-	if (image->_subresource_states.empty() && range->base_mip_level == 0 && range->mip_level_count == mipLevels &&
-	    range->base_array_layer == 0 && range->array_layer_count == arraySize) {
-		crgpu_d3d12_resource_barrier(cmd, image, new_layout);
-		return;
-	}
-
-	// The states are about to differ across the image, so each (mip, layer)
-	// gets its own from here until they agree again. As for the whole image
-	// (see crgpu_d3d12_resource_barrier), the state before is the one
-	// tracked here, never old_layout.
-	if (image->_subresource_states.empty()) {
-		if (image->_subresource_states.resize((size_t)mipLevels * arraySize) != EQ_SUCCESS) {
-			printf("crgpu: crgpu_command_list_image_barrier_subresource - out of memory tracking subresource states; nothing recorded\n");
-			return;
-		}
-		for (D3D12_RESOURCE_STATES &state : image->_subresource_states)
-			state = image->_current_state;
-	}
-
-	// Room for every barrier this can make is taken first, so that nothing
-	// below can fail once the tracked states start to change.
-	eq::array<D3D12_RESOURCE_BARRIER> &barriers = cmd->_scratch_barriers;
-	barriers.clear();
-	// One more than the transitions, for the ordering barrier below.
-	if (barriers.reserve((size_t)range->mip_level_count * range->array_layer_count * crgpu_d3d12_format_plane_count(image->_d3d_resource_desc.Format) +
-	                     1) != EQ_SUCCESS) {
-		printf("crgpu: crgpu_command_list_image_barrier_subresource - out of memory building barriers; nothing recorded\n");
-		return;
-	}
-	for (UINT layer = 0; layer < (UINT)range->array_layer_count; ++layer) {
-		for (UINT mip = 0; mip < (UINT)range->mip_level_count; ++mip) {
-			const UINT m                   = (UINT)range->base_mip_level + mip;
-			const UINT l                   = (UINT)range->base_array_layer + layer;
-			D3D12_RESOURCE_STATES &tracked = image->_subresource_states.data[m + (size_t)l * mipLevels];
-			if (tracked == stateAfter)
-				continue;
-			// Room was made above, so the pushes can't fail.
-			(void)crgpu_d3d12_push_subresource_barriers(barriers, image, m, l, tracked, stateAfter);
-			tracked = stateAfter;
-		}
-	}
-
-	// Nothing in the range had to move and it is in the storage state: the
-	// header's ordering barrier.
-	if (barriers.empty() && stateAfter == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-		(void)barriers.push(crgpu_d3d12_uav_barrier(image));
-
-	if (!barriers.empty())
-		cmd->_d3d_cmd_list->ResourceBarrier((UINT)barriers.size(), barriers.data);
-
-	// Back in one state everywhere: return to tracking the image as a whole.
-	bool uniform = true;
-	for (D3D12_RESOURCE_STATES state : image->_subresource_states) {
-		if (state != stateAfter) {
-			uniform = false;
-			break;
-		}
-	}
-	if (uniform) {
-		image->_subresource_states.clear();
-		image->_current_state = stateAfter;
-	}
+	crgpu_d3d12_move_subresources(cmd, image, (UINT)range->base_mip_level, (UINT)range->mip_level_count, (UINT)range->base_array_layer,
+	                              (UINT)range->array_layer_count, new_layout, "crgpu_command_list_image_barrier_subresource");
 }
 
 // A copy's buffer offset is a placed footprint's Offset, whatever the
@@ -614,7 +607,14 @@ void crgpu_command_list_begin_rendering(
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_begin_rendering", "cmd"))
 		return;
-	if (cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC) != CR_SUCCESS)
+	// The base, its chain and a read-only depth attachment's rules (card
+	// A11), written once (crgpushared.c): the layout the attachment is in.
+	const crgpu_image_view_d3d12 *checkedDepthView = (const crgpu_image_view_d3d12 *)desc->depth_attachment.image_view;
+	CRGPU_IMAGE_LAYOUT depthLayout                 = CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	const crgpu_rendering_resolve_desc *resolve    = nullptr;
+	uint32_t sampleCount                           = 1; // read by the checks only
+	if (!crgpu___internal_check_rendering_begin(desc, checkedDepthView ? checkedDepthView->_image->_desc.format : CRGPU_FORMAT_UNKNOWN,
+	                                            &cmd->_allocator->_device->_adapter->_facts, &depthLayout, &resolve, &sampleCount))
 		return;
 	// A layered pass needs a device created with
 	// CRGPU_FEATURE_LAYERED_RENDERING, on every backend (crgpu.h,
@@ -696,11 +696,22 @@ void crgpu_command_list_begin_rendering(
 				return;
 		}
 
+		// A read-only aspect (card A11) is bound through a view made
+		// read-only in it, which lets the pass test against the plane
+		// while a shader reads it in DEPTH_READ with the shader-resource
+		// states; its contents are preserved (the load and store ops were
+		// checked to be LOAD and STORE).
+		D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = depthView->_d3d_view_desc._dsv;
+		if (crgpu___internal_layout_depth_read_only(depthLayout))
+			dsvDesc.Flags |= D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+		if (crgpu___internal_layout_stencil_read_only(depthLayout) &&
+		    crgpu_d3d12_format_plane_count(depthView->_d3d_view_desc._dsv.Format) == 2)
+			dsvDesc.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
 		D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle =
 		    cmd->_dsv_heap->GetCPUDescriptorHandleForHeapStart();
 		device->CreateDepthStencilView(
 		    depthView->_image->_d3d_resource.Get(),
-		    &depthView->_d3d_view_desc._dsv,
+		    &dsvDesc,
 		    dsvHandle);
 
 		DXGI_FORMAT depthFmt = depthView->_d3d_view_desc._dsv.Format;
@@ -726,6 +737,61 @@ void crgpu_command_list_begin_rendering(
 			dsDesc.StencilBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS;
 			dsDesc.StencilEndingAccess.Type    = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS;
 		}
+	}
+
+	// The resolves (card A4): each destination subresource from its tracked
+	// state (the attachment's, by the contract) to RESOLVE_DEST, back after
+	// the pass. A pass through BeginRenderPass resolves in the ending access
+	// (AVERAGE for colour, the mode for depth); the source stays in its
+	// attachment state, and its own contents are kept only with STORE.
+	cmd->_resolve_count = 0;
+	if (resolve) {
+		D3D12_RESOURCE_BARRIER barriers[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
+		for (UINT i = 0; i <= colorCount; ++i) {
+			const bool depth = i == colorCount;
+			const crgpu_image_view_d3d12 *src =
+			    (const crgpu_image_view_d3d12 *)(depth ? desc->depth_attachment.image_view : desc->color_attachments[i].image_view);
+			const crgpu_image_view_d3d12 *dst =
+			    (const crgpu_image_view_d3d12 *)(depth ? resolve->depth_resolve_view : resolve->color_resolve_views[i]);
+			if (!dst)
+				continue;
+			crgpu_image_d3d12 *dstImage = dst->_image;
+			const UINT dstIndex = D3D12CalcSubresource(dst->_desc.subresource_range.base_mip_level, dst->_desc.subresource_range.base_array_layer, 0,
+			                                           dstImage->_desc.mip_levels, dstImage->_desc.array_layers);
+			const UINT n                                   = cmd->_resolve_count++;
+			crgpu_command_list_d3d12::resolve &r           = cmd->_resolves[n];
+			r.src                                          = src->_image->_d3d_resource.Get();
+			r.dst                                          = dstImage->_d3d_resource.Get();
+			r.dst_subresource                              = dstIndex;
+			r.src_state                                    = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+			r.dst_state = dstImage->_subresource_states.empty() ? dstImage->_current_state : dstImage->_subresource_states.data[dstIndex];
+			r.format    = depth ? src->_d3d_view_desc._dsv.Format : src->_d3d_view_desc._rtv.Format;
+			r.mode      = !depth                                                      ? D3D12_RESOLVE_MODE_AVERAGE
+			              : resolve->depth_resolve_mode == CRGPU_RESOLVE_MODE_MIN ? D3D12_RESOLVE_MODE_MIN
+			                                                                      : D3D12_RESOLVE_MODE_MAX;
+			barriers[n] = crgpu_d3d12_transition(dstImage, dstIndex, r.dst_state, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+
+			D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS &region = cmd->_resolve_regions[n];
+			region.SrcSubresource                                                = 0;
+			region.DstSubresource                                                = dstIndex;
+			region.DstX                                                          = 0;
+			region.DstY                                                          = 0;
+			region.SrcRect                                                       = {0, 0, (LONG)desc->width, (LONG)desc->height};
+			D3D12_RENDER_PASS_ENDING_ACCESS *ending =
+			    depth ? &dsDesc.DepthEndingAccess : &rtDescs[i].EndingAccess;
+			const bool keep = depth ? desc->depth_attachment.depth_store_op == CRGPU_STORE_OP_STORE
+			                        : desc->color_attachments[i].store_op == CRGPU_STORE_OP_STORE;
+			ending->Type                            = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
+			ending->Resolve.pSrcResource            = r.src;
+			ending->Resolve.pDstResource            = r.dst;
+			ending->Resolve.SubresourceCount        = 1;
+			ending->Resolve.pSubresourceParameters  = &cmd->_resolve_regions[n];
+			ending->Resolve.Format                  = r.format;
+			ending->Resolve.ResolveMode             = r.mode;
+			ending->Resolve.PreserveResolveSource   = keep ? TRUE : FALSE;
+		}
+		if (cmd->_resolve_count)
+			cmdList->ResourceBarrier(cmd->_resolve_count, barriers);
 	}
 
 	// The pass's start, written before it begins; its end after it ends.
@@ -789,6 +855,47 @@ void crgpu_command_list_end_rendering(crgpu_command_list cmd) {
 	if (cmd->_using_render_pass)
 		cmd->_d3d_cmd_list->EndRenderPass();
 	cmd->_rendering_active = false;
+	// The pass's resolves (card A4). Without a render pass (one that
+	// executed bundles) they are made here, the source moved to
+	// RESOLVE_SOURCE for them; then every destination goes back to the state
+	// it was in at the begin.
+	if (cmd->_resolve_count) {
+		ID3D12GraphicsCommandList4 *cmdList = cmd->_d3d_cmd_list.Get();
+		D3D12_RESOURCE_BARRIER barriers[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
+		if (!cmd->_using_render_pass) {
+			for (UINT n = 0; n < cmd->_resolve_count; ++n) {
+				D3D12_RESOURCE_BARRIER &b = barriers[n];
+				b                         = {};
+				b.Type                    = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				b.Transition.pResource    = cmd->_resolves[n].src;
+				b.Transition.StateBefore  = cmd->_resolves[n].src_state;
+				b.Transition.StateAfter   = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+				b.Transition.Subresource  = 0;
+			}
+			cmdList->ResourceBarrier(cmd->_resolve_count, barriers);
+			for (UINT n = 0; n < cmd->_resolve_count; ++n) {
+				const crgpu_command_list_d3d12::resolve &r = cmd->_resolves[n];
+				D3D12_RECT rect                            = cmd->_resolve_regions[n].SrcRect;
+				cmdList->ResolveSubresourceRegion(r.dst, r.dst_subresource, 0, 0, r.src, 0, &rect, r.format, r.mode);
+			}
+			for (UINT n = 0; n < cmd->_resolve_count; ++n) {
+				barriers[n].Transition.StateBefore = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+				barriers[n].Transition.StateAfter  = cmd->_resolves[n].src_state;
+			}
+			cmdList->ResourceBarrier(cmd->_resolve_count, barriers);
+		}
+		for (UINT n = 0; n < cmd->_resolve_count; ++n) {
+			D3D12_RESOURCE_BARRIER &b = barriers[n];
+			b                         = {};
+			b.Type                    = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition.pResource    = cmd->_resolves[n].dst;
+			b.Transition.StateBefore  = D3D12_RESOURCE_STATE_RESOLVE_DEST;
+			b.Transition.StateAfter   = cmd->_resolves[n].dst_state;
+			b.Transition.Subresource  = cmd->_resolves[n].dst_subresource;
+		}
+		cmdList->ResourceBarrier(cmd->_resolve_count, barriers);
+		cmd->_resolve_count = 0;
+	}
 	if (cmd->_end_timestamp_heap) {
 		cmd->_d3d_cmd_list->EndQuery(cmd->_end_timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, cmd->_end_timestamp_index);
 		cmd->_end_timestamp_heap = nullptr;

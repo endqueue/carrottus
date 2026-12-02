@@ -25,6 +25,296 @@ CR_RESULT crgpu___internal_check_instance_desc(
 	return cr_allocator_check(desc->allocator);
 }
 
+// ---- The stencil test (card A5) and read-only depth (card A11) -------------
+
+CR_RESULT crgpu___internal_graphics_pipeline_chain(
+    const crgpu_graphics_pipeline_desc *desc,
+    const crgpu_graphics_pipeline_stencil_desc **out_stencil,
+    const crgpu_graphics_pipeline_multisample_desc **out_multisample) {
+	const CR_STRUCT_TYPE accepted[2] = {CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_STENCIL_DESC,
+	                                    CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_MULTISAMPLE_DESC};
+	const CR_STRUCT_BASE *found[2];
+	const CR_RESULT sr = cr_struct_check_chain(&desc->base, CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC, accepted, found, 2);
+	*out_stencil       = sr == CR_SUCCESS ? (const crgpu_graphics_pipeline_stencil_desc *)found[0] : NULL;
+	*out_multisample   = sr == CR_SUCCESS ? (const crgpu_graphics_pipeline_multisample_desc *)found[1] : NULL;
+	return sr;
+}
+
+// ---- Multisampling and resolve (card A4) -----------------------------------
+
+bool crgpu___internal_sample_count_valid(uint32_t count) {
+	return count == 1 || count == 2 || count == 4 || count == 8;
+}
+
+uint32_t crgpu___internal_sample_count_capability(uint32_t count) {
+	switch (count) {
+	case 2:
+		return CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2;
+	case 4:
+		return CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4;
+	case 8:
+		return CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8;
+	default:
+		return 0;
+	}
+}
+
+bool crgpu___internal_format_is_integer(CRGPU_FORMAT fmt) {
+	switch (fmt) {
+	case CRGPU_FORMAT_R10G10B10A2_UINT:
+	case CRGPU_FORMAT_R16G16B16A16_SINT:
+	case CRGPU_FORMAT_R16G16B16A16_UINT:
+	case CRGPU_FORMAT_R16G16_SINT:
+	case CRGPU_FORMAT_R16G16_UINT:
+	case CRGPU_FORMAT_R16_SINT:
+	case CRGPU_FORMAT_R16_UINT:
+	case CRGPU_FORMAT_R32G32B32A32_SINT:
+	case CRGPU_FORMAT_R32G32B32A32_UINT:
+	case CRGPU_FORMAT_R32G32B32_SINT:
+	case CRGPU_FORMAT_R32G32B32_UINT:
+	case CRGPU_FORMAT_R32G32_SINT:
+	case CRGPU_FORMAT_R32G32_UINT:
+	case CRGPU_FORMAT_R32_SINT:
+	case CRGPU_FORMAT_R32_UINT:
+	case CRGPU_FORMAT_R8G8B8A8_SINT:
+	case CRGPU_FORMAT_R8G8B8A8_UINT:
+	case CRGPU_FORMAT_R8G8_SINT:
+	case CRGPU_FORMAT_R8G8_UINT:
+	case CRGPU_FORMAT_R8_SINT:
+	case CRGPU_FORMAT_R8_UINT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+CR_RESULT crgpu___internal_image_chain(
+    const crgpu_image_desc *desc,
+    uint32_t *out_sample_count) {
+	const CR_STRUCT_TYPE accepted[1] = {CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC};
+	const CR_STRUCT_BASE *found[1];
+	const CR_RESULT sr = cr_struct_check_chain(&desc->base, CR_STRUCT_TYPE_GPU_IMAGE_DESC, accepted, found, 1);
+	if (sr != CR_SUCCESS)
+		return sr;
+	*out_sample_count = found[0] ? ((const crgpu_image_multisample_desc *)found[0])->sample_count : 1;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_image_multisample(
+    const crgpu___adapter_facts *adapter,
+    const crgpu_image_desc *desc,
+    uint32_t sample_count) {
+	if (!crgpu___internal_sample_count_valid(sample_count))
+		return CR_RESULT_GPU_INVALID_SAMPLE_COUNT;
+	if (sample_count == 1)
+		return CR_SUCCESS;
+	if (desc->type != CRGPU_IMAGE_TYPE_2D)
+		return CR_RESULT_GPU_INVALID_IMAGE_TYPE;
+	const CRGPU_IMAGE_USAGE allowed =
+	    CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSIENT_ATTACHMENT;
+	if (desc->usage & ~allowed)
+		return CR_RESULT_GPU_INVALID_IMAGE_USAGE;
+	if (desc->mip_levels != 1 || desc->array_layers != 1 || desc->cube_capable)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	if (!(crgpu___internal_format_capabilities(adapter, desc->format) & crgpu___internal_sample_count_capability(sample_count)))
+		return CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_pipeline_multisample(
+    const crgpu___adapter_facts *adapter,
+    const crgpu_graphics_pipeline_desc *desc,
+    const crgpu_graphics_pipeline_multisample_desc *multisample) {
+	if (!multisample)
+		return CR_SUCCESS;
+	if (!crgpu___internal_sample_count_valid(multisample->sample_count))
+		return CR_RESULT_GPU_INVALID_SAMPLE_COUNT;
+	const uint32_t bit = crgpu___internal_sample_count_capability(multisample->sample_count);
+	if (!bit)
+		return CR_SUCCESS;
+	for (uint32_t i = 0; i < desc->color_attachment_count; ++i)
+		if (!(crgpu___internal_format_capabilities(adapter, desc->color_attachment_formats[i]) & bit))
+			return CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED;
+	if (desc->depth_format != CRGPU_FORMAT_UNKNOWN && !(crgpu___internal_format_capabilities(adapter, desc->depth_format) & bit))
+		return CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED;
+	return CR_SUCCESS;
+}
+
+bool crgpu___internal_bundle_chain(
+    const crgpu_bundle_inheritance_desc *desc,
+    uint32_t *out_sample_count) {
+	const CR_STRUCT_TYPE accepted[1] = {CR_STRUCT_TYPE_GPU_BUNDLE_MULTISAMPLE_DESC};
+	const CR_STRUCT_BASE *found[1];
+	if (cr_struct_check_chain(&desc->base, CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC, accepted, found, 1) != CR_SUCCESS)
+		return false;
+	const uint32_t count = found[0] ? ((const crgpu_bundle_multisample_desc *)found[0])->sample_count : 1;
+	if (!crgpu___internal_sample_count_valid(count))
+		return false;
+	*out_sample_count = count;
+	return true;
+}
+
+// One resolve's checks after its view is known not NULL (the header's order
+// for colour and depth alike): the attachment single sampled, the resolve
+// multisampled, the formats, the sizes, the usage.
+static bool crgpu___check_resolve_pair(
+    const crgpu___view_facts *attachment,
+    const crgpu___view_facts *resolve,
+    CRGPU_IMAGE_USAGE usage) {
+	if (attachment->sample_count <= 1)
+		return false;
+	if (resolve->sample_count != 1)
+		return false;
+	if (attachment->format != resolve->format)
+		return false;
+	if (attachment->width != resolve->width || attachment->height != resolve->height)
+		return false;
+	if (!(resolve->usage & usage))
+		return false;
+	return true;
+}
+
+bool crgpu___internal_format_has_stencil(CRGPU_FORMAT fmt) {
+	return fmt == CRGPU_FORMAT_D32_FLOAT_S8X24_UINT || fmt == CRGPU_FORMAT_D24_UNORM_S8_UINT;
+}
+
+static bool crgpu___stencil_op_valid(CRGPU_STENCIL_OP op) {
+	return op >= CRGPU_STENCIL_OP_KEEP && op <= CRGPU_STENCIL_OP_DECREMENT_AND_WRAP;
+}
+
+static CR_RESULT crgpu___check_stencil_face(const crgpu_stencil_face_desc *face) {
+	if (!crgpu___stencil_op_valid(face->fail_op))
+		return CR_RESULT_GPU_INVALID_STENCIL_OP;
+	if (!crgpu___stencil_op_valid(face->pass_op))
+		return CR_RESULT_GPU_INVALID_STENCIL_OP;
+	if (!crgpu___stencil_op_valid(face->depth_fail_op))
+		return CR_RESULT_GPU_INVALID_STENCIL_OP;
+	if (face->compare_op > CRGPU_COMPARE_OP_ALWAYS)
+		return CR_RESULT_GPU_INVALID_COMPARE_OP;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_pipeline_stencil(
+    const crgpu_graphics_pipeline_stencil_desc *stencil,
+    CRGPU_FORMAT depth_format) {
+	if (!crgpu___internal_format_has_stencil(depth_format))
+		return CR_RESULT_GPU_INVALID_FORMAT;
+	const CR_RESULT front = crgpu___check_stencil_face(&stencil->front);
+	if (front != CR_SUCCESS)
+		return front;
+	return crgpu___check_stencil_face(&stencil->back);
+}
+
+bool crgpu___internal_layout_depth_read_only(CRGPU_IMAGE_LAYOUT layout) {
+	return layout == CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY || layout == CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT;
+}
+
+bool crgpu___internal_layout_stencil_read_only(CRGPU_IMAGE_LAYOUT layout) {
+	return layout == CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY || layout == CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY;
+}
+
+static bool crgpu___check_rendering_read_only(
+    const crgpu_rendering_begin_desc *desc,
+    CRGPU_FORMAT depth_format,
+    const crgpu_rendering_depth_read_only_desc *read_only,
+    CRGPU_IMAGE_LAYOUT *out_layout) {
+	const CRGPU_IMAGE_LAYOUT layout                     = read_only->depth_attachment_layout;
+	const crgpu_depth_attachment_desc *depth              = &desc->depth_attachment;
+	if (!depth->image_view)
+		return false;
+	if (layout != CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY && layout != CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT &&
+	    layout != CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY)
+		return false;
+	const bool stencil = crgpu___internal_format_has_stencil(depth_format);
+	if (layout != CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY && !stencil)
+		return false;
+	// A read-only aspect's contents are kept: loaded and stored, and
+	// nothing else (crgpu_rendering_depth_read_only_desc).
+	if (crgpu___internal_layout_depth_read_only(layout) &&
+	    (depth->depth_load_op != CRGPU_LOAD_OP_LOAD || depth->depth_store_op != CRGPU_STORE_OP_STORE))
+		return false;
+	if (stencil && crgpu___internal_layout_stencil_read_only(layout) &&
+	    (depth->stencil_load_op != CRGPU_LOAD_OP_LOAD || depth->stencil_store_op != CRGPU_STORE_OP_STORE))
+		return false;
+	*out_layout = layout;
+	return true;
+}
+
+bool crgpu___internal_check_rendering_begin(
+    const crgpu_rendering_begin_desc *desc,
+    CRGPU_FORMAT depth_format,
+    const crgpu___adapter_facts *adapter,
+    CRGPU_IMAGE_LAYOUT *out_layout,
+    const crgpu_rendering_resolve_desc **out_resolve,
+    uint32_t *out_sample_count) {
+	*out_layout                      = CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	*out_resolve                     = NULL;
+	*out_sample_count                = 1;
+	const CR_STRUCT_TYPE accepted[2] = {CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC, CR_STRUCT_TYPE_GPU_RENDERING_RESOLVE_DESC};
+	const CR_STRUCT_BASE *found[2];
+	if (cr_struct_check_chain(&desc->base, CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC, accepted, found, 2) != CR_SUCCESS)
+		return false;
+	const crgpu_rendering_depth_read_only_desc *read_only = (const crgpu_rendering_depth_read_only_desc *)found[0];
+	const crgpu_rendering_resolve_desc *resolve           = (const crgpu_rendering_resolve_desc *)found[1];
+	if (read_only && !crgpu___check_rendering_read_only(desc, depth_format, read_only, out_layout))
+		return false;
+
+	// One sample count for every attachment (card A4). A count above
+	// CRGPU_MAX_COLOR_ATTACHMENTS is the backend's own refusal, made after.
+	const uint32_t color_count = desc->color_attachment_count < CRGPU_MAX_COLOR_ATTACHMENTS ? desc->color_attachment_count
+	                                                                                        : CRGPU_MAX_COLOR_ATTACHMENTS;
+	crgpu___view_facts color[CRGPU_MAX_COLOR_ATTACHMENTS];
+	crgpu___view_facts depth;
+	uint32_t samples = 0;
+	for (uint32_t i = 0; i < color_count; ++i) {
+		crgpu___backend_view_facts(desc->color_attachments[i].image_view, &color[i]);
+		if (!desc->color_attachments[i].image_view)
+			continue;
+		if (samples && color[i].sample_count != samples)
+			return false;
+		samples = color[i].sample_count;
+	}
+	crgpu___backend_view_facts(desc->depth_attachment.image_view, &depth);
+	if (desc->depth_attachment.image_view) {
+		if (samples && depth.sample_count != samples)
+			return false;
+		samples = depth.sample_count;
+	}
+	*out_sample_count = samples ? samples : 1;
+	if (!resolve)
+		return true;
+
+	if (desc->layer_count != 0)
+		return false;
+	for (uint32_t i = 0; i < color_count; ++i) {
+		if (!resolve->color_resolve_views[i])
+			continue;
+		crgpu___view_facts target;
+		crgpu___backend_view_facts(resolve->color_resolve_views[i], &target);
+		if (!crgpu___check_resolve_pair(&color[i], &target, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT))
+			return false;
+		if (!(crgpu___internal_format_capabilities(adapter, color[i].format) & CRGPU_FORMAT_CAPABILITY_RESOLVE))
+			return false;
+	}
+	if (resolve->depth_resolve_view) {
+		if (!desc->depth_attachment.image_view)
+			return false;
+		if (read_only)
+			return false;
+		if (crgpu___internal_format_has_stencil(depth_format))
+			return false;
+		const CRGPU_RESOLVE_MODES mode = resolve->depth_resolve_mode;
+		if (mode == 0 || (mode & (mode - 1)) != 0 || !(mode & adapter->properties.depth_resolve_modes))
+			return false;
+		crgpu___view_facts target;
+		crgpu___backend_view_facts(resolve->depth_resolve_view, &target);
+		if (!crgpu___check_resolve_pair(&depth, &target, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT))
+			return false;
+	}
+	*out_resolve = resolve;
+	return true;
+}
+
 bool crgpu___internal_blend_factor_is_src1(CRGPU_BLEND_FACTOR factor) {
 	return factor >= CRGPU_BLEND_FACTOR_SRC1_COLOR && factor <= CRGPU_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
 }
@@ -459,12 +749,137 @@ CR_RESULT crgpu___internal_check_descriptor_type(CRGPU_DESCRIPTOR_TYPE type, CRG
 	case CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
 	case CRGPU_DESCRIPTOR_TYPE_SAMPLER:
 	case CRGPU_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+	case CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
 		return CR_SUCCESS;
 	case CRGPU_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE:
 		return (features & CRGPU_FEATURE_RAY_QUERY) ? CR_SUCCESS : CR_RESULT_GPU_EXT_RAY_QUERY_NOT_SUPPORTED;
 	default:
 		return CR_RESULT_GPU_CANNOT_RESOLVE_API_SPECIFIC_DESCRIPTOR_TYPE;
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic uniform buffers (card A3)
+// ---------------------------------------------------------------------------
+
+CR_RESULT crgpu___internal_check_layout_bindings(
+    const crgpu_descriptor_set_layout_desc *desc,
+    CRGPU_FEATURES features,
+    uint32_t max_dynamic,
+    crgpu___dynamic_layout *out) {
+	crgpu___dynamic_layout dynamic;
+	memset(&dynamic, 0, sizeof(dynamic));
+	for (uint32_t i = 0; i < desc->binding_count; ++i) {
+		const crgpu_descriptor_binding_desc *b = &desc->bindings[i];
+		const CR_RESULT type_sr                = crgpu___internal_check_descriptor_type(b->descriptor_type, features);
+		if (type_sr != CR_SUCCESS)
+			return type_sr;
+		if (b->descriptor_type != CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+			continue;
+		if (b->count != 1)
+			return CR_RESULT_GPU_DYNAMIC_UNIFORM_BUFFER_ARRAY;
+		// Kept in increasing binding number, whatever the desc's order.
+		uint32_t at = dynamic.count;
+		while (at > 0 && dynamic.bindings[at - 1] > b->binding) {
+			dynamic.bindings[at] = dynamic.bindings[at - 1];
+			--at;
+		}
+		dynamic.bindings[at] = b->binding;
+		++dynamic.count;
+	}
+	if (dynamic.count > max_dynamic)
+		return CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS;
+	*out = dynamic;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_pipeline_dynamic(
+    const crgpu___dynamic_layout *const *layouts,
+    uint32_t layout_count,
+    uint32_t max_dynamic) {
+	uint64_t total = 0;
+	for (uint32_t i = 0; i < layout_count && i < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; ++i)
+		if (layouts[i])
+			total += layouts[i]->count;
+	return total > max_dynamic ? CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS : CR_SUCCESS;
+}
+
+int32_t crgpu___internal_dynamic_index(const crgpu___dynamic_layout *layout, uint32_t binding) {
+	for (uint32_t i = 0; i < layout->count; ++i)
+		if (layout->bindings[i] == binding)
+			return (int32_t)i;
+	return -1;
+}
+
+bool crgpu___internal_check_dynamic_writes(
+    const crgpu_write_descriptor_set *writes,
+    uint32_t write_count,
+    uint32_t alignment) {
+	for (uint32_t i = 0; i < write_count; ++i) {
+		const crgpu_write_descriptor_set *w = &writes[i];
+		if (w->descriptor_type != CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+			continue;
+		if (w->descriptor_count != 1 || !w->buffer_info || !w->buffer_info->buffer || w->buffer_info->range == 0)
+			return false;
+		if (alignment && w->buffer_info->offset % alignment != 0)
+			return false;
+		crgpu_buffer_desc buffer;
+		memset(&buffer, 0, sizeof(buffer));
+		if (crgpu_buffer_get_desc(w->buffer_info->buffer, &buffer) != CR_SUCCESS)
+			return false;
+		if (w->buffer_info->offset > buffer.size || w->buffer_info->range > buffer.size - w->buffer_info->offset)
+			return false;
+	}
+	return true;
+}
+
+void crgpu___internal_dynamic_record_write(crgpu___dynamic_set *set, const crgpu_write_descriptor_set *write) {
+	const int32_t index = crgpu___internal_dynamic_index(&set->layout, write->dst_binding);
+	if (index < 0)
+		return;
+	crgpu_buffer_desc buffer;
+	memset(&buffer, 0, sizeof(buffer));
+	if (crgpu_buffer_get_desc(write->buffer_info->buffer, &buffer) != CR_SUCCESS)
+		return;
+	crgpu___dynamic_binding *binding = &set->written[index];
+	binding->buffer                  = write->buffer_info->buffer;
+	binding->buffer_size             = buffer.size;
+	binding->offset                  = write->buffer_info->offset;
+	binding->range                   = write->buffer_info->range;
+}
+
+uint32_t crgpu___internal_dynamic_count(const crgpu___dynamic_set *const *sets, uint32_t set_count) {
+	uint32_t total = 0;
+	for (uint32_t i = 0; i < set_count; ++i)
+		total += sets[i]->layout.count;
+	return total;
+}
+
+CR_RESULT crgpu___internal_check_dynamic_bind(
+    const crgpu___dynamic_set *const *sets,
+    uint32_t set_count,
+    const uint32_t *offsets,
+    uint32_t offset_count,
+    uint32_t alignment) {
+	if (offset_count != crgpu___internal_dynamic_count(sets, set_count))
+		return CR_RESULT_GPU_DYNAMIC_OFFSET_COUNT;
+	if (offset_count && !offsets)
+		return CR_RESULT_GPU_DYNAMIC_OFFSET_COUNT;
+	uint32_t at = 0;
+	for (uint32_t s = 0; s < set_count; ++s) {
+		const crgpu___dynamic_set *set = sets[s];
+		for (uint32_t k = 0; k < set->layout.count; ++k, ++at) {
+			if (alignment && offsets[at] % alignment != 0)
+				return CR_RESULT_GPU_DYNAMIC_OFFSET_ALIGNMENT;
+			const crgpu___dynamic_binding *b = &set->written[k];
+			if (!b->buffer)
+				return CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE;
+			// The write kept offset + range within the buffer.
+			if ((uint64_t)offsets[at] > b->buffer_size - b->offset - b->range)
+				return CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE;
+		}
+	}
+	return CR_SUCCESS;
 }
 
 // ---------------------------------------------------------------------------

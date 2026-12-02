@@ -379,8 +379,21 @@ void crgpu_command_list_begin_rendering(
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_begin_rendering", "cmd"))
 		return;
-	if (cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC) != CR_SUCCESS)
+	// The base, its chain and a read-only depth attachment's rules (card
+	// A11), written once (crgpushared.c). Metal has no layouts: a read-only
+	// aspect is loaded and stored (checked) like any other, and what makes
+	// it read-only is the pipelines' depth-stencil states, which don't
+	// write it (crgpu.h).
+	const crgpu_image_view_metal *checked_depth_view = (const crgpu_image_view_metal *)desc->depth_attachment.image_view;
+	CRGPU_IMAGE_LAYOUT depth_layout                  = CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	const crgpu_rendering_resolve_desc *resolve       = NULL;
+	uint32_t sample_count                            = 1; // read by the checks only
+	if (!crgpu___internal_check_rendering_begin(desc, checked_depth_view ? checked_depth_view->_parent_image->_desc.format : CRGPU_FORMAT_UNKNOWN,
+	                                            &((crgpu_command_list_metal *)cmd)->_parent_allocator->_parent_device->_adapter->_facts,
+	                                            &depth_layout, &resolve, &sample_count))
 		return;
+	(void)depth_layout;
+	(void)sample_count;
 
 	crgpu_command_list_metal *cmd_metal = (crgpu_command_list_metal *)cmd;
 
@@ -396,9 +409,12 @@ void crgpu_command_list_begin_rendering(
 	// an attachment a pass doesn't name has no texture, and no sample buffer
 	// is attached unless the pass asks for timestamps.
 	MTLRenderPassDescriptor *pass_desc = cmd_metal->_pass_desc_mtl;
-	for (uint32_t i = 0; i < CRGPU_MAX_COLOR_ATTACHMENTS; i++)
-		pass_desc.colorAttachments[i].texture = nil;
+	for (uint32_t i = 0; i < CRGPU_MAX_COLOR_ATTACHMENTS; i++) {
+		pass_desc.colorAttachments[i].texture        = nil;
+		pass_desc.colorAttachments[i].resolveTexture = nil;
+	}
 	pass_desc.depthAttachment.texture                  = nil;
+	pass_desc.depthAttachment.resolveTexture           = nil;
 	pass_desc.stencilAttachment.texture                = nil;
 	pass_desc.sampleBufferAttachments[0].sampleBuffer = nil;
 
@@ -417,6 +433,13 @@ void crgpu_command_list_begin_rendering(
 		attach.loadAction                              = crgpumetal___internal_load_action(src->load_op);
 		attach.storeAction                             = crgpumetal___internal_store_action(src->store_op);
 		attach.clearColor = MTLClearColorMake(src->clear_color[0], src->clear_color[1], src->clear_color[2], src->clear_color[3]);
+		// A colour resolve (card A4): averaged into the resolve view, the
+		// samples kept or not by the attachment's own store operation.
+		if (resolve && resolve->color_resolve_views[i]) {
+			attach.resolveTexture = ((const crgpu_image_view_metal *)resolve->color_resolve_views[i])->_texture_view_mtl;
+			attach.storeAction    = src->store_op == CRGPU_STORE_OP_STORE ? MTLStoreActionStoreAndMultisampleResolve
+			                                                              : MTLStoreActionMultisampleResolve;
+		}
 	}
 
 	if (desc->depth_attachment.image_view) {
@@ -426,6 +449,19 @@ void crgpu_command_list_begin_rendering(
 			pass_desc.depthAttachment.loadAction  = crgpumetal___internal_load_action(desc->depth_attachment.depth_load_op);
 			pass_desc.depthAttachment.storeAction = crgpumetal___internal_store_action(desc->depth_attachment.depth_store_op);
 			pass_desc.depthAttachment.clearDepth  = desc->depth_attachment.clear_depth;
+			// A depth resolve (card A4): a depth format with no stencil
+			// (checked), by the mode's filter.
+			if (resolve && resolve->depth_resolve_view) {
+				pass_desc.depthAttachment.resolveTexture =
+				    ((const crgpu_image_view_metal *)resolve->depth_resolve_view)->_texture_view_mtl;
+				pass_desc.depthAttachment.depthResolveFilter =
+				    resolve->depth_resolve_mode == CRGPU_RESOLVE_MODE_SAMPLE_ZERO ? MTLMultisampleDepthResolveFilterSample0
+				    : resolve->depth_resolve_mode == CRGPU_RESOLVE_MODE_MIN       ? MTLMultisampleDepthResolveFilterMin
+				                                                                  : MTLMultisampleDepthResolveFilterMax;
+				pass_desc.depthAttachment.storeAction = desc->depth_attachment.depth_store_op == CRGPU_STORE_OP_STORE
+				                                            ? MTLStoreActionStoreAndMultisampleResolve
+				                                            : MTLStoreActionMultisampleResolve;
+			}
 
 			// A view of a depth and stencil texture in its own format is the
 			// stencil attachment too: the format table's stencil aspect
@@ -481,9 +517,12 @@ void crgpu_command_list_begin_rendering(
 	[cmd_metal->_active_render_encoder setDepthClipMode:MTLDepthClipModeClip];
 	// The encoder has what it needs; the kept descriptor holds no texture
 	// past the pass.
-	for (uint32_t i = 0; i < color_count; i++)
-		pass_desc.colorAttachments[i].texture = nil;
+	for (uint32_t i = 0; i < color_count; i++) {
+		pass_desc.colorAttachments[i].texture        = nil;
+		pass_desc.colorAttachments[i].resolveTexture = nil;
+	}
 	pass_desc.depthAttachment.texture                  = nil;
+	pass_desc.depthAttachment.resolveTexture           = nil;
 	pass_desc.stencilAttachment.texture                = nil;
 	pass_desc.sampleBufferAttachments[0].sampleBuffer = nil;
 	cmd_metal->_encoder_pipeline_state_mtl      = nil;

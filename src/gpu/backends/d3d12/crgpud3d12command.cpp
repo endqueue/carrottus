@@ -479,6 +479,15 @@ void crgpu_command_list_set_depth_bounds(
 }
 #endif
 
+// One reference for both faces (card A5), as D3D12 has it.
+void crgpu_command_list_set_stencil_reference(crgpu_command_list cmd, uint8_t reference) {
+	if (!cmd)
+		return;
+	if (CR_STALE(cmd, "crgpu_command_list_set_stencil_reference", "cmd"))
+		return;
+	cmd->_d3d_cmd_list->OMSetStencilRef(reference);
+}
+
 } // extern "C"
 
 ID3D12CommandSignature *crgpu_d3d12___create_indirect_signature(
@@ -634,6 +643,11 @@ static D3D12_RESOURCE_STATES crgpu_d3d12___resource_state(CRGPU_RESOURCE_STATE s
 		return D3D12_RESOURCE_STATE_RENDER_TARGET;
 	case CRGPU_RESOURCE_STATE_DEPTH_WRITE:
 		return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	// Card A11: tested against through a read-only depth-stencil view and
+	// sampled, both planes.
+	case CRGPU_RESOURCE_STATE_DEPTH_READ:
+		return D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+		       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	case CRGPU_RESOURCE_STATE_SHADER_RESOURCE:
 		return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	case CRGPU_RESOURCE_STATE_UNORDERED_ACCESS:
@@ -829,7 +843,10 @@ void crgpu_command_list_begin_bundle(
 		return;
 	if (CR_STALE(bundle, "crgpu_command_list_begin_bundle", "bundle"))
 		return;
-	if (cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC) != CR_SUCCESS)
+	// The base, its chain and a chained sample count (card A4), which
+	// D3D12 reads nothing of: its bundle takes the direct list's pass.
+	uint32_t sampleCount = 1;
+	if (!crgpu___internal_bundle_chain(desc, &sampleCount))
 		return;
 	crgpu_command_list_begin(bundle);
 }

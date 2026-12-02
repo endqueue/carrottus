@@ -80,7 +80,7 @@ extern "C" {
 /** @brief The major version of these headers. */
 #define CARROTTUS_VERSION_MAJOR 0
 /** @brief The minor version of these headers. */
-#define CARROTTUS_VERSION_MINOR 6
+#define CARROTTUS_VERSION_MINOR 7
 /** @brief The patch version of these headers. */
 #define CARROTTUS_VERSION_PATCH 0
 
@@ -500,6 +500,31 @@ typedef enum CR_RESULT {
 	/** An indirect command's arguments run past the end of their buffer.
 	 * Since 0.4.0. */
 	CR_RESULT_GPU_INDIRECT_RANGE                              = 378,
+	/** An operation of a pipeline's stencil state is no CRGPU_STENCIL_OP.
+	 * Since 0.7.0. */
+	CR_RESULT_GPU_INVALID_STENCIL_OP                          = 379,
+	/** A descriptor set layout, or a pipeline's layouts together, have more
+	 * dynamic uniform buffer bindings than the adapter's
+	 * CRGPU_ADAPTER_PROPERTIES::max_dynamic_uniform_buffers. Since 0.7.0.
+	 * (380 to 386 are held by drafts.) */
+	CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS            = 387,
+	/** A dynamic uniform buffer binding's count is not 1. Since 0.7.0. */
+	CR_RESULT_GPU_DYNAMIC_UNIFORM_BUFFER_ARRAY                = 388,
+	/** A bind's dynamic offsets are not one for each dynamic binding of its
+	 * sets. Since 0.7.0. */
+	CR_RESULT_GPU_DYNAMIC_OFFSET_COUNT                        = 389,
+	/** A dynamic offset is not a multiple of the adapter's
+	 * uniform_buffer_offset_alignment. Since 0.7.0. */
+	CR_RESULT_GPU_DYNAMIC_OFFSET_ALIGNMENT                    = 390,
+	/** A dynamic uniform buffer's range at its offset runs past its buffer's
+	 * end, or the binding was never written. Since 0.7.0. */
+	CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE                        = 391,
+	/** A sample count is not 1, 2, 4 or 8 (crgpu_image_multisample_desc,
+	 * crgpu_graphics_pipeline_multisample_desc). Since 0.7.0. */
+	CR_RESULT_GPU_INVALID_SAMPLE_COUNT                        = 392,
+	/** A format lacks the CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_* bit of a
+	 * sample count on the device's adapter. Since 0.7.0. */
+	CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED                  = 393,
 	/** @} */
 
 	CR_RESULT_FILES_NULL_PATH = 1001, /**< A path is NULL or empty. */
@@ -742,6 +767,24 @@ typedef enum CR_STRUCT_TYPE {
 	CR_STRUCT_TYPE_GPU_ACCELERATION_STRUCTURE_BUILD   = 1034,
 	/** crgpu_acceleration_structure_barrier (CR_STRUCT_BASE). */
 	CR_STRUCT_TYPE_GPU_ACCELERATION_STRUCTURE_BARRIER = 1035,
+	/** crgpu_rendering_depth_read_only_desc (CR_STRUCT_BASE), chained onto
+	 * crgpu_rendering_begin_desc. Since 0.7.0. */
+	CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC = 1036,
+	/** crgpu_graphics_pipeline_stencil_desc (CR_STRUCT_BASE), chained onto
+	 * crgpu_graphics_pipeline_desc. Since 0.7.0. */
+	CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_STENCIL_DESC = 1037,
+	/** crgpu_image_multisample_desc (CR_STRUCT_BASE), chained onto
+	 * crgpu_image_desc. Since 0.7.0. */
+	CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC         = 1038,
+	/** crgpu_graphics_pipeline_multisample_desc (CR_STRUCT_BASE), chained
+	 * onto crgpu_graphics_pipeline_desc. Since 0.7.0. */
+	CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_MULTISAMPLE_DESC = 1039,
+	/** crgpu_rendering_resolve_desc (CR_STRUCT_BASE), chained onto
+	 * crgpu_rendering_begin_desc. Since 0.7.0. */
+	CR_STRUCT_TYPE_GPU_RENDERING_RESOLVE_DESC         = 1040,
+	/** crgpu_bundle_multisample_desc (CR_STRUCT_BASE), chained onto
+	 * crgpu_bundle_inheritance_desc. Since 0.7.0. */
+	CR_STRUCT_TYPE_GPU_BUNDLE_MULTISAMPLE_DESC        = 1041,
 
 	/* Carrottus Audio */
 	/** CRAUDIO_DEVICE_PROPERTIES (CR_STRUCT_BASE_OUT). */

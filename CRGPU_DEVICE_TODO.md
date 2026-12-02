@@ -1256,9 +1256,32 @@ refused where the surface can't take it, with a query to choose by:
   caller's memory policy); it reports the offset alignment the device
   requires and the most dynamic bindings a layout may have (D3D12's root
   signature is small), and refuses a misaligned offset or one too many,
-  reported through S2's callback, never rounding.
+  reported through S2's callback, never rounding. **Built on Linux
+  2026-11-30; not verified yet on Windows and Metal** (crgpusamples 01,
+  Part 4: `CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC`,
+  `CRGPU_ADAPTER_PROPERTIES::max_dynamic_uniform_buffers`,
+  `crgpu_command_list_bind_graphics_descriptor_sets_dynamic()` and
+  `_compute_`, results 387 to 391; refused by the calls' own results,
+  S2 being unbuilt; tested in `crgpu_objects_test` and on
+  `cr_noalloc_tests`' hot path). The largest range of one uniform buffer
+  is still unreported and unchecked. Its shapes:
+  `../claude_made_decisions.md`, 2026-11-30, card S87 (kept as
+  built, decided 2026-12-01 with you, a).
 - **MSAA and resolve. Decided 2026-10-28 with the user (card A4):** a
-  translation of what all three APIs have. Not started.
+  translation of what all three APIs have. **Built on Linux 2026-12-01;
+  not verified yet on Windows and Metal** (0.7.0, Vulkan on RADV;
+  `../prompts/crgpusamples_01_record.md`, Part 5): chained structs
+  (`crgpu_image_multisample_desc`, `crgpu_graphics_pipeline_multisample_desc`
+  with alpha to coverage, `crgpu_rendering_resolve_desc`,
+  `crgpu_bundle_multisample_desc`; types 1038 to 1041), A13's sample
+  counts as `CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2/4/8` and `_RESOLVE`
+  (bits 9 to 12), `CRGPU_ADAPTER_PROPERTIES::depth_resolve_modes`,
+  results 392 and 393; `crgpu_objects_test`'s multisample section and
+  `crgpu_sample_count_misuse`; the sample is `crgpusamples`' Multisample.
+  `CRGPU_IMAGE_USAGE_TRANSIENT_ATTACHMENT` existed already; its lazily
+  allocated path not run (RADV offers none). Its shapes:
+  `../claude_made_decisions.md`, 2026-12-01, card S88 (kept as
+  built, decided 2026-12-01 with you, a).
 
   ```c
   /* Which sample counts a format supports: sample_count_mask in
@@ -1303,18 +1326,42 @@ refused where the surface can't take it, with a query to choose by:
   the reference per draw (`vkCmdSetStencilReference`,
   `OMSetStencilRef`, `setStencilReferenceValue:`). Depth-stencil formats
   supported are reported per device, never chosen (no D24_S8 on Apple
-  GPUs; D32_FLOAT_S8 is). A translation; not started. A sample per
-  backend, its readback checked.
+  GPUs; D32_FLOAT_S8 is). A translation. **Built on Linux 2026-11-30**
+  (0.7.0, Vulkan on RADV; `../prompts/crgpusamples_01_record.md`, Part
+  3): `crgpu_graphics_pipeline_stencil_desc` chained onto the pipeline
+  desc (its presence the enable; one read and one write mask for both
+  faces, as D3D12 has them), `CRGPU_STENCIL_OP` (D3D12's numbering),
+  `CR_RESULT_GPU_INVALID_STENCIL_OP`, `crgpu_command_list_set_stencil_reference()`
+  (one reference, `uint8_t`); `crgpu_objects_test`'s faces, references and
+  masks read back and every refusal in order; the sample is
+  `crgpusamples`' StencilOutline. **Not verified yet on Windows and
+  Metal** (written, not compiled); the shapes as built kept, card S86, decided 2026-11-30 with
+  you (a: all eleven).
 - **Read-only depth layouts. Decided 2026-10-28 with the user (card
   A11):** `CRGPU_IMAGE_LAYOUT` gains read-only depth and depth-stencil
   layouts (and the mixed ones: depth read-only with stencil written, and
   the reverse), so a pass can test against a depth image and sample it:
   Vulkan's `DEPTH_READ_ONLY_OPTIMAL` and its stencil variants, D3D12's
   `DEPTH_READ` combined with shader-resource, and on Metal, which has no
-  layouts, what Metal's own rules require. A translation; not started.
+  layouts, what Metal's own rules require. A translation. **Built on
+  Linux 2026-11-30** (0.7.0, Vulkan on RADV; `../prompts/crgpusamples_01_record.md`,
+  Part 3): `CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY` (8; every aspect, so
+  a depth format's read-only layout too) and the two mixed layouts (9,
+  10), `CRGPU_RESOURCE_STATE_DEPTH_READ` (14; the mixed ones by the image
+  barriers only), `crgpu_rendering_depth_read_only_desc` chained onto the
+  begin desc (a read-only aspect loaded and stored), a writing pipeline in
+  a read-only pass undefined until S2 and Vulkan's VUID asserted by
+  `crgpu_read_only_depth_misuse` under `tests/run_validated.sh`; D3D12's
+  image states tracked per plane for the mixed layouts; four cases read
+  back by `crgpu_objects_test`; the sample is `crgpusamples`'
+  SoftParticles. **Not verified yet on Windows and Metal** (written, not
+  compiled); the shapes as built kept, card S86, decided 2026-11-30 with
+  you (a: all eleven).
 - **What a format supports. Decided 2026-10-28 with the user (card
   A13):** one query per device and format, taking in A4's sample counts.
-  Not started.
+  Built as card S51's `crgpu_adapter_get_format_capabilities()` (below);
+  A4's sample counts and resolve added to it as bits on Linux 2026-12-01
+  (card A4, above); the struct shape here superseded.
 
   ```c
   typedef struct crgpu_format_properties {

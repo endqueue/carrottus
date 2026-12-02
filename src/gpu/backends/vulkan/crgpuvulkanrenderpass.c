@@ -30,6 +30,13 @@ VkImageLayout cr_layout_to_vk(CRGPU_IMAGE_LAYOUT layout) {
 		return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 	case CRGPU_IMAGE_LAYOUT_PRESENT_SRC:
 		return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	// Card A11. Core since Vulkan 1.1 (VK_KHR_maintenance2): no feature.
+	case CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY:
+		return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	case CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT:
+		return VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+	case CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY:
+		return VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
 	default:
 		return VK_IMAGE_LAYOUT_UNDEFINED;
 	}
@@ -49,10 +56,20 @@ static VkAccessFlags layout_to_access(VkImageLayout layout) {
 	// visible to reads and one out of it must wait for them.
 	case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
 		return VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	// A depth resolve's target is in this layout too (card A4,
+	// crgpu_rendering_resolve_desc), and Vulkan writes a resolve as a colour
+	// attachment write, depth's included.
 	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-		return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
 		return VK_ACCESS_SHADER_READ_BIT;
+	// Read-only depth (card A11): tested against and sampled, and in the
+	// mixed layouts the other aspect written as an attachment.
+	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+		return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+	case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+	case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+		return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 	case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
 		return VK_ACCESS_TRANSFER_READ_BIT;
 	case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
@@ -73,9 +90,17 @@ static VkPipelineStageFlags layout_to_stage(VkImageLayout layout) {
 	case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
 		return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	// Depth and stencil are tested and written at the early fragment tests,
-	// or the late ones when a shader writes depth or discards.
+	// or the late ones when a shader writes depth or discards; a depth
+	// resolve into the image (card A4) at the colour attachment output.
 	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-		return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	// Read-only depth (card A11): the fragment tests, and a shader of any
+	// stage sampling it.
+	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+	case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+	case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+		return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+		       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
 	// Sampled by a shader of any stage (crgpu.h), compute's too: a barrier
 	// into it that waited at the fragment shader alone left a dispatch
 	// after it unordered against the transition.
@@ -99,7 +124,7 @@ static VkPipelineStageFlags layout_to_stage(VkImageLayout layout) {
 // layout to guess from.
 // ---------------------------------------------------------------------------
 
-static VkImageAspectFlags cr_format_aspect(VkFormat fmt) {
+VkImageAspectFlags cr_format_aspect(VkFormat fmt) {
 	switch (fmt) {
 	case VK_FORMAT_D16_UNORM:
 	case VK_FORMAT_D32_SFLOAT:
@@ -548,7 +573,14 @@ void crgpu_command_list_begin_rendering(
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_begin_rendering", "cmd"))
 		return;
-	if (cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC) != CR_SUCCESS)
+	// The base, its chain and a read-only depth attachment's rules (card
+	// A11), written once (crgpushared.c): the layout the attachment is in.
+	const crgpu_image_view_vulkan *depth_view = (const crgpu_image_view_vulkan *)desc->depth_attachment.image_view;
+	CRGPU_IMAGE_LAYOUT depth_layout           = CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	const crgpu_rendering_resolve_desc *resolve = NULL;
+	uint32_t sample_count                       = 1; // read by the checks only
+	if (!crgpu___internal_check_rendering_begin(desc, depth_view ? depth_view->_desc.parent_image->_desc.format : CRGPU_FORMAT_UNKNOWN,
+	                                            &cmd->_allocator._device._adapter->_facts, &depth_layout, &resolve, &sample_count))
 		return;
 	// A layered pass needs a device created with
 	// CRGPU_FEATURE_LAYERED_RENDERING, which is what switched
@@ -575,6 +607,13 @@ void crgpu_command_list_begin_rendering(
 		info->clearValue.color.float32[1] = src->clear_color[1];
 		info->clearValue.color.float32[2] = src->clear_color[2];
 		info->clearValue.color.float32[3] = src->clear_color[3];
+		// A colour resolve averages, into an image in the attachment's
+		// layout (card A4, crgpu_rendering_resolve_desc).
+		if (resolve && resolve->color_resolve_views[i]) {
+			info->resolveMode        = VK_RESOLVE_MODE_AVERAGE_BIT;
+			info->resolveImageView   = ((const crgpu_image_view_vulkan *)resolve->color_resolve_views[i])->_image_view_vk;
+			info->resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		}
 	}
 
 	VkRenderingAttachmentInfo depth_info   = {0};
@@ -585,17 +624,36 @@ void crgpu_command_list_begin_rendering(
 		crgpu_image_view_vulkan *view = (crgpu_image_view_vulkan *)desc->depth_attachment.image_view;
 		has_stencil                     = (cr_format_aspect(view->_desc.parent_image->_format_vk) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
 
+		// One layout for both aspects' attachments, the pass's (card A11). A
+		// read-only aspect is loaded (checked) and stored as STORE_OP_NONE:
+		// nothing written, its contents kept, with no write access for the
+		// layer to order against what samples it.
 		depth_info.sType                         = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 		depth_info.imageView                     = view->_image_view_vk;
-		depth_info.imageLayout                   = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+		depth_info.imageLayout                   = cr_layout_to_vk(depth_layout);
 		depth_info.loadOp                        = cr_load_op_to_vk(desc->depth_attachment.depth_load_op);
-		depth_info.storeOp                       = cr_store_op_to_vk(desc->depth_attachment.depth_store_op);
+		depth_info.storeOp                       = crgpu___internal_layout_depth_read_only(depth_layout)
+		                                               ? VK_ATTACHMENT_STORE_OP_NONE
+		                                               : cr_store_op_to_vk(desc->depth_attachment.depth_store_op);
 		depth_info.clearValue.depthStencil.depth = desc->depth_attachment.clear_depth;
+		// A depth resolve (card A4): a depth format with no stencil, so the
+		// stencil attachment below never carries one. CRGPU_RESOLVE_MODE's
+		// three bits are VkResolveModeFlagBits' SAMPLE_ZERO, AVERAGE's
+		// neighbours MIN and MAX, translated one by one.
+		if (resolve && resolve->depth_resolve_view) {
+			depth_info.resolveMode = resolve->depth_resolve_mode == CRGPU_RESOLVE_MODE_SAMPLE_ZERO ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+			                         : resolve->depth_resolve_mode == CRGPU_RESOLVE_MODE_MIN       ? VK_RESOLVE_MODE_MIN_BIT
+			                                                                                       : VK_RESOLVE_MODE_MAX_BIT;
+			depth_info.resolveImageView   = ((const crgpu_image_view_vulkan *)resolve->depth_resolve_view)->_image_view_vk;
+			depth_info.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+		}
 
 		if (has_stencil) {
 			stencil_info                                 = depth_info;
 			stencil_info.loadOp                          = cr_load_op_to_vk(desc->depth_attachment.stencil_load_op);
-			stencil_info.storeOp                         = cr_store_op_to_vk(desc->depth_attachment.stencil_store_op);
+			stencil_info.storeOp                         = crgpu___internal_layout_stencil_read_only(depth_layout)
+			                                                   ? VK_ATTACHMENT_STORE_OP_NONE
+			                                                   : cr_store_op_to_vk(desc->depth_attachment.stencil_store_op);
 			stencil_info.clearValue.depthStencil.stencil = desc->depth_attachment.clear_stencil;
 		}
 	}
@@ -678,7 +736,8 @@ void crgpu_command_list_begin_bundle(
         return;
     if (CR_STALE(bundle, "crgpu_command_list_begin_bundle", "bundle"))
         return;
-    if (cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC) != CR_SUCCESS)
+    uint32_t sample_count = 1;
+    if (!crgpu___internal_bundle_chain(desc, &sample_count))
         return;
 #if _DEBUG
     crgpuvulkan___debug_list_opened(bundle);
@@ -705,7 +764,8 @@ void crgpu_command_list_begin_bundle(
     inheritance_rendering.pColorAttachmentFormats = color_formats;
     inheritance_rendering.depthAttachmentFormat = depth_format;
     inheritance_rendering.stencilAttachmentFormat = has_stencil ? depth_format : VK_FORMAT_UNDEFINED;
-    inheritance_rendering.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    // 1, 2, 4 or 8, checked: VkSampleCountFlagBits is the count (card A4).
+    inheritance_rendering.rasterizationSamples = (VkSampleCountFlagBits)sample_count;
 
     VkCommandBufferInheritanceInfo inheritance = {0};
     inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;

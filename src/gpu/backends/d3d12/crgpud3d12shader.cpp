@@ -58,9 +58,64 @@ static D3D12_BLEND crgpu_d3d12_blend_factor(CRGPU_BLEND_FACTOR f, bool alpha_slo
 // so its target, and target 0 with no colour attachment, is written as
 // D3D12's own default blend state (BlendEnable FALSE, ONE, ZERO, ADD), a
 // value the API ignores: nothing the caller left there reaches D3D12.
+// The pipeline's depth and stencil state. CRGPU_COMPARE_OP plus one is
+// D3D12_COMPARISON_FUNC, CRGPU_STENCIL_OP is D3D12_STENCIL_OP (card A5); one
+// read mask, one write mask and one reference (OMSetStencilRef) for both
+// faces, as crgpu.h has it. [desc] is the caller's, its chain checked.
+static D3D12_DEPTH_STENCIL_DESC crgpu_d3d12___depth_stencil_desc(const crgpu_graphics_pipeline_desc *desc) {
+	const crgpu_graphics_pipeline_stencil_desc *stencil         = nullptr;
+	const crgpu_graphics_pipeline_multisample_desc *multisample = nullptr;
+	(void)crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample);
+	D3D12_DEPTH_STENCILOP_DESC noOp = {
+	    D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+	    D3D12_COMPARISON_FUNC_ALWAYS};
+	D3D12_DEPTH_STENCIL_DESC dsDesc = {};
+	dsDesc.DepthEnable              = desc->depth_test_enable ? TRUE : FALSE;
+	dsDesc.DepthWriteMask           = desc->depth_write_enable
+	                                      ? D3D12_DEPTH_WRITE_MASK_ALL
+	                                      : D3D12_DEPTH_WRITE_MASK_ZERO;
+	dsDesc.DepthFunc                = (D3D12_COMPARISON_FUNC)(desc->depth_compare_op + 1);
+	dsDesc.StencilEnable            = stencil ? TRUE : FALSE;
+	dsDesc.StencilReadMask          = stencil ? stencil->read_mask : D3D12_DEFAULT_STENCIL_READ_MASK;
+	dsDesc.StencilWriteMask         = stencil ? stencil->write_mask : D3D12_DEFAULT_STENCIL_WRITE_MASK;
+	dsDesc.FrontFace                = noOp;
+	dsDesc.BackFace                 = noOp;
+	if (stencil) {
+		const crgpu_stencil_face_desc *faces[2] = {&stencil->front, &stencil->back};
+		D3D12_DEPTH_STENCILOP_DESC *out[2]      = {&dsDesc.FrontFace, &dsDesc.BackFace};
+		for (int f = 0; f < 2; ++f) {
+			out[f]->StencilFailOp      = (D3D12_STENCIL_OP)faces[f]->fail_op;
+			out[f]->StencilDepthFailOp = (D3D12_STENCIL_OP)faces[f]->depth_fail_op;
+			out[f]->StencilPassOp      = (D3D12_STENCIL_OP)faces[f]->pass_op;
+			out[f]->StencilFunc        = (D3D12_COMPARISON_FUNC)(faces[f]->compare_op + 1);
+		}
+	}
+	return dsDesc;
+}
+
+// The pipeline's chained crgpu_graphics_pipeline_multisample_desc (card
+// A4), or nullptr. [desc]'s chain has been checked.
+static const crgpu_graphics_pipeline_multisample_desc *crgpu_d3d12___multisample(const crgpu_graphics_pipeline_desc *desc) {
+	const crgpu_graphics_pipeline_stencil_desc *stencil         = nullptr;
+	const crgpu_graphics_pipeline_multisample_desc *multisample = nullptr;
+	(void)crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample);
+	return multisample;
+}
+
+// The pipeline's sample count, quality 0 (card A4): 1 without a chained
+// multisample desc.
+static DXGI_SAMPLE_DESC crgpu_d3d12___sample_desc(const crgpu_graphics_pipeline_desc *desc) {
+	const crgpu_graphics_pipeline_multisample_desc *multisample = crgpu_d3d12___multisample(desc);
+	DXGI_SAMPLE_DESC sampleDesc                                 = {1, 0};
+	if (multisample)
+		sampleDesc.Count = (UINT)multisample->sample_count;
+	return sampleDesc;
+}
+
 static D3D12_BLEND_DESC crgpu_d3d12___blend_desc(const crgpu_graphics_pipeline_desc *desc) {
+	const crgpu_graphics_pipeline_multisample_desc *multisample = crgpu_d3d12___multisample(desc);
 	D3D12_BLEND_DESC blendDesc       = {};
-	blendDesc.AlphaToCoverageEnable  = FALSE;
+	blendDesc.AlphaToCoverageEnable  = multisample && multisample->alpha_to_coverage ? TRUE : FALSE;
 	blendDesc.IndependentBlendEnable = FALSE;
 	for (uint32_t i = 1; i < desc->color_attachment_count; ++i)
 		if (!crgpu___internal_blend_attachments_equal(&desc->blend_attachments[0], &desc->blend_attachments[i]))
@@ -193,6 +248,9 @@ static HRESULT crgpu_d3d12_build_root_signature(
 				has_csv     = false;
 				has_sampler = true;
 				break;
+			case CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+				// A root constant buffer view of its own, below (card A3).
+				continue;
 			default:
 				continue;
 			}
@@ -216,13 +274,15 @@ static HRESULT crgpu_d3d12_build_root_signature(
 		}
 	}
 
-	// At most two tables per set, and the push constants.
-	D3D12_ROOT_PARAMETER params[2 * CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS + 1];
+	// At most two tables per set, a root view for each dynamic uniform
+	// buffer, and the push constants.
+	D3D12_ROOT_PARAMETER params[2 * CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS + CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS * CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET + 1];
 	uint32_t param_count = 0;
 	crgpu_d3d12_root_layout root_layout;
 	for (uint32_t s = 0; s < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; ++s) {
 		root_layout.cbv_srv_uav_param[s] = CRGPU_D3D12_NO_ROOT_PARAMETER;
 		root_layout.sampler_param[s]     = CRGPU_D3D12_NO_ROOT_PARAMETER;
+		root_layout.dynamic_param[s]     = CRGPU_D3D12_NO_ROOT_PARAMETER;
 	}
 	root_layout.push_constant_param = CRGPU_D3D12_NO_ROOT_PARAMETER;
 
@@ -241,6 +301,23 @@ static HRESULT crgpu_d3d12_build_root_signature(
 			params[param_count].DescriptorTable.NumDescriptorRanges = sampler_counts[s];
 			params[param_count].DescriptorTable.pDescriptorRanges   = sampler_ranges[s];
 			params[param_count].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
+			++param_count;
+		}
+	}
+
+	// Each set's dynamic uniform buffers (card A3): a root constant buffer
+	// view each, b<binding> of space <set>, in increasing binding number, so
+	// a bind sets them from dynamic_param[s] on.
+	for (uint32_t s = 0; s < set_count; ++s) {
+		auto *layout = (crgpu_descriptor_set_layout_d3d12 *)set_layouts[s];
+		if (!layout || !layout->_dynamic.count)
+			continue;
+		root_layout.dynamic_param[s] = param_count;
+		for (uint32_t k = 0; k < layout->_dynamic.count; ++k) {
+			params[param_count].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
+			params[param_count].Descriptor.ShaderRegister = layout->_dynamic.bindings[k];
+			params[param_count].Descriptor.RegisterSpace  = s;
+			params[param_count].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
 			++param_count;
 		}
 	}
@@ -375,20 +452,7 @@ static CR_RESULT crgpu_d3d12___create_mesh_shader_pipeline(
 	rastDesc.ForcedSampleCount     = 0;
 	rastDesc.ConservativeRaster    = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 
-	D3D12_DEPTH_STENCILOP_DESC noOp = {
-	    D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
-	    D3D12_COMPARISON_FUNC_ALWAYS};
-	D3D12_DEPTH_STENCIL_DESC dsDesc = {};
-	dsDesc.DepthEnable    = desc->depth_test_enable ? TRUE : FALSE;
-	dsDesc.DepthWriteMask = desc->depth_write_enable
-	                            ? D3D12_DEPTH_WRITE_MASK_ALL
-	                            : D3D12_DEPTH_WRITE_MASK_ZERO;
-	dsDesc.DepthFunc        = (D3D12_COMPARISON_FUNC)(desc->depth_compare_op + 1);
-	dsDesc.StencilEnable    = FALSE;
-	dsDesc.StencilReadMask  = D3D12_DEFAULT_STENCIL_READ_MASK;
-	dsDesc.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
-	dsDesc.FrontFace        = noOp;
-	dsDesc.BackFace         = noOp;
+	const D3D12_DEPTH_STENCIL_DESC dsDesc = crgpu_d3d12___depth_stencil_desc(desc);
 
 	// Blend, one target for each colour attachment.
 	const D3D12_BLEND_DESC blendDesc = crgpu_d3d12___blend_desc(desc);
@@ -426,7 +490,7 @@ static CR_RESULT crgpu_d3d12___create_mesh_shader_pipeline(
 	                               ? crgpu_d3d12_get_dxgi_format(desc->depth_format)
 	                               : DXGI_FORMAT_UNKNOWN;
 	stream.RTVFormats             = rtvFormats;
-	stream.SampleDesc             = DXGI_SAMPLE_DESC{1, 0};
+	stream.SampleDesc             = crgpu_d3d12___sample_desc(desc);
 	stream.PrimitiveTopologyType =
 	    crgpu_d3d12_primitive_topology_type(desc->primitive_topology);
 
@@ -676,7 +740,9 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC);
+	const crgpu_graphics_pipeline_stencil_desc *stencil         = nullptr;
+	const crgpu_graphics_pipeline_multisample_desc *multisample = nullptr;
+	const CR_RESULT base_sr = crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_pipeline)
@@ -693,6 +759,24 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	CR_RESULT outputs = crgpu___internal_check_pipeline_outputs(desc, device->_features, &device->_adapter->_facts);
 	if (outputs != CR_SUCCESS)
 		return outputs;
+	if (stencil) {
+		const CR_RESULT stencil_sr = crgpu___internal_check_pipeline_stencil(stencil, desc->depth_format);
+		if (stencil_sr != CR_SUCCESS)
+			return stencil_sr;
+	}
+	// The sample count against the attachments' formats (card A4).
+	const CR_RESULT multisample_sr = crgpu___internal_check_pipeline_multisample(&device->_adapter->_facts, desc, multisample);
+	if (multisample_sr != CR_SUCCESS)
+		return multisample_sr;
+	// The layouts' dynamic uniform buffers together (card A3).
+	const crgpu___dynamic_layout *dynamic[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS] = {};
+	for (uint32_t i = 0; i < desc->descriptor_set_layout_count && i < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; ++i)
+		if (desc->descriptor_set_layouts[i])
+			dynamic[i] = &((const crgpu_descriptor_set_layout_d3d12 *)desc->descriptor_set_layouts[i])->_dynamic;
+	const CR_RESULT dynamic_sr =
+	    crgpu___internal_check_pipeline_dynamic(dynamic, desc->descriptor_set_layout_count, device->_adapter->_facts.properties.max_dynamic_uniform_buffers);
+	if (dynamic_sr != CR_SUCCESS)
+		return dynamic_sr;
 
 	crgpu_shader_pipeline_d3d12 *pResult =
 	    CR_NEW(&device->head.allocator, crgpu_shader_pipeline_d3d12);
@@ -703,6 +787,8 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	CR_BIRTH_IN(pResult, &device->_quarantine);
 	pResult->_device          = device;
 	pResult->_desc            = *desc;
+	// The caller's chain is not kept: its structs are gone once this returns.
+	pResult->_desc.base.next  = nullptr;
 	pResult->_is_mesh_pipeline = desc->mesh_module != nullptr;
 
 	// Root signature. A mesh pipeline has no input-assembler stage at all,
@@ -766,21 +852,8 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	rastDesc.ForcedSampleCount     = 0;
 	rastDesc.ConservativeRaster    = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 
-	// Depth/stencil  (CRGPU compare op + 1 == D3D12_COMPARISON_FUNC)
-	D3D12_DEPTH_STENCILOP_DESC noOp = {
-	    D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
-	    D3D12_COMPARISON_FUNC_ALWAYS};
-	D3D12_DEPTH_STENCIL_DESC dsDesc = {};
-	dsDesc.DepthEnable              = desc->depth_test_enable ? TRUE : FALSE;
-	dsDesc.DepthWriteMask           = desc->depth_write_enable
-	                                      ? D3D12_DEPTH_WRITE_MASK_ALL
-	                                      : D3D12_DEPTH_WRITE_MASK_ZERO;
-	dsDesc.DepthFunc     = (D3D12_COMPARISON_FUNC)(desc->depth_compare_op + 1);
-	dsDesc.StencilEnable = FALSE;
-	dsDesc.StencilReadMask  = D3D12_DEFAULT_STENCIL_READ_MASK;
-	dsDesc.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
-	dsDesc.FrontFace        = noOp;
-	dsDesc.BackFace         = noOp;
+	// Depth/stencil, the stencil state's included (card A5).
+	const D3D12_DEPTH_STENCIL_DESC dsDesc = crgpu_d3d12___depth_stencil_desc(desc);
 
 	// Blend, one target for each colour attachment.
 	const D3D12_BLEND_DESC blendDesc = crgpu_d3d12___blend_desc(desc);
@@ -830,7 +903,7 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	psoDesc.DSVFormat  = (desc->depth_format != CRGPU_FORMAT_UNKNOWN)
 	                         ? crgpu_d3d12_get_dxgi_format(desc->depth_format)
 	                         : DXGI_FORMAT_UNKNOWN;
-	psoDesc.SampleDesc = {1, 0};
+	psoDesc.SampleDesc = crgpu_d3d12___sample_desc(desc);
 	psoDesc.NodeMask   = 0;
 	psoDesc.Flags      = D3D12_PIPELINE_STATE_FLAG_NONE;
 
@@ -994,6 +1067,15 @@ CR_RESULT crgpu_compute_pipeline_create(
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 	if (!desc->compute_module)
 		return CR_RESULT_GPU_INVALID_COMPUTE_MODULE;
+	// The layouts' dynamic uniform buffers together (card A3).
+	const crgpu___dynamic_layout *dynamic[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS] = {};
+	for (uint32_t i = 0; i < desc->descriptor_set_layout_count && i < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; ++i)
+		if (desc->descriptor_set_layouts[i])
+			dynamic[i] = &((const crgpu_descriptor_set_layout_d3d12 *)desc->descriptor_set_layouts[i])->_dynamic;
+	const CR_RESULT dynamic_sr =
+	    crgpu___internal_check_pipeline_dynamic(dynamic, desc->descriptor_set_layout_count, device->_adapter->_facts.properties.max_dynamic_uniform_buffers);
+	if (dynamic_sr != CR_SUCCESS)
+		return dynamic_sr;
 
 	crgpu_compute_pipeline_d3d12 *pResult =
 	    CR_NEW(&device->head.allocator, crgpu_compute_pipeline_d3d12);

@@ -335,13 +335,15 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 	if (desc->binding_count > CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET)
 		return CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_BINDINGS;
-	// An unknown type, or one the device has no feature for, the same way
-	// on every backend.
-	for (uint32_t i = 0; i < desc->binding_count; ++i) {
-		const CR_RESULT type_sr = crgpu___internal_check_descriptor_type(desc->bindings[i].descriptor_type, device->_features);
-		if (type_sr != CR_SUCCESS)
-			return type_sr;
-	}
+	// Every binding's type (an unknown one, or one the device has no
+	// feature for) and, for a dynamic uniform buffer, count; then the
+	// dynamic ones against the adapter's most (card A3). The same way on
+	// every backend.
+	crgpu___dynamic_layout dynamic;
+	const CR_RESULT bindings_sr =
+	    crgpu___internal_check_layout_bindings(desc, device->_features, device->_adapter->_facts.properties.max_dynamic_uniform_buffers, &dynamic);
+	if (bindings_sr != CR_SUCCESS)
+		return bindings_sr;
 
 	crgpu_descriptor_set_layout_d3d12 *pResult =
 	    CR_NEW_ZEROED(&device->head.allocator, crgpu_descriptor_set_layout_d3d12);
@@ -351,8 +353,10 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 	CR_BIRTH_IN(pResult, &device->_quarantine);
 	pResult->_device        = device;
 	pResult->_desc          = *desc;
+	pResult->_dynamic       = dynamic;
 
-	// Pre-compute per-binding offsets into the set's heap range.
+	// Pre-compute per-binding offsets into the set's heap range. A dynamic
+	// uniform buffer is a root view, with no slot.
 	uint32_t csv_cursor     = 0;
 	uint32_t sampler_cursor = 0;
 	for (uint32_t i = 0; i < desc->binding_count; ++i) {
@@ -360,7 +364,8 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 		crgpu_d3d12_binding_slot &slot         = pResult->_slots[i];
 
 		bool needsSampler = crgpu_d3d12_is_sampler_type(b.descriptor_type);
-		bool needsCsv     = (b.descriptor_type != CRGPU_DESCRIPTOR_TYPE_SAMPLER);
+		bool needsCsv     = (b.descriptor_type != CRGPU_DESCRIPTOR_TYPE_SAMPLER &&
+                             b.descriptor_type != CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
 
 		if (needsCsv) {
 			slot.cbv_srv_uav_offset = csv_cursor;
@@ -566,6 +571,7 @@ CR_RESULT crgpu_descriptor_set_create(
 		pSet->_layout           = layout;
 		pSet->_cbv_srv_uav_base = pool->_cbv_srv_uav_cursor;
 		pSet->_sampler_base     = pool->_sampler_cursor;
+		pSet->_dynamic.layout   = layout->_dynamic;
 		pSet->_next             = pool->_sets;
 		pool->_sets             = pSet;
 
@@ -615,6 +621,9 @@ void crgpu_device_update_descriptor_sets(
 	// top level (crgpu.h), checked the same way on every backend.
 	if (!crgpu___internal_check_acceleration_structure_writes(device->_features, writes, write_count))
 		return;
+	// Dynamic uniform buffer writes (card A3), the same way on every backend.
+	if (!crgpu___internal_check_dynamic_writes(writes, write_count, device->_adapter->_facts.properties.uniform_buffer_offset_alignment))
+		return;
 
 	ID3D12Device *d3dDevice = device->_d3d_device.Get();
 
@@ -627,6 +636,13 @@ void crgpu_device_update_descriptor_sets(
 		    (crgpu_descriptor_set_d3d12 *)wr.dst_set;
 		crgpu_descriptor_set_layout_d3d12 *layout = set->_layout;
 		crgpu_descriptor_pool_d3d12 *pool         = set->_pool;
+
+		// A dynamic uniform buffer is a root view set at each bind from what
+		// its write gave (card A3): kept on the set, nothing in a heap.
+		if (wr.descriptor_type == CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+			crgpu___internal_dynamic_record_write(&set->_dynamic, &wr);
+			continue;
+		}
 
 		// Find the binding slot index in the layout matching dst_binding.
 		uint32_t slotIdx = UINT32_MAX;
@@ -742,6 +758,12 @@ void crgpu_command_list_bind_graphics_descriptor_sets(
 	if (first_set > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS - set_count)
 		return;
 
+	// A set with a dynamic uniform buffer is bound only with its offsets
+	// (card A3, crgpu.h); a NULL set is refused too, before anything is set.
+	for (uint32_t i = 0; i < set_count; ++i)
+		if (!sets[i] || ((const crgpu_descriptor_set_d3d12 *)sets[i])->_dynamic.layout.count)
+			return;
+
 	ID3D12GraphicsCommandList *cmdList = cmd->_d3d_cmd_list.Get();
 
 	// Every pool's sets, and the bindless state, are in the device's two
@@ -784,6 +806,11 @@ void crgpu_command_list_bind_compute_descriptor_sets(
 	if (first_set > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS - set_count)
 		return;
 
+	// As in crgpu_command_list_bind_graphics_descriptor_sets.
+	for (uint32_t i = 0; i < set_count; ++i)
+		if (!sets[i] || ((const crgpu_descriptor_set_d3d12 *)sets[i])->_dynamic.layout.count)
+			return;
+
 	ID3D12GraphicsCommandList *cmdList = cmd->_d3d_cmd_list.Get();
 
 	// As in crgpu_command_list_bind_graphics_descriptor_sets.
@@ -803,6 +830,117 @@ void crgpu_command_list_bind_compute_descriptor_sets(
 			    root.sampler_param[s],
 			    crgpu_d3d12___gpu_handle(pool->_device->_sampler_heap, pool->_sampler_offset + set->_sampler_base));
 	}
+}
+
+// Both dynamic binds (card A3): the checks of crgpu.h after the handles, in
+// its order, then each set's tables as without offsets and a root constant
+// buffer view for each dynamic binding at its buffer's address plus its
+// write's offset plus the bind's.
+static CR_RESULT crgpu_d3d12___bind_sets_dynamic(
+    crgpu_command_list cmd,
+    bool compute,
+    const crgpu_d3d12_root_layout &root,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count) {
+	if (!sets)
+		return CR_RESULT_GPU_INVALID_DESCRIPTOR_SET;
+	if (!set_count)
+		return CR_RESULT_ZERO_SIZE;
+	if (set_count > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS || first_set > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS - set_count)
+		return CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_SET_LAYOUTS;
+	const crgpu___dynamic_set *dynamic[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
+	for (uint32_t i = 0; i < set_count; ++i) {
+		if (!sets[i])
+			return CR_RESULT_GPU_INVALID_DESCRIPTOR_SET;
+		if (CR_STALE(sets[i], "crgpu_command_list_bind_descriptor_sets_dynamic", "sets[i]"))
+			return CR_RESULT_GPU_INVALID_DESCRIPTOR_SET;
+		dynamic[i] = &((const crgpu_descriptor_set_d3d12 *)sets[i])->_dynamic;
+	}
+	const CR_RESULT offsets_sr = crgpu___internal_check_dynamic_bind(
+	    dynamic, set_count, dynamic_offsets, dynamic_offset_count,
+	    cmd->_allocator->_device->_adapter->_facts.properties.uniform_buffer_offset_alignment);
+	if (offsets_sr != CR_SUCCESS)
+		return offsets_sr;
+
+	ID3D12GraphicsCommandList *cmdList = cmd->_d3d_cmd_list.Get();
+	crgpu_d3d12___set_shader_heaps(cmdList, cmd->_allocator->_device);
+	uint32_t at = 0;
+	for (uint32_t i = 0; i < set_count; ++i) {
+		crgpu_descriptor_set_d3d12 *set   = (crgpu_descriptor_set_d3d12 *)sets[i];
+		crgpu_descriptor_pool_d3d12 *pool = set->_pool;
+		const uint32_t s                  = first_set + i;
+		if (root.cbv_srv_uav_param[s] != CRGPU_D3D12_NO_ROOT_PARAMETER && pool->_cbv_srv_uav_capacity) {
+			const D3D12_GPU_DESCRIPTOR_HANDLE table =
+			    crgpu_d3d12___gpu_handle(pool->_device->_csv_heap, pool->_cbv_srv_uav_offset + set->_cbv_srv_uav_base);
+			if (compute)
+				cmdList->SetComputeRootDescriptorTable(root.cbv_srv_uav_param[s], table);
+			else
+				cmdList->SetGraphicsRootDescriptorTable(root.cbv_srv_uav_param[s], table);
+		}
+		if (root.sampler_param[s] != CRGPU_D3D12_NO_ROOT_PARAMETER && pool->_sampler_capacity) {
+			const D3D12_GPU_DESCRIPTOR_HANDLE table =
+			    crgpu_d3d12___gpu_handle(pool->_device->_sampler_heap, pool->_sampler_offset + set->_sampler_base);
+			if (compute)
+				cmdList->SetComputeRootDescriptorTable(root.sampler_param[s], table);
+			else
+				cmdList->SetGraphicsRootDescriptorTable(root.sampler_param[s], table);
+		}
+		for (uint32_t k = 0; k < set->_dynamic.layout.count; ++k, ++at) {
+			if (root.dynamic_param[s] == CRGPU_D3D12_NO_ROOT_PARAMETER)
+				continue;
+			const crgpu___dynamic_binding &b = set->_dynamic.written[k];
+			const D3D12_GPU_VIRTUAL_ADDRESS address =
+			    ((const crgpu_buffer_d3d12 *)b.buffer)->_d3d_gpu_address + b.offset + dynamic_offsets[at];
+			if (compute)
+				cmdList->SetComputeRootConstantBufferView(root.dynamic_param[s] + k, address);
+			else
+				cmdList->SetGraphicsRootConstantBufferView(root.dynamic_param[s] + k, address);
+		}
+	}
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu_command_list_bind_graphics_descriptor_sets_dynamic(
+    crgpu_command_list cmd,
+    crgpu_graphics_pipeline pipeline,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count) {
+	if (!cmd)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (CR_STALE(cmd, "crgpu_command_list_bind_graphics_descriptor_sets_dynamic", "cmd"))
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (!pipeline)
+		return CR_RESULT_GPU_INVALID_GRAPHICS_PIPELINE;
+	if (CR_STALE(pipeline, "crgpu_command_list_bind_graphics_descriptor_sets_dynamic", "pipeline"))
+		return CR_RESULT_GPU_INVALID_GRAPHICS_PIPELINE;
+	return crgpu_d3d12___bind_sets_dynamic(cmd, false, pipeline->_root_layout, first_set, sets, set_count, dynamic_offsets,
+	                                       dynamic_offset_count);
+}
+
+CR_RESULT crgpu_command_list_bind_compute_descriptor_sets_dynamic(
+    crgpu_command_list cmd,
+    crgpu_compute_pipeline pipeline,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count) {
+	if (!cmd)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (CR_STALE(cmd, "crgpu_command_list_bind_compute_descriptor_sets_dynamic", "cmd"))
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (!pipeline)
+		return CR_RESULT_GPU_INVALID_COMPUTE_PIPELINE;
+	if (CR_STALE(pipeline, "crgpu_command_list_bind_compute_descriptor_sets_dynamic", "pipeline"))
+		return CR_RESULT_GPU_INVALID_COMPUTE_PIPELINE;
+	return crgpu_d3d12___bind_sets_dynamic(cmd, true, pipeline->_root_layout, first_set, sets, set_count, dynamic_offsets,
+	                                       dynamic_offset_count);
 }
 
 // ============================================================================

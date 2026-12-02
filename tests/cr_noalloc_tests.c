@@ -147,7 +147,8 @@ typedef struct gpu_frame {
 } gpu_frame;
 
 /* The commands of one frame: the target into a colour attachment, a pass
- * that clears it, and the target out to [after]. */
+ * that clears it (and sets the stencil reference), and the target out to
+ * [after]. */
 static void record_frame(crgpu_command_list cmd, crgpu_image_view view, uint32_t width, uint32_t height, CRGPU_IMAGE_LAYOUT before,
                          CRGPU_IMAGE_LAYOUT after, uint64_t frame) {
 	crgpu_command_list_begin(cmd);
@@ -164,6 +165,9 @@ static void record_frame(crgpu_command_list cmd, crgpu_image_view view, uint32_t
 	pass.width                           = width;
 	pass.height                          = height;
 	crgpu_command_list_begin_rendering(cmd, &pass);
+	// A per-draw call (card A5): the stencil reference, which no pipeline
+	// here reads; set each frame, so its recording is counted.
+	crgpu_command_list_set_stencil_reference(cmd, (uint8_t)frame);
 	crgpu_command_list_end_rendering(cmd);
 	crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, after);
 	crgpu_command_list_end(cmd);
@@ -411,6 +415,12 @@ typedef struct indirect_dispatch {
 	crgpu_buffer args, words;
 	crgpu_fence fence;
 	uint64_t frame;
+	/* Card A3: objects_dynamic_comp, its two sets bound each frame at
+	 * offsets that move with the frame, [stride] apart in [uniform]. */
+	crgpu_compute_pipeline dynamic;
+	crgpu_descriptor_set dynamic_sets[2];
+	crgpu_buffer dynamic_output;
+	uint32_t stride;
 } indirect_dispatch;
 
 static void indirect_barrier(crgpu_command_list cmd, crgpu_buffer buffer, CRGPU_RESOURCE_STATE before, CRGPU_RESOURCE_STATE after) {
@@ -441,7 +451,20 @@ static bool indirect_dispatch_frame(indirect_dispatch *d) {
 	indirect_barrier(cmd, d->args, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT);
 	crgpu_command_list_bind_compute_pipeline(cmd, d->counter);
 	crgpu_command_list_bind_compute_descriptor_sets(cmd, d->counter, 0, &d->words_set, 1);
-	const CR_RESULT dispatched = crgpu_command_list_dispatch_indirect(cmd, d->args, 0);
+	CR_RESULT dispatched = crgpu_command_list_dispatch_indirect(cmd, d->args, 0);
+	// A per-draw call (card A3): the dynamic bind, its offsets the frame's.
+	if (d->dynamic) {
+		const uint32_t k          = (uint32_t)(d->frame % 4);
+		const uint32_t offsets[3] = {k * d->stride, (3 - k) * d->stride, (k + 1) * d->stride};
+		indirect_barrier(cmd, d->dynamic_output, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+		crgpu_command_list_bind_compute_pipeline(cmd, d->dynamic);
+		const CR_RESULT bound = crgpu_command_list_bind_compute_descriptor_sets_dynamic(cmd, d->dynamic, 0, d->dynamic_sets, 2, offsets, 3);
+		if (dispatched == CR_SUCCESS)
+			dispatched = bound;
+		crgpu_command_list_push_compute_constants(cmd, d->dynamic, 0, sizeof(k), &k);
+		crgpu_command_list_dispatch(cmd, 1, 1, 1);
+		indirect_barrier(cmd, d->dynamic_output, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_COMMON);
+	}
 	crgpu_command_list_end(cmd);
 	++d->frame;
 	crgpu_submit_desc submit;
@@ -549,6 +572,99 @@ static void test_gpu_dispatch_indirect(gpu_frame f) {
 	d.args_set  = indirect_set(f, pool, layout, d.args, 16);
 	d.words_set = indirect_set(f, pool, layout, d.words, 16);
 	CHECK(crgpu_fence_create(f.device, CRGPU_FENCE_FLAG_NONE, 0, &d.fence) == CR_SUCCESS);
+
+	// Card A3's dynamic bind: set 0 its output and two dynamic uniform
+	// buffers (bindings 1 and 3), set 1 one more.
+	d.stride = properties.uniform_buffer_offset_alignment < 16 ? 16 : properties.uniform_buffer_offset_alignment;
+	crgpu_descriptor_set_layout_desc dyn_desc;
+	memset(&dyn_desc, 0, sizeof(dyn_desc));
+	dyn_desc.base.type = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC;
+	const uint32_t dyn_bindings[3]           = {0, 1, 3};
+	const CRGPU_DESCRIPTOR_TYPE dyn_types[3] = {CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+	                                            CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC};
+	for (uint32_t i = 0; i < 3; ++i) {
+		dyn_desc.bindings[i].binding         = dyn_bindings[i];
+		dyn_desc.bindings[i].descriptor_type = dyn_types[i];
+		dyn_desc.bindings[i].count           = 1;
+		dyn_desc.bindings[i].stage_flags     = CRGPU_SHADER_STAGE_COMPUTE;
+	}
+	dyn_desc.binding_count                  = 3;
+	crgpu_descriptor_set_layout dyn_layouts[2] = {NULL, NULL};
+	CHECK(crgpu_descriptor_set_layout_create(f.device, &dyn_desc, &dyn_layouts[0]) == CR_SUCCESS);
+	dyn_desc.bindings[0]   = dyn_desc.bindings[1];
+	dyn_desc.bindings[0].binding = 0;
+	dyn_desc.binding_count = 1;
+	CHECK(crgpu_descriptor_set_layout_create(f.device, &dyn_desc, &dyn_layouts[1]) == CR_SUCCESS);
+	crgpu_shader_module dyn_module = NULL;
+	{
+		crgpu_shader_module_desc module_desc = crgpu_test_module_desc(&crgpu_test_objects_dynamic_comp, format, "objects_dynamic_comp");
+		if (module_desc.code)
+			CHECK(crgpu_shader_module_create(f.device, &module_desc, &dyn_module) == CR_SUCCESS);
+	}
+	if (dyn_module && dyn_layouts[0] && dyn_layouts[1]) {
+		crgpu_compute_pipeline_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type                           = CR_STRUCT_TYPE_GPU_COMPUTE_PIPELINE_DESC;
+		desc.compute_module                      = dyn_module;
+		desc.descriptor_set_layouts[0]           = dyn_layouts[0];
+		desc.descriptor_set_layouts[1]           = dyn_layouts[1];
+		desc.descriptor_set_layout_count         = 2;
+		desc.push_constant_ranges[0].stage_flags = CRGPU_SHADER_STAGE_COMPUTE;
+		desc.push_constant_ranges[0].size        = sizeof(uint32_t);
+		desc.push_constant_range_count           = 1;
+		CHECK(crgpu_compute_pipeline_create(f.device, &desc, &d.dynamic) == CR_SUCCESS);
+	}
+	crgpu_descriptor_pool dyn_pool = NULL;
+	pool_desc.max_sets                      = 2;
+	pool_desc.pool_sizes[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+	pool_desc.pool_sizes[0].count           = 3;
+	pool_desc.pool_sizes[1].descriptor_type = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	pool_desc.pool_sizes[1].count           = 1;
+	pool_desc.pool_size_count               = 2;
+	CHECK(crgpu_descriptor_pool_create(f.device, &pool_desc, &dyn_pool) == CR_SUCCESS);
+	crgpu_buffer dyn_uniform = NULL;
+	{
+		crgpu_buffer_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type   = CR_STRUCT_TYPE_GPU_BUFFER_DESC;
+		desc.usage       = CRGPU_BUFFER_USAGE_UNIFORM;
+		desc.memory_kind = CRGPU_MEMORY_KIND_UPLOAD;
+		desc.size        = 8ull * d.stride;
+		desc.debug_name  = "noalloc dynamic uniforms";
+		CHECK(crgpu_buffer_create(f.device, &desc, &dyn_uniform) == CR_SUCCESS);
+	}
+	d.dynamic_output = indirect_buffer(f, CRGPU_BUFFER_USAGE_STORAGE, 64, "noalloc dynamic output");
+	if (dyn_pool && dyn_layouts[0] && dyn_layouts[1] && dyn_uniform && d.dynamic_output) {
+		crgpu_descriptor_set_desc set_desc;
+		memset(&set_desc, 0, sizeof(set_desc));
+		set_desc.base.type      = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_DESC;
+		set_desc.pool           = dyn_pool;
+		set_desc.set_layouts[0] = dyn_layouts[0];
+		set_desc.set_layouts[1] = dyn_layouts[1];
+		set_desc.set_count      = 2;
+		CHECK(crgpu_descriptor_set_create(f.device, &set_desc, d.dynamic_sets) == CR_SUCCESS);
+		const crgpu_descriptor_buffer_info infos[4] = {{d.dynamic_output, 0, 64}, {dyn_uniform, 0, 16}, {dyn_uniform, 0, 16}, {dyn_uniform, 0, 16}};
+		crgpu_write_descriptor_set writes[4];
+		memset(writes, 0, sizeof(writes));
+		const uint32_t write_set[4]     = {0, 0, 0, 1};
+		const uint32_t write_binding[4] = {0, 1, 3, 0};
+		for (uint32_t i = 0; i < 4; ++i) {
+			writes[i].base.type        = CR_STRUCT_TYPE_GPU_WRITE_DESCRIPTOR_SET;
+			writes[i].dst_set          = d.dynamic_sets[write_set[i]];
+			writes[i].dst_binding      = write_binding[i];
+			writes[i].descriptor_count = 1;
+			writes[i].descriptor_type  = i == 0 ? CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER : CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+			writes[i].buffer_info      = &infos[i];
+		}
+		if (d.dynamic_sets[0] && d.dynamic_sets[1])
+			crgpu_device_update_descriptor_sets(f.device, writes, 4);
+	}
+	if (!d.dynamic_sets[0] || !d.dynamic_sets[1]) {
+		crgpu_compute_pipeline_destroy(d.dynamic);
+		d.dynamic = NULL;
+	}
+	CHECK(d.dynamic != NULL);
+
 	if (d.writer && d.counter && d.args_set && d.words_set && d.fence) {
 		bool ok = true;
 		for (int i = 0; i < WARM_UP && ok; ++i)
@@ -559,7 +675,7 @@ static void test_gpu_dispatch_indirect(gpu_frame f) {
 			ok = indirect_dispatch_frame(&d);
 		alloc_trace_stop();
 		CHECK(ok);
-		report("Carrottus GPU writing a dispatch's counts and dispatching from them");
+		report("Carrottus GPU writing a dispatch's counts and dispatching from them, and a dynamic bind (card A3)");
 		uint64_t best = UINT64_MAX;
 		for (int run = 0; run < TIMED_RUNS && ok; ++run) {
 			const uint64_t start = crperf_get_monotonic_time_ns();
@@ -575,6 +691,13 @@ static void test_gpu_dispatch_indirect(gpu_frame f) {
 		crgpu_fence_wait(f.device, &d.fence, &value, 1, true, UINT64_MAX);
 	}
 	crgpu_fence_destroy(d.fence);
+	crgpu_buffer_destroy(d.dynamic_output);
+	crgpu_buffer_destroy(dyn_uniform);
+	crgpu_descriptor_pool_destroy(dyn_pool);
+	crgpu_compute_pipeline_destroy(d.dynamic);
+	crgpu_shader_module_destroy(dyn_module);
+	crgpu_descriptor_set_layout_destroy(dyn_layouts[1]);
+	crgpu_descriptor_set_layout_destroy(dyn_layouts[0]);
 	crgpu_buffer_destroy(d.words);
 	crgpu_buffer_destroy(d.args);
 	crgpu_descriptor_pool_destroy(pool);

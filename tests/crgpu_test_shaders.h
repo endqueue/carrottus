@@ -14,6 +14,7 @@
 #include "crgpu_test_objects_draw_frag.spv.inc"
 #include "crgpu_test_objects_clip_vert.spv.inc"
 #include "crgpu_test_objects_clip_frag.spv.inc"
+#include "crgpu_test_objects_depth_read_frag.spv.inc"
 #include "crgpu_test_objects_dual_source_frag.spv.inc"
 #include "crgpu_test_objects_draw_mesh.spv.inc"
 #include "crgpu_test_objects_double_comp.spv.inc"
@@ -21,6 +22,9 @@
 #include "crgpu_test_objects_dispatch_ids_comp.spv.inc"
 #include "crgpu_test_objects_dispatch_args_comp.spv.inc"
 #include "crgpu_test_objects_dispatch_count_comp.spv.inc"
+#include "crgpu_test_objects_dynamic_comp.spv.inc"
+#include "crgpu_test_objects_dynamic_vert.spv.inc"
+#include "crgpu_test_objects_dynamic_frag.spv.inc"
 #include "crgpu_test_rq_trace.spv.inc"
 #include "crgpu_test_rq_shadow.spv.inc"
 #include "crgpu_test_rq_shadow_vert.spv.inc"
@@ -62,6 +66,7 @@
 #include "crgpu_test_objects_draw_frag.dxil.inc"
 #include "crgpu_test_objects_clip_vert.dxil.inc"
 #include "crgpu_test_objects_clip_frag.dxil.inc"
+#include "crgpu_test_objects_depth_read_frag.dxil.inc"
 #include "crgpu_test_objects_dual_source_frag.dxil.inc"
 #include "crgpu_test_objects_draw_mesh.dxil.inc"
 #include "crgpu_test_objects_double_comp.dxil.inc"
@@ -69,6 +74,9 @@
 #include "crgpu_test_objects_dispatch_ids_comp.dxil.inc"
 #include "crgpu_test_objects_dispatch_args_comp.dxil.inc"
 #include "crgpu_test_objects_dispatch_count_comp.dxil.inc"
+#include "crgpu_test_objects_dynamic_comp.dxil.inc"
+#include "crgpu_test_objects_dynamic_vert.dxil.inc"
+#include "crgpu_test_objects_dynamic_frag.dxil.inc"
 #include "crgpu_test_rq_trace.dxil.inc"
 #include "crgpu_test_rq_shadow.dxil.inc"
 #include "crgpu_test_rq_shadow_vert.dxil.inc"
@@ -114,6 +122,7 @@
 #include "crgpu_test_objects_draw_frag.metallib.inc"
 #include "crgpu_test_objects_clip_vert.metallib.inc"
 #include "crgpu_test_objects_clip_frag.metallib.inc"
+#include "crgpu_test_objects_depth_read_frag.metallib.inc"
 #include "crgpu_test_objects_dual_source_frag.metallib.inc"
 #include "crgpu_test_objects_draw_mesh.metallib.inc"
 #include "crgpu_test_objects_double_comp.metallib.inc"
@@ -121,6 +130,9 @@
 #include "crgpu_test_objects_dispatch_ids_comp.metallib.inc"
 #include "crgpu_test_objects_dispatch_args_comp.metallib.inc"
 #include "crgpu_test_objects_dispatch_count_comp.metallib.inc"
+#include "crgpu_test_objects_dynamic_comp.metallib.inc"
+#include "crgpu_test_objects_dynamic_vert.metallib.inc"
+#include "crgpu_test_objects_dynamic_frag.metallib.inc"
 #include "crgpu_test_rq_trace.metallib.inc"
 #include "crgpu_test_rq_shadow.metallib.inc"
 #include "crgpu_test_rq_shadow_vert.metallib.inc"
@@ -187,6 +199,8 @@ static const crgpu_test_shader crgpu_test_objects_clip_vert =
     CRGPU_TEST_SHADER(crgpu_test_objects_clip_vert, "objects_clip_vert", CRGPU_SHADER_STAGE_VERTEX, 0, 0, 0);
 static const crgpu_test_shader crgpu_test_objects_clip_frag =
     CRGPU_TEST_SHADER(crgpu_test_objects_clip_frag, "objects_clip_frag", CRGPU_SHADER_STAGE_FRAGMENT, 0, 0, 0);
+static const crgpu_test_shader crgpu_test_objects_depth_read_frag =
+    CRGPU_TEST_SHADER(crgpu_test_objects_depth_read_frag, "objects_depth_read_frag", CRGPU_SHADER_STAGE_FRAGMENT, 0, 0, 0);
 static const crgpu_test_shader crgpu_test_objects_dual_source_frag =
     CRGPU_TEST_SHADER(crgpu_test_objects_dual_source_frag, "objects_dual_source_frag", CRGPU_SHADER_STAGE_FRAGMENT, 0, 0, 0);
 static const crgpu_test_shader crgpu_test_objects_draw_mesh =
@@ -201,6 +215,12 @@ static const crgpu_test_shader crgpu_test_objects_dispatch_args_comp =
     CRGPU_TEST_SHADER(crgpu_test_objects_dispatch_args_comp, "objects_dispatch_args_comp", CRGPU_SHADER_STAGE_COMPUTE, 1, 1, 1);
 static const crgpu_test_shader crgpu_test_objects_dispatch_count_comp =
     CRGPU_TEST_SHADER(crgpu_test_objects_dispatch_count_comp, "objects_dispatch_count_comp", CRGPU_SHADER_STAGE_COMPUTE, 1, 1, 1);
+static const crgpu_test_shader crgpu_test_objects_dynamic_comp =
+    CRGPU_TEST_SHADER(crgpu_test_objects_dynamic_comp, "objects_dynamic_comp", CRGPU_SHADER_STAGE_COMPUTE, 1, 1, 1);
+static const crgpu_test_shader crgpu_test_objects_dynamic_vert =
+    CRGPU_TEST_SHADER(crgpu_test_objects_dynamic_vert, "objects_dynamic_vert", CRGPU_SHADER_STAGE_VERTEX, 0, 0, 0);
+static const crgpu_test_shader crgpu_test_objects_dynamic_frag =
+    CRGPU_TEST_SHADER(crgpu_test_objects_dynamic_frag, "objects_dynamic_frag", CRGPU_SHADER_STAGE_FRAGMENT, 0, 0, 0);
 static const crgpu_test_shader crgpu_test_rq_trace =
     CRGPU_TEST_SHADER(crgpu_test_rq_trace, "rq_trace", CRGPU_SHADER_STAGE_COMPUTE, 8, 8, 1);
 static const crgpu_test_shader crgpu_test_rq_shadow =

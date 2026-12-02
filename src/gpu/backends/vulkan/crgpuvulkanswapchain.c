@@ -556,6 +556,7 @@ CR_RESULT crgpuvulkan_create_image_views_internal(
 		// copies' checks read it (format, levels, layers, usage), and
 		// crgpu_image_get_desc reports it.
 		img->_desc.base          = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_DESC);
+		img->_sample_count       = 1;
 		img->_desc.format        = pSwapChain->_desc.format;
 		img->_desc.width         = pSwapChain->_desc.width;
 		img->_desc.height        = pSwapChain->_desc.height;

@@ -21,6 +21,34 @@ static inline CR_RESULT cr_struct_check(const CR_STRUCT_BASE *base, CR_STRUCT_TY
 	return CR_SUCCESS;
 }
 
+// A struct the caller filled in, of [type], whose chain may hold the
+// [count] types of [accepted], each at most once (STRUCT_BASE_TODO.md,
+// rule 6): found[i] is the one of type accepted[i], or NULL. Anything else
+// in the chain is refused, and a type twice; a chain that loops comes back
+// to a type it has passed, so the walk ends there.
+static inline CR_RESULT cr_struct_check_chain(
+    const CR_STRUCT_BASE *base,
+    CR_STRUCT_TYPE type,
+    const CR_STRUCT_TYPE *accepted,
+    const CR_STRUCT_BASE **found,
+    uint32_t count) {
+	if (base->type != type)
+		return CR_RESULT_STRUCT_WRONG_TYPE;
+	for (uint32_t i = 0; i < count; ++i)
+		found[i] = NULL;
+	for (const CR_STRUCT_BASE *link = base->next; link; link = link->next) {
+		uint32_t i = 0;
+		while (i < count && link->type != accepted[i])
+			++i;
+		if (i == count)
+			return CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN;
+		if (found[i])
+			return CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN;
+		found[i] = link;
+	}
+	return CR_SUCCESS;
+}
+
 // A struct the caller hands over for Carrottus to fill in: the same checks,
 // made before anything is written to it.
 static inline CR_RESULT cr_struct_out_check(const CR_STRUCT_BASE_OUT *base, CR_STRUCT_TYPE type) {

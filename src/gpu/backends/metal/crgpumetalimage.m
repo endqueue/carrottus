@@ -9,6 +9,7 @@
 #include "crgpu.h"
 #include "crgpumetal.h"
 #include <Metal/Metal.h>
+#include <string.h>
 #include "../../../crstructbase.h"
 
 static MTLTextureUsage crgpumetal___internal_image_texture_usage(CRGPU_IMAGE_USAGE usage) {
@@ -66,7 +67,9 @@ static MTLTextureType crgpumetal___internal_image_texture_type(
 
 CR_RESULT crgpumetal___check_image_desc(
     CRGPU_FEATURES features,
-    const crgpu_image_desc *desc) {
+    const crgpu___adapter_facts *adapter,
+    const crgpu_image_desc *desc,
+    uint32_t sample_count) {
 	if (!desc->width || !desc->height || !desc->depth || !desc->array_layers || !desc->mip_levels)
 		return CR_RESULT_DESC_INVALID_PARAMETERS;
 	if (desc->usage == CRGPU_IMAGE_USAGE_NONE)
@@ -100,12 +103,16 @@ CR_RESULT crgpumetal___check_image_desc(
 	// BC TYPELESS one is refused here, after the block checks.
 	if (crgpumetal___format_info(desc->format)->pixel == MTLPixelFormatInvalid)
 		return CR_RESULT_GPU_INVALID_FORMAT;
-	return CR_SUCCESS;
+	return crgpu___internal_check_image_multisample(adapter, desc, sample_count);
 }
 
-MTLTextureDescriptor *crgpumetal___new_texture_descriptor(const crgpu_image_desc *desc) {
+MTLTextureDescriptor *crgpumetal___new_texture_descriptor(const crgpu_image_desc *desc, uint32_t sample_count) {
 	MTLTextureDescriptor *texture_desc = [[MTLTextureDescriptor alloc] init];
-	texture_desc.textureType           = crgpumetal___internal_image_texture_type(desc->type, desc->array_layers);
+	// A multisampled image is 2D, of one layer and one level (checked,
+	// card A4): Metal's own texture type for it, with its count.
+	texture_desc.textureType = sample_count > 1 ? MTLTextureType2DMultisample
+	                                            : crgpumetal___internal_image_texture_type(desc->type, desc->array_layers);
+	texture_desc.sampleCount = sample_count;
 	texture_desc.pixelFormat           = crgpumetal___format_info(desc->format)->pixel;
 	texture_desc.width                 = desc->width;
 	texture_desc.height                = desc->height;
@@ -135,13 +142,14 @@ CR_RESULT crgpu_image_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_IMAGE_DESC);
+	uint32_t sample_count   = 1;
+	const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_image)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 	crgpu_device_metal *device_metal = (crgpu_device_metal *)device;
-	const CR_RESULT desc_result      = crgpumetal___check_image_desc(device_metal->_features, desc);
+	const CR_RESULT desc_result      = crgpumetal___check_image_desc(device_metal->_features, &device_metal->_adapter->_facts, desc, sample_count);
 	if (desc_result != CR_SUCCESS)
 		return desc_result;
 	const CR_RESULT size_result       = crgpu___internal_check_image_size(&device_metal->_adapter->_facts.properties, desc);
@@ -159,9 +167,11 @@ CR_RESULT crgpu_image_create(
 	CR_BIRTH_IN(image_metal, &device_metal->_quarantine);
 	image_metal->_parent_device = device_metal;
 	image_metal->_desc          = *desc;
+	image_metal->_desc.base     = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_DESC);
+	image_metal->_sample_count  = sample_count;
 
 	{
-		MTLTextureDescriptor *texture_desc = crgpumetal___new_texture_descriptor(desc);
+		MTLTextureDescriptor *texture_desc = crgpumetal___new_texture_descriptor(desc, sample_count);
 		image_metal->_texture_mtl          = [device_metal->_device_mtl newTextureWithDescriptor:texture_desc];
 		[texture_desc release];
 	}
@@ -280,6 +290,9 @@ CR_RESULT crgpu_image_view_create(
 		    (desc->subresource_range.array_layer_count == 0 || desc->subresource_range.array_layer_count % 6 != 0))
 			return CR_RESULT_GPU_BUFFER_OR_IMAGE_VIEW_RANGE_OUT_OF_SCOPE;
 	}
+	// A multisampled image's views are 2D (card A4), on every backend.
+	if (parent_image_metal->_sample_count > 1 && desc->type != CRGPU_IMAGE_VIEW_TYPE_2D)
+		return CR_RESULT_GPU_INVALID_IMAGE_VIEW_TYPE;
 	// The aspect rule of crgpu.h, the same on every backend: the format's
 	// aspects are the format table's.
 	const crgpumetal_format_info *format_info = crgpumetal___format_info(parent_image_metal->_desc.format);
@@ -305,7 +318,10 @@ CR_RESULT crgpu_image_view_create(
 	view_metal->_desc.parent_image = image; // Authoritative - same reasoning as crgpu_buffer_view_metal.
 
 	{
-		MTLTextureType view_type = crgpumetal___internal_image_view_texture_type(desc->type, parent_image_metal->_texture_mtl.textureType);
+		// A view of a multisampled texture is of its own type (card A4).
+		MTLTextureType view_type = parent_image_metal->_sample_count > 1
+		                               ? MTLTextureType2DMultisample
+		                               : crgpumetal___internal_image_view_texture_type(desc->type, parent_image_metal->_texture_mtl.textureType);
 		NSRange levels           = NSMakeRange((NSUInteger)desc->subresource_range.base_mip_level, (NSUInteger)desc->subresource_range.mip_level_count);
 		NSRange slices           = NSMakeRange((NSUInteger)desc->subresource_range.base_array_layer, (NSUInteger)desc->subresource_range.array_layer_count);
 
@@ -371,3 +387,17 @@ CR_RESULT crgpu_image_view_get_desc(
 }
 
 #endif // CRGPU_COMPILE_METAL_API
+
+void crgpu___backend_view_facts(crgpu_image_view view, crgpu___view_facts *out) {
+	memset(out, 0, sizeof(*out));
+	if (!view)
+		return;
+	const crgpu_image_view_metal *view_metal = (const crgpu_image_view_metal *)view;
+	const crgpu_image_metal *image           = view_metal->_parent_image;
+	const uint32_t level                     = view_metal->_desc.subresource_range.base_mip_level;
+	out->format                              = image->_desc.format;
+	out->sample_count                        = image->_sample_count;
+	out->usage                               = image->_desc.usage;
+	out->width                               = image->_desc.width >> level ? image->_desc.width >> level : 1;
+	out->height                              = image->_desc.height >> level ? image->_desc.height >> level : 1;
+}

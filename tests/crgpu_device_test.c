@@ -603,7 +603,8 @@ static void test_format_capabilities(
 #endif
 
 	printf("crgpu_device_test: adapter %u (%s): format capabilities (SAMPLED 0x1, FILTERED 0x2, STORAGE 0x4, COLOR_ATTACHMENT 0x8, "
-	       "BLEND 0x10, DEPTH_STENCIL_ATTACHMENT 0x20, VERTEX 0x40, COPY 0x80, STORAGE_READ 0x100):\n",
+	       "BLEND 0x10, DEPTH_STENCIL_ATTACHMENT 0x20, VERTEX 0x40, COPY 0x80, STORAGE_READ 0x100, SAMPLE_COUNT_2 0x200, _4 0x400, _8 0x800, "
+	       "RESOLVE 0x1000):\n",
 	       index, properties.description);
 	uint32_t answered = 0;
 	for (size_t i = 0; i < FORMAT_COUNT; ++i) {
@@ -615,8 +616,14 @@ static void test_format_capabilities(
 		if (r != CR_SUCCESS)
 			continue;
 		++answered;
-		printf("  %4u %-28s 0x%03x\n", (unsigned)f, name, (unsigned)flags);
-		bool ok = (flags & ~0x1FFu) == 0;
+		printf("  %4u %-28s 0x%04x\n", (unsigned)f, name, (unsigned)flags);
+		bool ok = (flags & ~0x1FFFu) == 0;
+		// Card A4: a sample count only for an attachment format; a resolve
+		// only for a colour one with a count, never an integer one.
+		const CRGPU_FORMAT_CAPABILITIES counts =
+		    CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8;
+		ok = ok && (!(flags & counts) || (flags & (CAP_COLOR | CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT)));
+		ok = ok && (!(flags & CRGPU_FORMAT_CAPABILITY_RESOLVE) || ((flags & CAP_COLOR) && (flags & counts) && !is_integer(name)));
 		// Every API keeps these.
 		ok = ok && (!(flags & CAP_FILTERED) || (flags & CAP_SAMPLED));
 		ok = ok && (!(flags & CAP_BLEND) || (flags & CAP_COLOR));
@@ -633,10 +640,12 @@ static void test_format_capabilities(
 		if (is_integer(name))
 			ok = ok && !(flags & (CAP_FILTERED | CAP_BLEND));
 #if CRGPU_COMPILE_METAL_API
+		// The transcribed table holds card S51's nine bits; A4's sample
+		// counts come from the device (supportsTextureSampleCount:).
 		const CRGPU_FORMAT_CAPABILITIES want = metal_expected_caps(f, family, float32_filtering, tier, bc, astc);
-		if (flags != want)
-			fprintf(stderr, "  %s: 0x%03x, the transcribed table says 0x%03x\n", name, (unsigned)flags, (unsigned)want);
-		ok = ok && flags == want;
+		if ((flags & 0x1FFu) != want)
+			fprintf(stderr, "  %s: 0x%03x, the transcribed table says 0x%03x\n", name, (unsigned)(flags & 0x1FFu), (unsigned)want);
+		ok = ok && (flags & 0x1FFu) == want;
 #endif
 		if (!ok)
 			fprintf(stderr, "  %s: 0x%03x breaks a rule\n", name, (unsigned)flags);

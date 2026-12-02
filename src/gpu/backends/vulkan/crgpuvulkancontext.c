@@ -430,6 +430,33 @@ static CRGPU_FORMAT_CAPABILITIES crgpuvulkan___format_capabilities(VkPhysicalDev
     }
     if (tiling & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) caps |= CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT;
     if (buffer & VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT) caps |= CRGPU_FORMAT_CAPABILITY_VERTEX;
+    // Card A4: the sample counts an attachment of the format takes, a 2D
+    // optimally tiled image of that usage within the device's framebuffer
+    // counts; a colour resolve where a colour attachment isn't integer.
+    if (caps & (CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT | CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT)) {
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(physicalDevice, &props);
+        const bool color = (caps & CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT) != 0;
+        VkSampleCountFlags framebuffer = 0;
+        if (color) {
+            framebuffer = props.limits.framebufferColorSampleCounts;
+        } else {
+            framebuffer = props.limits.framebufferDepthSampleCounts;
+            if (crgpu___internal_format_has_stencil(format)) framebuffer &= props.limits.framebufferStencilSampleCounts;
+        }
+        VkImageFormatProperties image_properties;
+        const VkImageUsageFlags usage = color ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        if (vkGetPhysicalDeviceImageFormatProperties(physicalDevice, vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0,
+                                                     &image_properties) == VK_SUCCESS) {
+            const VkSampleCountFlags counts = image_properties.sampleCounts & framebuffer;
+            if (counts & VK_SAMPLE_COUNT_2_BIT) caps |= CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2;
+            if (counts & VK_SAMPLE_COUNT_4_BIT) caps |= CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4;
+            if (counts & VK_SAMPLE_COUNT_8_BIT) caps |= CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8;
+        }
+        if (color && (caps & (CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8)) &&
+            !crgpu___internal_format_is_integer(format))
+            caps |= CRGPU_FORMAT_CAPABILITY_RESOLVE;
+    }
     if ((tiling & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) && (tiling & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT))
         caps |= CRGPU_FORMAT_CAPABILITY_COPY;
     return caps;
@@ -559,6 +586,22 @@ static CR_RESULT crgpuvulkan___read_adapter_facts(
     properties->max_image_size_3d      = props->limits.maxImageDimension3D;
     properties->max_image_size_cube    = props->limits.maxImageDimensionCube;
     properties->max_image_array_layers = props->limits.maxImageArrayLayers;
+    // Per pipeline layout, as crgpu.h states it (card A3).
+    properties->max_dynamic_uniform_buffers = props->limits.maxDescriptorSetUniformBuffersDynamic;
+    // The depth resolve modes (card A4, Vulkan 1.2's), the three bits
+    // CRGPU_RESOLVE_MODE shares with VkResolveModeFlagBits.
+    {
+        VkPhysicalDeviceDepthStencilResolveProperties resolve = {0};
+        resolve.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
+        VkPhysicalDeviceProperties2 resolveProperties2 = {0};
+        resolveProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        resolveProperties2.pNext = &resolve;
+        vkGetPhysicalDeviceProperties2(physicalDevice, &resolveProperties2);
+        properties->depth_resolve_modes = 0;
+        if (resolve.supportedDepthResolveModes & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) properties->depth_resolve_modes |= CRGPU_RESOLVE_MODE_SAMPLE_ZERO;
+        if (resolve.supportedDepthResolveModes & VK_RESOLVE_MODE_MIN_BIT) properties->depth_resolve_modes |= CRGPU_RESOLVE_MODE_MIN;
+        if (resolve.supportedDepthResolveModes & VK_RESOLVE_MODE_MAX_BIT) properties->depth_resolve_modes |= CRGPU_RESOLVE_MODE_MAX;
+    }
 
     VkPhysicalDeviceFeatures available = {0};
     vkGetPhysicalDeviceFeatures(physicalDevice, &available);

@@ -85,6 +85,11 @@ static void crgpumetal___internal_read_adapter_facts(crgpu_adapter_metal *adapte
 	properties->max_image_size_3d       = 2048;
 	properties->max_image_size_cube     = image_size;
 	properties->max_image_array_layers  = 2048;
+	// The offsets go in one buffer of 4 bytes each; Vulkan's guaranteed
+	// least, for one answer across Apple GPUs (card A3).
+	properties->max_dynamic_uniform_buffers = 8;
+	// Every Metal 3 GPU has the three depth resolve filters (card A4).
+	properties->depth_resolve_modes = CRGPU_RESOLVE_MODE_SAMPLE_ZERO | CRGPU_RESOLVE_MODE_MIN | CRGPU_RESOLVE_MODE_MAX;
 
 	// Any MTLCommandQueue encodes any work: one pool per kind, as many as
 	// asked.

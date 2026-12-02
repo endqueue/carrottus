@@ -1113,6 +1113,19 @@ void crgpu_command_list_dispatch_mesh(
 }
 #endif // CRGPU_EXT_MESH_SHADING
 
+// One reference for both faces (card A5), on the render encoder; outside
+// a pass there is none, and nothing is recorded.
+void crgpu_command_list_set_stencil_reference(crgpu_command_list cmd, uint8_t reference) {
+	if (!cmd)
+		return;
+	if (CR_STALE(cmd, "crgpu_command_list_set_stencil_reference", "cmd"))
+		return;
+	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
+	if (!cmd_list_metal->_active_render_encoder)
+		return;
+	[cmd_list_metal->_active_render_encoder setStencilReferenceValue:reference];
+}
+
 #if CRGPU_EXT_DEPTH_BOUNDS_TEST
 void crgpu_command_list_set_depth_bounds(
     crgpu_command_list cmd,

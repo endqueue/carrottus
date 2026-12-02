@@ -547,6 +547,39 @@ GameInput and evdev builds were not run.
     (`crgpu_command_list_dispatch_mesh_indirect()`) is stopped: Metal has
     indirect mesh draws from Apple9 only, and every Metal adapter reports
     `CRGPU_FEATURE_MESH_SHADING`.
+- **Read-only depth, stencil, dynamic uniform offsets and multisampling**
+  (cards A11, A5, A3, A4 and A13's sample counts, 0.7.0; built from
+  `CRGPU_DEVICE_TODO.md`'s decided shapes by the user's exception to card
+  X21, the shapes as built in `../claude_made_decisions.md` and cards S86
+  to S88). **Built on Linux 2026-11-30 and 12-01** (Vulkan on the RX 7800
+  XT, RADV: `crgpu_objects_test`, `crgpu_device_test`, `cr_misuse_tests`
+  and `cr_noalloc_tests` under validation and synchronization validation
+  through `tests/run_validated.sh`, ASan and Release); **not verified yet
+  on Windows and Metal** (D3D12 and Metal written, not compiled; the list
+  is `../prompts/crgpusamples_01_not_verified.md`).
+  - A11: `CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY` and the two mixed
+    layouts, `CRGPU_RESOURCE_STATE_DEPTH_READ`, and
+    `crgpu_rendering_depth_read_only_desc` chained onto the begin desc.
+  - A5: `crgpu_graphics_pipeline_stencil_desc` chained onto the pipeline
+    desc (one read and one write mask for both faces, D3D12's shape) and
+    `crgpu_command_list_set_stencil_reference()`.
+  - A3: `CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC`,
+    `max_dynamic_uniform_buffers`, and
+    `crgpu_command_list_bind_{graphics,compute}_descriptor_sets_dynamic()`,
+    refusing a wrong count, misaligned offset or range past the buffer and
+    recording nothing.
+  - A4: chained `crgpu_image_multisample_desc`,
+    `crgpu_graphics_pipeline_multisample_desc` (alpha to coverage),
+    `crgpu_rendering_resolve_desc` and `crgpu_bundle_multisample_desc`;
+    `CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2/4/8` and `_RESOLVE`;
+    `depth_resolve_modes`. Lazily allocated transient memory not run
+    (RADV offers none).
+  Two Vulkan bugs found and fixed on the way: the pipeline barrier gave a
+  depth and stencil image the depth aspect alone, and the depth
+  attachment's barriers didn't cover a depth resolve's write.
+  `CRGPU_ADAPTER_PROPERTIES` grew 316 to 328 bytes (a break, every caller
+  rebuilt). The next gaps are drafts awaiting approval (cards S89 to S96,
+  `crgpu_*_draft.h` beside the header).
 - **Native escape hatches are interop-only.** `crgpu_vulkan_natives.h` /
   `_d3d12_natives.h` / `_metal_natives.h` unwrap a handle back to its raw native type
   (`VkInstance`, `ID3D12Device14`, ...) for third-party libraries Carrottus doesn't wrap

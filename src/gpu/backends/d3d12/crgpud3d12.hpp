@@ -410,6 +410,26 @@ typedef struct crgpu_command_list_t {
 	// (crgpu_rendering_begin_desc::timestamp_set); nullptr for none.
 	ID3D12QueryHeap *_end_timestamp_heap;
 	UINT _end_timestamp_index;
+	// The open pass's resolves (crgpu_rendering_resolve_desc, card A4), its
+	// colour attachments' in order then its depth's, kept from
+	// crgpu_command_list_begin_rendering to crgpu_command_list_end_rendering:
+	// each destination subresource was moved from [dst_state] to
+	// RESOLVE_DEST at the begin and goes back after the pass. A pass through
+	// BeginRenderPass resolves in its ending accesses, whose subresource
+	// parameters are [_resolve_regions]; one through OMSetRenderTargets (a
+	// pass that executes bundles) resolves here at the end, the source moved
+	// from [src_state] to RESOLVE_SOURCE and back.
+	struct resolve {
+		ID3D12Resource *src;
+		ID3D12Resource *dst;
+		UINT dst_subresource;
+		D3D12_RESOURCE_STATES src_state;
+		D3D12_RESOURCE_STATES dst_state;
+		DXGI_FORMAT format;
+		D3D12_RESOLVE_MODE mode;
+	} _resolves[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
+	UINT _resolve_count;
+	D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS _resolve_regions[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
 
 	// What a recording call converts the caller's array into before D3D12
 	// takes it: barriers, scissor rectangles, vertex buffer views. Each
@@ -477,6 +497,9 @@ typedef struct crgpu_image_t {
 	cr_object_head head;
 	crgpu_device_d3d12 *_device;
 	crgpu_image_desc _desc;
+	// Samples a pixel (crgpu_image_multisample_desc, card A4; 1 without one,
+	// and for a swap chain's back buffer).
+	uint32_t _sample_count = 1;
 	Microsoft::WRL::ComPtr<ID3D12Resource2> _d3d_resource;
 	D3D12_RESOURCE_DESC _d3d_resource_desc;
 
@@ -497,10 +520,12 @@ typedef struct crgpu_image_t {
 	D3D12_RESOURCE_STATES _current_state;
 	// Empty while every subresource is in _current_state, which is nearly
 	// always. Once crgpu_command_list_image_barrier_subresource has moved part of
-	// the image somewhere else, it holds the state of each (mip, layer),
-	// at index mip + layer * mip_levels, and _current_state is not read
-	// until the states agree again and this is emptied. A single state for
-	// the whole image can't describe mip N in one layout and mip N + 1 in
+	// the image somewhere else, or a mixed depth layout (card A11) has put
+	// its depth and stencil planes in different states, it holds the state
+	// of each subresource, at D3D12CalcSubresource(mip, layer, plane)
+	// (planes included since 0.7.0), and _current_state is not read until
+	// the states agree again and this is emptied. A single state for the
+	// whole image can't describe mip N in one layout and mip N + 1 in
 	// another, which is what that call exists for. On the device's
 	// _eq_allocator, given when the image is made.
 	eq::array<D3D12_RESOURCE_STATES> _subresource_states;
@@ -551,12 +576,18 @@ CR_RESULT crgpu_d3d12_check_buffer_desc(
 CD3DX12_RESOURCE_DESC crgpu_d3d12_create_resource_desc_from_buffer(
     const crgpu_buffer_desc *desc);
 // crgpu_image_create's desc checks, in its order, after its argument
-// checks; the block-format ones against the device's [features].
+// checks; the block-format ones against the device's [features], the
+// multisample ones (card A4) last, for [sample_count] against [adapter]'s
+// formats.
 CR_RESULT crgpu_d3d12_check_image_desc(
     CRGPU_FEATURES features,
-    const crgpu_image_desc *desc);
+    const crgpu___adapter_facts *adapter,
+    const crgpu_image_desc *desc,
+    uint32_t sample_count);
+// The D3D12_RESOURCE_DESC of an image of [desc] of [sample_count] samples.
 CR_RESULT crgpu_d3d12_create_resource_desc_from_image(
     const crgpu_image_desc *desc,
+    uint32_t sample_count,
     D3D12_RESOURCE_DESC *out_d3d_resource_desc);
 // The optimized clear value an image of [desc] is created with, or false if
 // it has none (it is not an attachment).
@@ -598,6 +629,10 @@ typedef struct crgpu_d3d12_root_layout {
 	uint32_t sampler_param[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
 	// CRGPU_D3D12_NO_ROOT_PARAMETER with no push constant range.
 	uint32_t push_constant_param;
+	// Card A3: set s's dynamic uniform buffers are root constant buffer
+	// views at dynamic_param[s] and the parameters after it, in increasing
+	// binding number; CRGPU_D3D12_NO_ROOT_PARAMETER for a set with none.
+	uint32_t dynamic_param[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
 } crgpu_d3d12_root_layout;
 
 typedef struct crgpu_shader_module_t {
@@ -676,6 +711,9 @@ typedef struct crgpu_descriptor_set_layout_t {
 	crgpu_d3d12_binding_slot _slots[CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET];
 	uint32_t _cbv_srv_uav_count; // CBV/SRV/UAV descriptors needed per set
 	uint32_t _sampler_count;     // sampler descriptors needed per set
+	// Its CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC bindings (card A3):
+	// root constant buffer views, no slot in a heap.
+	crgpu___dynamic_layout _dynamic;
 } crgpu_descriptor_set_layout_d3d12;
 
 typedef struct crgpu_descriptor_pool_t {
@@ -705,6 +743,9 @@ typedef struct crgpu_descriptor_set_t {
 	uint32_t _cbv_srv_uav_base; // base slot index in pool's CBV/SRV/UAV range
 	uint32_t _sampler_base;     // base slot index in pool's sampler range
 	struct crgpu_descriptor_set_t *_next; // next set in _pool's _sets list
+	// Its layout's dynamic uniform buffers and their writes (card A3): the
+	// buffer and base offset each root view is set from at a bind.
+	crgpu___dynamic_set _dynamic;
 } crgpu_descriptor_set_d3d12;
 
 typedef struct crgpu_surface_t {

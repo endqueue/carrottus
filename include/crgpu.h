@@ -737,6 +737,40 @@ enum {
 typedef uint32_t CRGPU_SHADER_FORMATS;
 
 /**
+ * @brief A set of CRGPU_RESOLVE_MODE_* values: how a multisampled depth
+ * attachment may be resolved (crgpu_rendering_resolve_desc). Card A4. Since
+ * 0.7.0.
+ * @see CRGPU_RESOLVE_MODE_Constants
+ */
+typedef uint32_t CRGPU_RESOLVE_MODES;
+
+/**
+ * @name Resolve Modes
+ * @anchor CRGPU_RESOLVE_MODE_Constants
+ *
+ * How a depth resolve makes one value of a pixel's samples. A colour
+ * resolve always averages, and takes no mode. Values are bits, so a set of
+ * them (CRGPU_ADAPTER_PROPERTIES::depth_resolve_modes) is their OR; a
+ * resolve names exactly one. Since 0.7.0.
+ */
+/** @{ */
+enum {
+	/** The value of sample 0. Vulkan: `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT`.
+	 * D3D12: none (its resolve modes have no sample zero). Metal:
+	 * `MTLMultisampleDepthResolveFilterSample0`. */
+	CRGPU_RESOLVE_MODE_SAMPLE_ZERO = 1 << 0,
+	/** The smallest of the samples. Vulkan: `VK_RESOLVE_MODE_MIN_BIT`.
+	 * D3D12: `D3D12_RESOLVE_MODE_MIN`. Metal:
+	 * `MTLMultisampleDepthResolveFilterMin`. */
+	CRGPU_RESOLVE_MODE_MIN         = 1 << 1,
+	/** The largest of the samples. Vulkan: `VK_RESOLVE_MODE_MAX_BIT`.
+	 * D3D12: `D3D12_RESOLVE_MODE_MAX`. Metal:
+	 * `MTLMultisampleDepthResolveFilterMax`. */
+	CRGPU_RESOLVE_MODE_MAX         = 1 << 2
+};
+/** @} */
+
+/**
  * @brief What an adapter is and what it can do, as the graphics API reports
  * it.
  *
@@ -830,8 +864,10 @@ typedef struct CRGPU_ADAPTER_PROPERTIES {
 	/**
 	 * What the offset of a uniform buffer range in a descriptor write
 	 * (crgpu_descriptor_buffer_info::offset, for
-	 * CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER) is a multiple of. Any other
-	 * offset is outside the graphics API's rules. A power of two.
+	 * CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER and _UNIFORM_BUFFER_DYNAMIC), and
+	 * each offset crgpu_command_list_bind_graphics_descriptor_sets_dynamic()
+	 * takes, is a multiple of. Any other offset is outside the graphics
+	 * API's rules (a dynamic one is refused). A power of two.
 	 *
 	 * Vulkan: `VkPhysicalDeviceLimits::minUniformBufferOffsetAlignment`.
 	 * D3D12: 256 (`D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT`). Metal has
@@ -948,6 +984,33 @@ typedef struct CRGPU_ADAPTER_PROPERTIES {
 	 * 2D texture array, or 3D texture array").
 	 */
 	uint32_t max_image_array_layers;
+	/**
+	 * The most CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC bindings one
+	 * descriptor set layout may have, and a pipeline's layouts together
+	 * (crgpu_descriptor_set_layout_create() and the pipeline creations
+	 * refuse more with CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS).
+	 * Card A3. Since 0.7.0.
+	 *
+	 * Vulkan: `VkPhysicalDeviceLimits::maxDescriptorSetUniformBuffersDynamic`
+	 * (per pipeline layout; at least 8). D3D12: 8, each a root constant
+	 * buffer view of two of the root signature's 64 words, beside a table
+	 * or two a set and the push constants. Metal: 8, the offsets one
+	 * buffer of 4 bytes each (setVertexBytes: and its kin).
+	 */
+	uint32_t max_dynamic_uniform_buffers;
+	/**
+	 * The ways a multisampled depth attachment may be resolved in a pass
+	 * (crgpu_rendering_resolve_desc::depth_resolve_mode), a set of
+	 * CRGPU_RESOLVE_MODE_* bits; 0 when none may. Card A4. Since 0.7.0.
+	 *
+	 * Vulkan: `VkPhysicalDeviceDepthStencilResolveProperties::supportedDepthResolveModes`
+	 * (Vulkan 1.2), the three bits it shares with these. D3D12: MIN and
+	 * MAX where `D3D12_FEATURE_DATA_D3D12_OPTIONS2::ProgrammableSamplePositionsTier`
+	 * is 2 (what `ResolveSubresourceRegion` needs for a mode other than
+	 * AVERAGE), else 0; never SAMPLE_ZERO. Metal: all three (every Metal 3
+	 * GPU has the three depth resolve filters).
+	 */
+	CRGPU_RESOLVE_MODES depth_resolve_modes;
 } CRGPU_ADAPTER_PROPERTIES;
 
 /**
@@ -1132,7 +1195,35 @@ enum {
 	 * `STORAGE_READ_WITHOUT_FORMAT`. D3D12: `UAV_TYPED_LOAD` with
 	 * STORAGE's bits. Metal: the format is in the device's
 	 * `readWriteTextureSupport` tier. */
-	CRGPU_FORMAT_CAPABILITY_STORAGE_READ             = 1 << 8
+	CRGPU_FORMAT_CAPABILITY_STORAGE_READ             = 1 << 8,
+	/** An image of 2 samples a pixel (crgpu_image_multisample_desc) as an
+	 * attachment of the kind the format has (COLOR_ATTACHMENT or
+	 * DEPTH_STENCIL_ATTACHMENT), and a pipeline of 2 samples drawing into
+	 * it. Never without one of those two bits. Vulkan: 2 in
+	 * `vkGetPhysicalDeviceImageFormatProperties`' `sampleCounts` for a 2D,
+	 * optimally tiled image of that attachment usage, and in the device's
+	 * `framebufferColorSampleCounts` (colour) or both
+	 * `framebufferDepthSampleCounts` and `framebufferStencilSampleCounts`
+	 * (a depth format, the stencil one only with stencil). D3D12:
+	 * `MULTISAMPLE_RENDERTARGET` in `FORMAT_SUPPORT1` and
+	 * `CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS)`
+	 * reporting at least one quality level for that count. Metal: the
+	 * device's `supportsTextureSampleCount:` for the count, for a format
+	 * Apple's tables give MSAA. Card A4. Since 0.7.0. */
+	CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2           = 1 << 9,
+	/** The same for 4 samples a pixel. Since 0.7.0. */
+	CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4           = 1 << 10,
+	/** The same for 8 samples a pixel. Since 0.7.0. */
+	CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8           = 1 << 11,
+	/** A multisampled colour attachment of the format may be resolved, by
+	 * averaging, into a single-sampled image of the same format in a pass
+	 * (crgpu_rendering_resolve_desc). Never without COLOR_ATTACHMENT and a
+	 * SAMPLE_COUNT bit; never for an integer format. Vulkan: a colour
+	 * attachment format that is not an integer one (`VK_RESOLVE_MODE_AVERAGE_BIT`
+	 * takes only float and normalized formats). D3D12:
+	 * `MULTISAMPLE_RESOLVE` in `FORMAT_SUPPORT1`. Metal: Apple's tables'
+	 * resolve column for the family. Card A4. Since 0.7.0. */
+	CRGPU_FORMAT_CAPABILITY_RESOLVE                  = 1 << 12
 };
 /** @} */
 
@@ -2562,8 +2653,9 @@ typedef struct CRGPU_CLEAR_VALUE {
  * memory and is never mapped (see CRGPU_MEMORY_KIND).
  */
 typedef struct crgpu_image_desc {
-	/** `type` is CR_STRUCT_TYPE_GPU_IMAGE_DESC; `next` is NULL (nothing is chained onto
-	 * this struct yet). Set by the caller. See CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_GPU_IMAGE_DESC; `next` is NULL or a
+	 * crgpu_image_multisample_desc (since 0.7.0). Set by the caller. See
+	 * CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/**
 	 * Every way the image will be used, as a bitmask.
@@ -2644,6 +2736,41 @@ typedef struct crgpu_image_desc {
 } crgpu_image_desc;
 
 /**
+ * @brief Chained onto crgpu_image_desc: the image has more than one sample
+ * a pixel, a multisampled attachment (card A4). Since 0.7.0.
+ *
+ * Without it an image has one sample a pixel, as before 0.7.0. Taken by
+ * crgpu_image_create(), crgpu_image_create_placed() and
+ * crgpu_heap_get_image_placement_requirements() alike. These rules hold on
+ * every backend for an image of more than one sample:
+ *
+ * - It is CRGPU_IMAGE_TYPE_2D, of one mip level and one array layer, and not
+ *   cube capable.
+ * - Its usage is CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT or
+ *   CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, with
+ *   CRGPU_IMAGE_USAGE_TRANSIENT_ATTACHMENT or without it, and nothing else:
+ *   it is drawn into and resolved, never sampled, written by a shader or
+ *   copied (sampled multisample images are a later addition).
+ * - Its format has the count's CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_* bit on
+ *   the device's adapter.
+ * - Its views are CRGPU_IMAGE_VIEW_TYPE_2D (crgpu_image_view_create()).
+ *
+ * A sample count of 1 is an ordinary image, as with no struct chained.
+ *
+ * Maps to `VkImageCreateInfo::samples` (Vulkan), `D3D12_RESOURCE_DESC::SampleDesc`
+ * with the count and quality 0 (D3D12), and a texture of
+ * `MTLTextureType2DMultisample` with its `sampleCount` (Metal).
+ */
+typedef struct crgpu_image_multisample_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC; `next` is the
+	 * rest of crgpu_image_desc's chain. Set by the caller. See
+	 * CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** Samples a pixel: 1, 2, 4 or 8. */
+	uint32_t sample_count;
+} crgpu_image_multisample_desc;
+
+/**
  * @brief Allocates a GPU image (texture).
  *
  * The image's contents are undefined until written or cleared, on every
@@ -2670,7 +2797,11 @@ typedef struct crgpu_image_desc {
  * @retval CR_RESULT_NULL_DESC `desc` is NULL.
  * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
  *         CR_STRUCT_TYPE_GPU_IMAGE_DESC.
- * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct in `desc->base.next`'s
+ *         chain is not a crgpu_image_multisample_desc (any struct at all
+ *         before 0.7.0).
+ * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN The chain holds two
+ *         crgpu_image_multisample_desc. Since 0.7.0.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_image` is NULL.
  * @retval CR_RESULT_DESC_INVALID_PARAMETERS `desc->width`, `height`, `depth`,
  *         `array_layers` or `mip_levels` is 0; or, checked after the usage
@@ -2706,6 +2837,22 @@ typedef struct crgpu_image_desc {
  * CRGPU_FORMAT_UNKNOWN check, for a BC or ASTC format only, in this order:
  * the feature, the usage, the type, whole blocks; each before the graphics
  * API sees the format.
+ *
+ * With a crgpu_image_multisample_desc chained (card A4, since 0.7.0), after
+ * the block-format checks and before CR_RESULT_GPU_IMAGE_TOO_LARGE, in this
+ * order (all but the first only for a count above 1):
+ * CR_RESULT_GPU_INVALID_SAMPLE_COUNT; CR_RESULT_GPU_INVALID_IMAGE_TYPE
+ * (`desc->type` not CRGPU_IMAGE_TYPE_2D); CR_RESULT_GPU_INVALID_IMAGE_USAGE
+ * (a usage but CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT,
+ * CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT and
+ * CRGPU_IMAGE_USAGE_TRANSIENT_ATTACHMENT); CR_RESULT_DESC_INVALID_PARAMETERS
+ * (`desc->mip_levels` or `desc->array_layers` not 1, or
+ * `desc->cube_capable` set); CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED.
+ * @retval CR_RESULT_GPU_INVALID_SAMPLE_COUNT The chained `sample_count` is
+ *         not 1, 2, 4 or 8. Since 0.7.0.
+ * @retval CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED `desc->format` lacks the
+ *         count's CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_* bit on the
+ *         device's adapter. Since 0.7.0.
  * @retval CR_RESULT_GPU_IMAGE_TOO_LARGE A dimension or the layer count is
  *         past the device's adapter's limit for the image's type
  *         (CRGPU_ADAPTER_PROPERTIES): for CRGPU_IMAGE_TYPE_1D, `width`
@@ -2923,7 +3070,12 @@ typedef struct crgpu_image_view_desc {
  *         and the image was not created with
  *         crgpu_image_desc::cube_capable, or it is
  *         CRGPU_IMAGE_VIEW_TYPE_CUBE_ARRAY on a device created without
- *         CRGPU_FEATURE_CUBE_ARRAY_VIEWS.
+ *         CRGPU_FEATURE_CUBE_ARRAY_VIEWS; or, checked after those, the
+ *         image has more than one sample a pixel
+ *         (crgpu_image_multisample_desc) and `desc->type` is not
+ *         CRGPU_IMAGE_VIEW_TYPE_2D (since 0.7.0). Maps to a
+ *         `TEXTURE2DMS` render target or depth-stencil view (D3D12) and a
+ *         texture view of `MTLTextureType2DMultisample` (Metal).
  * @retval CR_RESULT_GPU_BUFFER_OR_IMAGE_VIEW_RANGE_OUT_OF_SCOPE `desc->type`
  *         is CRGPU_IMAGE_VIEW_TYPE_CUBE and the range is not layers 0 to
  *         5, or it is CRGPU_IMAGE_VIEW_TYPE_CUBE_ARRAY and
@@ -3169,8 +3321,11 @@ typedef struct crgpu_placement_requirements {
  *         CR_STRUCT_TYPE_GPU_BUFFER_DESC; or, checked after
  *         `out_requirements` is found not NULL, `out_requirements->base.type`
  *         is not CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS.
- * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL;
- *         or, checked after `out_requirements->base.type`,
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct in `desc->base.next`'s
+ *         chain is not a crgpu_image_multisample_desc (any struct at all
+ *         before 0.7.0), or it holds two
+ *         (CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN); or, checked after
+ *         `out_requirements->base.type`,
  *         `out_requirements->base.next` is not NULL.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_requirements` is NULL.
  * @retval CR_RESULT_GPU_ZERO_BUFFER_SIZE `desc->size` is 0.
@@ -3358,6 +3513,48 @@ enum {
 	CRGPU_IMAGE_LAYOUT_TRANSFER_DST                     = 6,
 	/** Ready to present: what a swap chain image is handed back in. */
 	CRGPU_IMAGE_LAYOUT_PRESENT_SRC                      = 7,
+	/**
+	 * The depth/stencil attachment read and never written: tested against
+	 * as a pass's read-only depth attachment
+	 * (crgpu_rendering_depth_read_only_desc) and sampled by shaders, at
+	 * once. Every aspect the image's format has is read-only: depth alone
+	 * for a depth format, depth and stencil for a depth and stencil
+	 * format. Only for an image created with
+	 * CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT; sampling it needs
+	 * CRGPU_IMAGE_USAGE_SAMPLED too, and a descriptor write of a view of it
+	 * names this layout (crgpu_descriptor_image_info::image_layout).
+	 *
+	 * Maps to: VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL (Vulkan);
+	 * D3D12_RESOURCE_STATE_DEPTH_READ with PIXEL_SHADER_RESOURCE and
+	 * NON_PIXEL_SHADER_RESOURCE (D3D12); nothing on Metal, which has no
+	 * layouts. Since 0.7.0 (card A11).
+	 */
+	CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY          = 8,
+	/**
+	 * A depth and stencil image's depth read-only (tested against and
+	 * sampled, as #CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY) while its
+	 * stencil is tested and written as an attachment. Only for an image of
+	 * a format with both aspects, created with
+	 * CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT.
+	 *
+	 * Maps to: VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
+	 * (Vulkan); the depth plane in DEPTH_READ with the two shader-resource
+	 * states and the stencil plane in DEPTH_WRITE (D3D12); nothing on
+	 * Metal. Since 0.7.0 (card A11).
+	 */
+	CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT = 9,
+	/**
+	 * The reverse: depth tested and written as an attachment, stencil
+	 * read-only (tested against and sampled through a stencil view). Only
+	 * for an image of a format with both aspects, created with
+	 * CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT.
+	 *
+	 * Maps to: VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL
+	 * (Vulkan); the depth plane in DEPTH_WRITE and the stencil plane in
+	 * DEPTH_READ with the two shader-resource states (D3D12); nothing on
+	 * Metal. Since 0.7.0 (card A11).
+	 */
+	CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY = 10,
 };
 
 // ============================================================================
@@ -3467,7 +3664,21 @@ enum {
 	/** Written by crgpu_command_list_write_acceleration_structure_compacted_sizes()
 	 * (CRGPU_EXT_RAY_QUERY). D3D12 `UNORDERED_ACCESS`; Vulkan a transfer
 	 * write. */
-	CRGPU_RESOURCE_STATE_ACCELERATION_STRUCTURE_SIZE_DEST
+	CRGPU_RESOURCE_STATE_ACCELERATION_STRUCTURE_SIZE_DEST,
+	/**
+	 * The depth/stencil attachment read and never written: tested against
+	 * in a read-only pass and sampled by shaders at once, as
+	 * CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY. An image's state only:
+	 * what a buffer barrier naming it does is undefined. The two mixed layouts
+	 * (CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT and its
+	 * reverse) have no state here: this call moves every aspect of an
+	 * image together, so they are reached through
+	 * crgpu_command_list_image_barrier() alone. Vulkan
+	 * `DEPTH_STENCIL_READ_ONLY_OPTIMAL`, read at the fragment tests and by
+	 * shaders; D3D12 `DEPTH_READ` with `PIXEL_SHADER_RESOURCE` and
+	 * `NON_PIXEL_SHADER_RESOURCE`. Since 0.7.0 (card A11).
+	 */
+	CRGPU_RESOURCE_STATE_DEPTH_READ = 14
 };
 
 /**
@@ -4125,6 +4336,36 @@ enum {
 	 * CRGPU_FEATURE_RAY_QUERY is refused with
 	 * CR_RESULT_GPU_EXT_RAY_QUERY_NOT_SUPPORTED (card S23). */
 	CRGPU_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE = 6,
+
+	/**
+	 * A uniform buffer read at a byte offset given when its set is bound
+	 * (card A3), so one buffer holds every draw's data and each draw is
+	 * pointed at its part. Written as a UNIFORM_BUFFER is, its
+	 * crgpu_descriptor_buffer_info naming the buffer, a base offset and the
+	 * range a draw reads (never 0); each bind adds its offset to the base.
+	 * A shader declares it as a uniform buffer. Carrottus GPU keeps no ring
+	 * and hands out no offsets: which part of the buffer a draw reads, and
+	 * when a part may be written again, are the caller's.
+	 *
+	 * - A binding of this type has a `count` of 1 (D3D12's root views are
+	 *   not arrays); a layout holds at most
+	 *   CRGPU_ADAPTER_PROPERTIES::max_dynamic_uniform_buffers of them, and so
+	 *   do a pipeline's layouts together.
+	 * - A set with one is bound only by
+	 *   crgpu_command_list_bind_graphics_descriptor_sets_dynamic() or
+	 *   crgpu_command_list_bind_compute_descriptor_sets_dynamic(); the
+	 *   calls without offsets record nothing for it.
+	 *
+	 * Vulkan: `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC`. D3D12: a root
+	 * constant buffer view (`b<binding>`, space `<set>`), outside the set's
+	 * tables, set to the buffer's address plus both offsets at each bind;
+	 * it takes no descriptor in a heap. Metal: the set's argument buffer
+	 * member, as a uniform buffer's, and the offsets in a buffer of their
+	 * own at index 25 (SPIRV-Cross's dynamic buffers: a module reading one
+	 * is made with `METAL_DYNAMIC_UNIFORMS`, cmake/cr_shaders.cmake). A
+	 * pool counts it as a descriptor, as every type but SAMPLER. Since 0.7.0.
+	 */
+	CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC = 7,
 };
 
 /**
@@ -4254,8 +4495,14 @@ typedef struct crgpu_descriptor_set_layout_desc {
  *         (every backend).
  * @retval CR_RESULT_GPU_EXT_RAY_QUERY_NOT_SUPPORTED A binding's
  *         `descriptor_type` is CRGPU_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE
- *         and the device wasn't created with CRGPU_FEATURE_RAY_QUERY. The
- *         bindings are checked in order, each for both.
+ *         and the device wasn't created with CRGPU_FEATURE_RAY_QUERY.
+ * @retval CR_RESULT_GPU_DYNAMIC_UNIFORM_BUFFER_ARRAY A binding's
+ *         `descriptor_type` is CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+ *         and its `count` is not 1. The bindings are checked in order, each
+ *         for the three results above. Since 0.7.0.
+ * @retval CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS More bindings are
+ *         CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC than the adapter's
+ *         CRGPU_ADAPTER_PROPERTIES::max_dynamic_uniform_buffers. Since 0.7.0.
  * @retval CR_RESULT_API_SPECIFIC_FAILURE The native API failed to create the
  *         object (Vulkan and Metal only).
  *
@@ -4688,6 +4935,15 @@ typedef struct crgpu_write_descriptor_set {
  * `acceleration_structures` or an element of it that is NULL (or, in a
  * Debug build, destroyed) or not a top level.
  *
+ * Nor if a CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC write (card A3,
+ * since 0.7.0) has a `descriptor_count` other than 1, a NULL `buffer_info`
+ * or buffer, a `range` of 0, an `offset` not a multiple of
+ * CRGPU_ADAPTER_PROPERTIES::uniform_buffer_offset_alignment, or an `offset`
+ * plus `range` past the buffer's end. The range is the caller's to keep
+ * within what the API reads of one uniform buffer (Vulkan's
+ * `maxUniformBufferRange`; D3D12's and HLSL's 64 KiB a constant buffer),
+ * which no property reports yet: unchecked, as for UNIFORM_BUFFER.
+ *
  * @param[in] device      Device that owns the sets.
  * @param[in] writes      Array of write operations.
  * @param[in] write_count Number of elements in `writes`.
@@ -4707,6 +4963,10 @@ void crgpu_device_update_descriptor_sets(
  * Maps to vkCmdBindDescriptorSets. Call after binding the pipeline and before
  * the draw.
  *
+ * A set with a CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC binding is
+ * bound only by crgpu_command_list_bind_graphics_descriptor_sets_dynamic(),
+ * which takes its offsets: given one here, the call records nothing.
+ *
  * @param[in] cmd       Command list being recorded.
  * @param[in] pipeline  Graphics pipeline whose layout defines the set slots.
  * @param[in] first_set Set index of the first element of `sets` (usually 0).
@@ -4723,6 +4983,9 @@ void crgpu_command_list_bind_graphics_descriptor_sets(
 /**
  * @brief Compute-pipeline variant of crgpu_command_list_bind_graphics_descriptor_sets().
  *
+ * A set with a CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC binding records
+ * nothing here, as there: crgpu_command_list_bind_compute_descriptor_sets_dynamic().
+ *
  * @param[in] cmd       Command list being recorded.
  * @param[in] pipeline  Compute pipeline whose layout defines the set slots.
  * @param[in] first_set Set index of the first element of `sets` (usually 0).
@@ -4735,6 +4998,106 @@ void crgpu_command_list_bind_compute_descriptor_sets(
     uint32_t first_set,
     const crgpu_descriptor_set *sets,
     uint32_t set_count);
+
+/**
+ * @brief Binds descriptor sets for subsequent draws with a graphics
+ * pipeline, with an offset for each CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+ * binding they have (card A3). Since 0.7.0.
+ *
+ * As crgpu_command_list_bind_graphics_descriptor_sets(), and each dynamic
+ * binding reads its buffer at the base offset its write gave plus its
+ * offset here, for the draws recorded until its set is bound again.
+ * `dynamic_offsets` holds one offset for each dynamic binding of `sets`, in
+ * set order and, within a set, in increasing binding number, whatever
+ * order its layout listed them in (Vulkan's order). Sets with none take
+ * none, and a call whose sets have none takes a count of 0. Carrottus GPU
+ * reads the offsets during the call and keeps nothing of the array.
+ *
+ * Vulkan: vkCmdBindDescriptorSets with the offsets. D3D12: the tables as
+ * without offsets, and SetGraphicsRootConstantBufferView for each dynamic
+ * binding. Metal: the argument buffers as without offsets, and the
+ * pipeline's offsets, all of its sets' kept on the command list, by
+ * setVertexBytes: and setFragmentBytes: (setMeshBytes: for a mesh
+ * pipeline) at buffer index 25, to every stage the pipeline has.
+ *
+ * A refusal records nothing; the checks run in the order of the results below.
+ *
+ * @param[in] cmd                  Command list being recorded.
+ * @param[in] pipeline             Graphics pipeline whose layout defines the
+ *                                 set slots.
+ * @param[in] first_set            Set index of the first element of `sets`.
+ * @param[in] sets                 Descriptor sets to bind, `set_count` of
+ *                                 them, none NULL.
+ * @param[in] set_count            1 to CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS
+ *                                 minus `first_set`.
+ * @param[in] dynamic_offsets      The offsets, in bytes, each a multiple of
+ *                                 CRGPU_ADAPTER_PROPERTIES::uniform_buffer_offset_alignment.
+ *                                 Borrowed for the call. NULL only with a
+ *                                 count of 0.
+ * @param[in] dynamic_offset_count The number of dynamic bindings `sets`
+ *                                 have together.
+ *
+ * @retval CR_SUCCESS The sets were bound.
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST `cmd` is NULL (or, in a Debug
+ *         build, destroyed).
+ * @retval CR_RESULT_GPU_INVALID_GRAPHICS_PIPELINE `pipeline` is NULL (or
+ *         destroyed).
+ * @retval CR_RESULT_GPU_INVALID_DESCRIPTOR_SET `sets` is NULL; or, checked
+ *         after the next two results, an element of `sets` is NULL (or
+ *         destroyed).
+ * @retval CR_RESULT_ZERO_SIZE `set_count` is 0.
+ * @retval CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_SET_LAYOUTS `first_set` plus
+ *         `set_count` is above CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS.
+ * @retval CR_RESULT_GPU_DYNAMIC_OFFSET_COUNT `dynamic_offset_count` is not
+ *         the number of dynamic bindings `sets` have, or `dynamic_offsets`
+ *         is NULL and the count above 0.
+ * @retval CR_RESULT_GPU_DYNAMIC_OFFSET_ALIGNMENT An offset is not a multiple
+ *         of `uniform_buffer_offset_alignment`. The offsets are checked in
+ *         order, each for this and the next.
+ * @retval CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE A binding's base offset plus
+ *         its range plus its offset runs past its buffer's end, or the
+ *         binding has not been written.
+ */
+CR_RESULT crgpu_command_list_bind_graphics_descriptor_sets_dynamic(
+    crgpu_command_list cmd,
+    crgpu_graphics_pipeline pipeline,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count);
+
+/**
+ * @brief Compute-pipeline variant of
+ * crgpu_command_list_bind_graphics_descriptor_sets_dynamic(), for
+ * subsequent dispatches (card A3). Since 0.7.0.
+ *
+ * The same offsets, order and checks, `pipeline` refused with
+ * CR_RESULT_GPU_INVALID_COMPUTE_PIPELINE. D3D12:
+ * SetComputeRootConstantBufferView. Metal: setBytes: on the compute
+ * encoder at buffer index 25.
+ *
+ * @param[in] cmd                  Command list being recorded.
+ * @param[in] pipeline             Compute pipeline whose layout defines the
+ *                                 set slots.
+ * @param[in] first_set            Set index of the first element of `sets`.
+ * @param[in] sets                 Descriptor sets to bind.
+ * @param[in] set_count            Number of elements in `sets`.
+ * @param[in] dynamic_offsets      The offsets, as for graphics.
+ * @param[in] dynamic_offset_count The number of dynamic bindings `sets`
+ *                                 have together.
+ *
+ * @return The results of crgpu_command_list_bind_graphics_descriptor_sets_dynamic(),
+ *         in its order.
+ */
+CR_RESULT crgpu_command_list_bind_compute_descriptor_sets_dynamic(
+    crgpu_command_list cmd,
+    crgpu_compute_pipeline pipeline,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count);
 
 // ============================================================================
 //  Bindless / Descriptor Indexing
@@ -5184,7 +5547,8 @@ typedef struct crgpu_blend_attachment_desc {
  * - **Vulkan (SPIR-V):** DescriptorSet @c s, Binding @c b. The push
  *   constants are the module's push constant block.
  * - **D3D12 (DXIL):** register @c b of space @c s, of the class its
- *   descriptor type takes: a uniform buffer `b<b>`; a sampled image `t<b>`;
+ *   descriptor type takes: a uniform buffer `b<b>` (a dynamic one too,
+ *   as a root view); a sampled image `t<b>`;
  *   a storage buffer or storage image `u<b>` (never an SRV, even read
  *   only); a sampler `s<b>`; a combined image sampler both `t<b>` and
  *   `s<b>` (and, with CRGPU_EXT_RAY_QUERY, an acceleration structure
@@ -5196,8 +5560,11 @@ typedef struct crgpu_blend_attachment_desc {
  *   @c [[id(b)]], an array of @c n at @c b to @c b + @c n - 1, and a
  *   combined image sampler's sampler at @c [[id(1024 + b)]] (so no binding
  *   of such a set reaches 1024). The push constants are a constant buffer
- *   at buffer index 30. A vertex buffer binding @c v is at buffer index
- *   @c v, so vertex bindings stay below 26.
+ *   at buffer index 30. A pipeline's dynamic uniform buffers' offsets are
+ *   a buffer of uint at buffer index 25, one a binding in set then binding
+ *   order (card A3; cmake/cr_shaders.cmake's METAL_DYNAMIC_UNIFORMS). A
+ *   vertex buffer binding @c v is at buffer index @c v, so vertex
+ *   bindings stay below 25.
  *
  * A compiler writes the first two from per-resource bindings (in Slang,
  * `[[vk::binding(b, s)]]` with `register(<class><b>, space<s>)`); SPIR-V
@@ -5327,8 +5694,10 @@ void crgpu_shader_module_destroy(crgpu_shader_module shader_module);
  * field to indicate how many entries are valid.
  */
 typedef struct crgpu_graphics_pipeline_desc {
-	/** `type` is CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC; `next` is NULL (nothing is chained onto
-	 * this struct yet). Set by the caller. See CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC; `next` is NULL
+	 * or a chain of a crgpu_graphics_pipeline_stencil_desc and a
+	 * crgpu_graphics_pipeline_multisample_desc, each at most once (since
+	 * 0.7.0). Set by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 
 	/** @brief A name for diagnostics, or NULL. Copied, in every build; see
@@ -5500,6 +5869,13 @@ typedef struct crgpu_graphics_pipeline_desc {
 	 */
 	bool depth_bounds_test_enable;
 
+	/*
+	 * The stencil test has no field here: a
+	 * crgpu_graphics_pipeline_stencil_desc chained onto #base turns it on
+	 * and holds its state (since 0.7.0, card A5). Without one the pipeline
+	 * neither tests nor writes stencil.
+	 */
+
 	// -----------------------------------------------------------------------
 	// Blend state
 	// -----------------------------------------------------------------------
@@ -5582,6 +5958,133 @@ typedef struct crgpu_graphics_pipeline_desc {
 } crgpu_graphics_pipeline_desc;
 
 /**
+ * @brief What the stencil test does to a stencil value. Since 0.7.0
+ * (card A5).
+ *
+ * D3D12_STENCIL_OP's numbering; Vulkan's VkStencilOp and Metal's
+ * MTLStencilOperation are one less. 0 is no operation and is refused.
+ */
+typedef uint32_t CRGPU_STENCIL_OP;
+enum {
+	CRGPU_STENCIL_OP_KEEP                = 1, /**< Keep the value */
+	CRGPU_STENCIL_OP_ZERO                = 2, /**< Write 0 */
+	CRGPU_STENCIL_OP_REPLACE             = 3, /**< Write the reference (crgpu_command_list_set_stencil_reference()) */
+	CRGPU_STENCIL_OP_INCREMENT_AND_CLAMP = 4, /**< Add 1, staying at 255 */
+	CRGPU_STENCIL_OP_DECREMENT_AND_CLAMP = 5, /**< Subtract 1, staying at 0 */
+	CRGPU_STENCIL_OP_INVERT              = 6, /**< Invert every bit */
+	CRGPU_STENCIL_OP_INCREMENT_AND_WRAP  = 7, /**< Add 1, 255 wrapping to 0 */
+	CRGPU_STENCIL_OP_DECREMENT_AND_WRAP  = 8  /**< Subtract 1, 0 wrapping to 255 */
+};
+
+/**
+ * @brief The stencil test of one face: how it compares, and what it writes
+ * in each outcome. Since 0.7.0 (card A5).
+ *
+ * The test compares the reference and the stored value, each ANDed with
+ * crgpu_graphics_pipeline_stencil_desc::read_mask: it passes when
+ * `reference compare_op stored`. What an operation writes is ANDed with
+ * the write mask.
+ */
+/* Frozen: held by value in crgpu_graphics_pipeline_stencil_desc. It never changes; a new need gets a new type. */
+typedef struct crgpu_stencil_face_desc {
+	/** Written when the stencil test fails. */
+	CRGPU_STENCIL_OP fail_op;
+	/** Written when the stencil test and the depth test both pass (or the
+	 * stencil test passes and no depth test runs). */
+	CRGPU_STENCIL_OP pass_op;
+	/** Written when the stencil test passes and the depth test fails. */
+	CRGPU_STENCIL_OP depth_fail_op;
+	/** The stencil test's comparison. @see CRGPU_COMPARE_OP */
+	CRGPU_COMPARE_OP compare_op;
+} crgpu_stencil_face_desc;
+
+/**
+ * @brief Chained onto crgpu_graphics_pipeline_desc: the pipeline tests and
+ * writes stencil (card A5). Since 0.7.0.
+ *
+ * Its presence turns the stencil test on; without it the pipeline neither
+ * tests nor writes stencil. The pipeline's depth_format has a stencil
+ * aspect (CRGPU_FORMAT_D24_UNORM_S8_UINT, CRGPU_FORMAT_D32_FLOAT_S8X24_UINT;
+ * which one an adapter renders to is
+ * CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT,
+ * crgpu_adapter_get_format_capabilities()).
+ *
+ * The faces differ in their operations and comparison; the masks and the
+ * reference are one for both, on every backend: D3D12 has one read mask,
+ * one write mask and one reference for both faces (per-face masks only in
+ * `D3D12_DEPTH_STENCIL_DESC2`, which not every D3D12 device takes), while
+ * Vulkan and Metal have them per face and are given the same value for
+ * each. The reference is set per draw by
+ * crgpu_command_list_set_stencil_reference().
+ *
+ * A face is front or back by crgpu_graphics_pipeline_desc::front_face_ccw;
+ * a culled face draws nothing and runs no test.
+ *
+ * Maps to: `VkPipelineDepthStencilStateCreateInfo::stencilTestEnable`,
+ * `front` and `back` (`compareMask` and `writeMask` from the masks), with
+ * `VK_DYNAMIC_STATE_STENCIL_REFERENCE` (Vulkan); `StencilEnable`,
+ * `StencilReadMask`, `StencilWriteMask`, `FrontFace` and `BackFace` of the
+ * pipeline's `D3D12_DEPTH_STENCIL_DESC1` (D3D12); the pipeline's
+ * `MTLDepthStencilDescriptor` with a `frontFaceStencil` and
+ * `backFaceStencil` (Metal).
+ */
+typedef struct crgpu_graphics_pipeline_stencil_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_STENCIL_DESC; `next`
+	 * is the rest of crgpu_graphics_pipeline_desc's chain. Set by the
+	 * caller. See CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** The test for front faces (and for points and lines). */
+	crgpu_stencil_face_desc front;
+	/** The test for back faces. */
+	crgpu_stencil_face_desc back;
+	/** The bits the test compares, of the reference and the stored value,
+	 * for both faces. */
+	uint8_t read_mask;
+	/** The bits an operation may write, for both faces. 0 writes nothing. */
+	uint8_t write_mask;
+} crgpu_graphics_pipeline_stencil_desc;
+
+/**
+ * @brief Chained onto crgpu_graphics_pipeline_desc: the pipeline draws with
+ * more than one sample a pixel, and may turn alpha into coverage (card A4).
+ * Since 0.7.0.
+ *
+ * Without it the pipeline draws with one sample a pixel and no alpha to
+ * coverage, as before 0.7.0. These rules hold on every backend:
+ *
+ * - The pipeline's sample count is the count of every attachment of the
+ *   pass it draws in (crgpu_image_multisample_desc; 1 for an image with
+ *   none). A draw with a pipeline of another count draws something
+ *   undefined: Carrottus GPU doesn't check it at the bind (a `void` call,
+ *   with no message callback yet, card S2), and Vulkan's validation layer
+ *   reports it.
+ * - Each colour attachment format and the depth format
+ *   (CRGPU_FORMAT_UNKNOWN aside) has the count's
+ *   CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_* bit on the device's adapter,
+ *   for a count above 1.
+ * - With crgpu_graphics_pipeline_multisample_desc::alpha_to_coverage, a fragment covers a share of its pixel's
+ *   samples set by its first colour output's alpha (0 none, 1 all); which
+ *   samples, and how a share between them rounds, is the device's.
+ *
+ * Maps to `VkPipelineMultisampleStateCreateInfo::rasterizationSamples` and
+ * `alphaToCoverageEnable` (Vulkan); `D3D12_GRAPHICS_PIPELINE_STATE_DESC::SampleDesc`
+ * (quality 0) and `BlendState.AlphaToCoverageEnable` (D3D12);
+ * `MTLRenderPipelineDescriptor.rasterSampleCount` and
+ * `alphaToCoverageEnabled` (Metal).
+ */
+typedef struct crgpu_graphics_pipeline_multisample_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_MULTISAMPLE_DESC;
+	 * `next` is the rest of crgpu_graphics_pipeline_desc's chain. Set by
+	 * the caller. See CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** Samples a pixel: 1, 2, 4 or 8. */
+	uint32_t sample_count;
+	/** Whether the first colour output's alpha sets the fragment's sample
+	 * coverage. */
+	bool alpha_to_coverage;
+} crgpu_graphics_pipeline_multisample_desc;
+
+/**
  * @brief Creates a graphics pipeline.
  *
  * One rule links the stages on every backend, whatever the graphics API
@@ -5603,7 +6106,12 @@ typedef struct crgpu_graphics_pipeline_desc {
  * @retval CR_RESULT_NULL_DESC `desc` is NULL.
  * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
  *         CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC.
- * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct in `desc->base.next`'s
+ *         chain is neither a crgpu_graphics_pipeline_stencil_desc nor a
+ *         crgpu_graphics_pipeline_multisample_desc (any struct at all
+ *         before 0.7.0).
+ * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN The chain holds two of
+ *         either. Since 0.7.0.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_pipeline` is NULL.
  * @retval CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED
  *         `desc->fragment_module` is NULL, or both `desc->vertex_module` and
@@ -5630,6 +6138,11 @@ typedef struct crgpu_graphics_pipeline_desc {
  *         the format of one of the first `desc->color_attachment_count`
  *         attachments with blend_enable lacks CRGPU_FORMAT_CAPABILITY_BLEND
  *         on the device's adapter, attachments in index order. Since 0.4.0.
+ *         Or, since 0.7.0, a crgpu_graphics_pipeline_stencil_desc is
+ *         chained and `desc->depth_format` has no stencil aspect
+ *         (CRGPU_FORMAT_UNKNOWN included): checked after
+ *         CR_RESULT_GPU_FEATURE_NOT_SUPPORTED below and before
+ *         CR_RESULT_GPU_INVALID_STENCIL_OP.
  * @retval CR_RESULT_GPU_DEPTH_BIAS_CLAMP_NOT_SUPPORTED
  *         `desc->depth_bias_clamp` is not 0 and the device wasn't created
  *         with CRGPU_FEATURE_DEPTH_BIAS_CLAMP.
@@ -5645,6 +6158,27 @@ typedef struct crgpu_graphics_pipeline_desc {
  * @retval CR_RESULT_GPU_FEATURE_NOT_SUPPORTED Such an attachment names an
  *         SRC1 factor and the device wasn't created with
  *         CRGPU_FEATURE_DUAL_SOURCE_BLEND. Since 0.4.0.
+ * @retval CR_RESULT_GPU_INVALID_STENCIL_OP An operation of the stencil
+ *         state is no CRGPU_STENCIL_OP: the front face's then the back's,
+ *         each in fail_op, pass_op, depth_fail_op order, its compare_op
+ *         checked after its operations. Since 0.7.0.
+ * @retval CR_RESULT_GPU_INVALID_COMPARE_OP A face's compare_op is no
+ *         CRGPU_COMPARE_OP, in the order above. Since 0.7.0.
+ * @retval CR_RESULT_GPU_INVALID_SAMPLE_COUNT A
+ *         crgpu_graphics_pipeline_multisample_desc is chained and its
+ *         `sample_count` is not 1, 2, 4 or 8. Checked after the stencil
+ *         state. Since 0.7.0 (card A4).
+ * @retval CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED Its `sample_count` is
+ *         above 1 and one of the first `desc->color_attachment_count`
+ *         colour attachment formats, in index order, then
+ *         `desc->depth_format` (unless CRGPU_FORMAT_UNKNOWN), lacks the
+ *         count's CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_* bit on the
+ *         device's adapter. Since 0.7.0 (card A4).
+ * @retval CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS The first
+ *         `desc->descriptor_set_layout_count` layouts have more
+ *         CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC bindings together
+ *         than CRGPU_ADAPTER_PROPERTIES::max_dynamic_uniform_buffers.
+ *         Since 0.7.0 (card A3).
  * @retval CR_RESULT_GPU_SHADER_LAYOUT_MISMATCH On Metal, a module's
  *         argument buffer for a set it reads isn't that set's layout
  *         (crgpu_shader_module_desc, "Every binding of a set"): a binding
@@ -6200,6 +6734,41 @@ void crgpu_command_list_set_depth_bounds(
     float max_depth_bounds);
 
 #endif // CRGPU_EXT_DEPTH_BOUNDS_TEST
+
+/**
+ * @brief Sets the stencil reference the stencil test compares with and
+ * CRGPU_STENCIL_OP_REPLACE writes, for both faces, for subsequent draws.
+ * Since 0.7.0 (card A5).
+ *
+ * Three rules hold on every backend, whatever the graphics API underneath
+ * keeps:
+ *
+ * - Call inside a rendering pass, after
+ *   crgpu_command_list_bind_graphics_pipeline() of a pipeline created with a
+ *   crgpu_graphics_pipeline_stencil_desc, and before the draws that test
+ *   against it. A pipeline bind leaves the reference undefined until this
+ *   is called again; a draw with such a pipeline and no reference set
+ *   since its bind compares with an undefined value.
+ * - A draw with a pipeline created without stencil state runs no stencil
+ *   test, whatever reference was set.
+ * - A bundle (CRGPU_EXT_BUNDLES) neither sets nor inherits it: what a
+ *   bundle's draw with stencil state compares with is undefined (D3D12's
+ *   bundles inherit the executing list's reference, Vulkan's secondary
+ *   command buffers inherit none).
+ *
+ * Records nothing for a NULL or destroyed `cmd`. The reference is a
+ * `uint8_t`: every stencil format Carrottus GPU has is 8 bits.
+ *
+ * Maps to: vkCmdSetStencilReference with VK_STENCIL_FACE_FRONT_AND_BACK
+ * (Vulkan), ID3D12GraphicsCommandList::OMSetStencilRef (D3D12),
+ * -[MTLRenderCommandEncoder setStencilReferenceValue:] (Metal).
+ *
+ * @param[in] cmd       Command list being recorded.
+ * @param[in] reference The reference, 0 to 255.
+ */
+void crgpu_command_list_set_stencil_reference(
+    crgpu_command_list cmd,
+    uint8_t reference);
 
 // ============================================================================
 //  Ray queries: acceleration structures
@@ -7152,6 +7721,11 @@ typedef struct crgpu_compute_pipeline_desc {
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_pipeline` is NULL.
  * @retval CR_RESULT_GPU_INVALID_COMPUTE_MODULE `desc->compute_module` is
  *         NULL.
+ * @retval CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS The first
+ *         `desc->descriptor_set_layout_count` layouts have more
+ *         CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC bindings together
+ *         than CRGPU_ADAPTER_PROPERTIES::max_dynamic_uniform_buffers.
+ *         Since 0.7.0 (card A3).
  * @retval CR_RESULT_GPU_SHADER_LAYOUT_MISMATCH On Metal, the module's
  *         argument buffer for a set it reads isn't that set's layout
  *         (crgpu_shader_module_desc, "Every binding of a set"): a binding
@@ -7831,8 +8405,10 @@ typedef struct crgpu_depth_attachment_desc {
  * not supported: there is no `VkRenderPass` / `VkFramebuffer` path.
  */
 typedef struct crgpu_rendering_begin_desc {
-	/** `type` is CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC; `next` is NULL (nothing is chained onto
-	 * this struct yet). Set by the caller. See CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC; `next` is NULL
+	 * or a chain of a crgpu_rendering_depth_read_only_desc and a
+	 * crgpu_rendering_resolve_desc, each at most once (since 0.7.0). Set
+	 * by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/** The color attachments. Only the first #color_attachment_count are read. */
 	crgpu_color_attachment_desc color_attachments[CRGPU_MAX_COLOR_ATTACHMENTS];
@@ -7925,14 +8501,144 @@ typedef struct crgpu_rendering_begin_desc {
 } crgpu_rendering_begin_desc;
 
 /**
+ * @brief Chained onto crgpu_rendering_begin_desc: the pass's depth/stencil
+ * attachment is read-only, in depth, stencil or both, so a shader may
+ * sample what the pass tests against (card A11). Since 0.7.0.
+ *
+ * Without it the depth/stencil attachment is tested and written, in
+ * CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, as before 0.7.0.
+ * With it, these rules hold on every backend:
+ *
+ * - The attachment's image is in `depth_attachment_layout` when the pass
+ *   begins (the caller's barrier), and stays in it for the pass.
+ * - A read-only aspect's contents are kept: its load operation is
+ *   CRGPU_LOAD_OP_LOAD and its store operation CRGPU_STORE_OP_STORE
+ *   (crgpu_rendering_begin_desc::depth_attachment).
+ * - A draw whose pipeline writes a read-only aspect (depth_write_enable
+ *   with the depth read-only; a stencil state
+ *   (crgpu_graphics_pipeline_stencil_desc) whose write mask is not 0 and
+ *   one of whose operations is not CRGPU_STENCIL_OP_KEEP, with the
+ *   stencil read-only) draws something undefined. Carrottus GPU doesn't
+ *   check it at the draw (a `void` call, with no message callback yet,
+ *   card S2); Vulkan's validation layer reports it.
+ * - A shader samples the aspect through a view of the image written into
+ *   its set with `depth_attachment_layout` as the descriptor's image
+ *   layout (CRGPU_IMAGE_USAGE_SAMPLED needed, as for any sampled image).
+ *
+ * Maps to: `VkRenderingAttachmentInfo::imageLayout` of the depth and
+ * stencil attachments, a read-only aspect's store as
+ * `VK_ATTACHMENT_STORE_OP_NONE` (nothing written, contents kept) (Vulkan);
+ * a depth-stencil view made with `D3D12_DSV_FLAG_READ_ONLY_DEPTH` and/or
+ * `_READ_ONLY_STENCIL` and the read-only aspect's beginning and ending
+ * access `PRESERVE` (D3D12); the attachment as in any pass, its load
+ * action `MTLLoadActionLoad` and store action `MTLStoreActionStore`
+ * (Metal, which samples a texture its pass doesn't write).
+ */
+typedef struct crgpu_rendering_depth_read_only_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC; `next`
+	 * is the rest of crgpu_rendering_begin_desc's chain. Set by the caller.
+	 * See CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/**
+	 * The layout the depth/stencil attachment is in for the pass:
+	 * - CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY: every aspect read-only.
+	 * - CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT: depth
+	 *   read-only, stencil tested and written. A format with both aspects.
+	 * - CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY: depth tested
+	 *   and written, stencil read-only. A format with both aspects.
+	 * No other value.
+	 */
+	CRGPU_IMAGE_LAYOUT depth_attachment_layout;
+} crgpu_rendering_depth_read_only_desc;
+
+/**
+ * @brief Chained onto crgpu_rendering_begin_desc: the pass's multisampled
+ * attachments are resolved, at its end, into single-sampled images (card
+ * A4). Since 0.7.0.
+ *
+ * Without it nothing is resolved. With it, these rules hold on every
+ * backend:
+ *
+ * - A colour attachment with a resolve view is averaged into it at the end
+ *   of the pass. Its own store operation still decides whether its samples
+ *   are kept (CRGPU_STORE_OP_STORE) or discarded
+ *   (CRGPU_STORE_OP_DONT_CARE, which a transient attachment uses).
+ * - The depth attachment with a resolve view has its depth resolved into
+ *   it by crgpu_rendering_resolve_desc::depth_resolve_mode. Only a depth format with no stencil aspect
+ *   is resolved.
+ * - A resolve view's image is single sampled, of the attachment's view's
+ *   format and size, and made with the attachment's usage
+ *   (CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT, or
+ *   CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT for depth); it is in the
+ *   attachment's layout (CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, or
+ *   CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) when the pass
+ *   begins, and its contents in the pass's render area are the resolve's
+ *   when it ends. What a shader of the pass reads of it is undefined.
+ * - The pass is not layered (crgpu_rendering_begin_desc::layer_count 0).
+ *
+ * Maps to `VkRenderingAttachmentInfo::resolveMode`, `resolveImageView` and
+ * `resolveImageLayout` (`VK_RESOLVE_MODE_AVERAGE_BIT` for colour) (Vulkan);
+ * an ending access of `D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE`, its
+ * `PreserveResolveSource` from the store operation, the resolve image
+ * moved to `D3D12_RESOURCE_STATE_RESOLVE_DEST` for the pass and back after
+ * it (D3D12); `resolveTexture` with `MTLStoreActionMultisampleResolve` or
+ * `MTLStoreActionStoreAndMultisampleResolve`, and for depth the
+ * `depthResolveFilter` (Metal).
+ */
+typedef struct crgpu_rendering_resolve_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_RENDERING_RESOLVE_DESC; `next` is the
+	 * rest of crgpu_rendering_begin_desc's chain. Set by the caller. See
+	 * CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** For each colour attachment, in its order, the view it resolves
+	 * into, or NULL for none. Only the first
+	 * crgpu_rendering_begin_desc::color_attachment_count are read. */
+	crgpu_image_view color_resolve_views[CRGPU_MAX_COLOR_ATTACHMENTS];
+	/** The view the depth attachment resolves into, or NULL for none. */
+	crgpu_image_view depth_resolve_view;
+	/** How depth is resolved: exactly one CRGPU_RESOLVE_MODE_* bit, one of
+	 * the adapter's CRGPU_ADAPTER_PROPERTIES::depth_resolve_modes. Read
+	 * only with #depth_resolve_view. */
+	CRGPU_RESOLVE_MODES depth_resolve_mode;
+} crgpu_rendering_resolve_desc;
+
+/**
  * @brief Begins a rendering pass, binding the color and optional
  * depth/stencil attachments and issuing their load operations.
  *
  * Must be matched with crgpu_command_list_end_rendering() before submitting. Bind a
  * pipeline with crgpu_command_list_bind_graphics_pipeline() after this call, not before.
  *
- * Nothing is recorded if `desc->base` is not {CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC, NULL}
- * (see CR_STRUCT_BASE).
+ * Nothing is recorded if, checked in this order:
+ * - `desc->base.type` is not CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC, or
+ *   its chain holds a struct of any type but
+ *   CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC and (since 0.7.0)
+ *   CR_STRUCT_TYPE_GPU_RENDERING_RESOLVE_DESC, or one of them twice (see
+ *   CR_STRUCT_BASE);
+ * - since 0.7.0, with a crgpu_rendering_depth_read_only_desc chained: the
+ *   pass has no depth/stencil attachment
+ *   (`desc->depth_attachment.image_view` is NULL); its
+ *   `depth_attachment_layout` is none of the three it names; it is one of
+ *   the two mixed layouts and the view's image's format has no stencil;
+ *   or a read-only aspect's load operation is not CRGPU_LOAD_OP_LOAD or
+ *   its store operation not CRGPU_STORE_OP_STORE (depth's first, then
+ *   stencil's, which is read only for a format with stencil);
+ * - since 0.7.0 (card A4), the attachments' images (colour in order, then
+ *   depth) don't all have one sample count (crgpu_image_multisample_desc);
+ * - since 0.7.0, with a crgpu_rendering_resolve_desc chained, in this
+ *   order: `desc->layer_count` is not 0; then for each of the first
+ *   `desc->color_attachment_count` colour attachments with a resolve view,
+ *   in order: the attachment's image has one sample, the resolve view's
+ *   image more than one, the two views' formats differ, the two images'
+ *   sizes at the views' mip levels differ, the resolve image lacks
+ *   CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT, or the format lacks
+ *   CRGPU_FORMAT_CAPABILITY_RESOLVE on the device's adapter; then with a
+ *   depth resolve view: the pass has no depth attachment, a
+ *   crgpu_rendering_depth_read_only_desc is chained, the depth format has
+ *   a stencil aspect, `depth_resolve_mode` is not exactly one bit of the
+ *   adapter's CRGPU_ADAPTER_PROPERTIES::depth_resolve_modes, then the
+ *   sample counts, formats, sizes and usage
+ *   (CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT) as for colour.
  *
  * @param[in] cmd  Command list being recorded.
  * @param[in] desc Attachments and render area.
@@ -8238,8 +8944,9 @@ CR_RESULT crgpu_timestamp_set_get(
  * is executed.
  */
 typedef struct crgpu_bundle_inheritance_desc {
-	/** `type` is CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC; `next` is NULL (nothing is chained onto
-	 * this struct yet). Set by the caller. See CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC; `next` is NULL
+	 * or a crgpu_bundle_multisample_desc (since 0.7.0). Set by the caller.
+	 * See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/**
 	 * The pass's color attachment formats, in its order. Only the first
@@ -8270,6 +8977,26 @@ typedef struct crgpu_bundle_inheritance_desc {
 } crgpu_bundle_inheritance_desc;
 
 /**
+ * @brief Chained onto crgpu_bundle_inheritance_desc: the pass the bundle is
+ * executed in has more than one sample a pixel (card A4). Since 0.7.0.
+ *
+ * Without it the bundle is executed in passes of one sample a pixel, as
+ * before 0.7.0. A bundle executed in a pass of another sample count than
+ * its inheritance names draws something undefined (Vulkan's validation
+ * layer reports it). Maps to
+ * `VkCommandBufferInheritanceRenderingInfo::rasterizationSamples` (Vulkan);
+ * D3D12 reads nothing of it, its bundles taking the direct list's pass.
+ */
+typedef struct crgpu_bundle_multisample_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_BUNDLE_MULTISAMPLE_DESC; `next` is the
+	 * rest of crgpu_bundle_inheritance_desc's chain. Set by the caller. See
+	 * CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** Samples a pixel of the pass: 1, 2, 4 or 8. */
+	uint32_t sample_count;
+} crgpu_bundle_multisample_desc;
+
+/**
  * @brief Begins recording a bundle command list (one created against a
  * CRGPU_COMMAND_LIST_TYPE_BUNDLE allocator).
  *
@@ -8281,8 +9008,12 @@ typedef struct crgpu_bundle_inheritance_desc {
  * bundle with the shared crgpu_command_list_end(); there is no separate
  * "end bundle" call.
  *
- * Nothing is recorded if `desc->base` is not {CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC, NULL}
- * (see CR_STRUCT_BASE).
+ * Nothing is recorded if `desc->base.type` is not
+ * CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC, or its chain holds a struct
+ * of any type but CR_STRUCT_TYPE_GPU_BUNDLE_MULTISAMPLE_DESC (since
+ * 0.7.0; any struct before), or that one twice (see CR_STRUCT_BASE); or, since
+ * 0.7.0, a chained crgpu_bundle_multisample_desc's `sample_count` is not
+ * 1, 2, 4 or 8.
  *
  * @param[in] bundle Command list created against an allocator of type
  *                   CRGPU_COMMAND_LIST_TYPE_BUNDLE.

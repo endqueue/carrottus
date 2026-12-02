@@ -79,7 +79,7 @@ static CR_RESULT crgpuvulkan___internal_probe_image_bits(
     probe.array_layers = 1;
     probe.mip_levels = 1;
     VkImageCreateInfo info;
-    crgpuvulkan___image_create_info(&probe, &info);
+    crgpuvulkan___image_create_info(&probe, 1, &info);
     info.format = format;
 
     VkImage image = VK_NULL_HANDLE;
@@ -199,8 +199,9 @@ static CR_RESULT crgpuvulkan___internal_check_buffer_placement(
 // crgpu_image_create_placed make after their argument checks.
 static CR_RESULT crgpuvulkan___internal_check_image_placement(
     crgpu_heap heap,
-    const crgpu_image_desc *desc) {
-    const CR_RESULT sr = crgpuvulkan___check_image_desc(heap->_device._features, desc);
+    const crgpu_image_desc *desc,
+    uint32_t sample_count) {
+    const CR_RESULT sr = crgpuvulkan___check_image_desc(heap->_device._features, &heap->_device._adapter->_facts, desc, sample_count);
     if (sr != CR_SUCCESS) return sr;
     if (desc->usage & (CRGPU_IMAGE_USAGE_TRANSIENT_ATTACHMENT | CRGPU_IMAGE_USAGE_PRESENTABLE))
         return CR_RESULT_GPU_INVALID_IMAGE_USAGE;
@@ -394,17 +395,18 @@ CR_RESULT crgpu_heap_get_image_placement_requirements(
     if (!heap) return CR_RESULT_GPU_INVALID_HEAP;
     if (CR_STALE(heap, "crgpu_heap_get_image_placement_requirements", "heap")) return CR_RESULT_GPU_INVALID_HEAP;
     if (!desc) return CR_RESULT_NULL_DESC;
-    const CR_RESULT desc_base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_IMAGE_DESC);
+    uint32_t sample_count = 1;
+    const CR_RESULT desc_base_sr = crgpu___internal_image_chain(desc, &sample_count);
     if (desc_base_sr != CR_SUCCESS) return desc_base_sr;
     if (!out_requirements) return CR_RESULT_NULL_OUTPUT_PARAMETER;
     const CR_RESULT out_requirements_base_sr = cr_struct_out_check(&out_requirements->base, CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS);
     if (out_requirements_base_sr != CR_SUCCESS) return out_requirements_base_sr;
-    const CR_RESULT sr = crgpuvulkan___internal_check_image_placement(heap, desc);
+    const CR_RESULT sr = crgpuvulkan___internal_check_image_placement(heap, desc, sample_count);
     if (sr != CR_SUCCESS) return sr;
 
     VkDevice vk_device = heap->_device._logical_device_vk;
     VkImageCreateInfo info;
-    crgpuvulkan___image_create_info(desc, &info);
+    crgpuvulkan___image_create_info(desc, sample_count, &info);
     const CR_RESULT limits_sr = crgpuvulkan___check_image_limits(heap->_device._physical_device_vk, &info);
     if (limits_sr != CR_SUCCESS) return limits_sr;
     VkImage image = VK_NULL_HANDLE;
@@ -500,17 +502,18 @@ CR_RESULT crgpu_image_create_placed(
     if (!heap) return CR_RESULT_GPU_INVALID_HEAP;
     if (CR_STALE(heap, "crgpu_image_create_placed", "heap")) return CR_RESULT_GPU_INVALID_HEAP;
     if (!desc) return CR_RESULT_NULL_DESC;
-    const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_IMAGE_DESC);
+    uint32_t sample_count = 1;
+    const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count);
     if (base_sr != CR_SUCCESS) return base_sr;
     if (!out_image) return CR_RESULT_NULL_OUTPUT_PARAMETER;
-    CR_RESULT sr = crgpuvulkan___internal_check_image_placement(heap, desc);
+    CR_RESULT sr = crgpuvulkan___internal_check_image_placement(heap, desc, sample_count);
     if (sr != CR_SUCCESS) return sr;
     sr = crgpu___internal_check_image_size(&heap->_device._adapter->_facts.properties, desc);
     if (sr != CR_SUCCESS) return sr;
 
     VkDevice vk_device = heap->_device._logical_device_vk;
     VkImageCreateInfo info;
-    crgpuvulkan___image_create_info(desc, &info);
+    crgpuvulkan___image_create_info(desc, sample_count, &info);
     sr = crgpuvulkan___check_image_limits(heap->_device._physical_device_vk, &info);
     if (sr != CR_SUCCESS) return sr;
     VkImage vk_image = VK_NULL_HANDLE;
@@ -542,6 +545,8 @@ CR_RESULT crgpu_image_create_placed(
     image->_memory_vk = heap->_memory_vk;
     image->_format_vk = info.format;
     image->_desc = *desc;
+    image->_desc.base = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_DESC);
+    image->_sample_count = sample_count;
     image->_device = heap->_device;
     image->_heap = heap;
     CRGPU___LIVE_ADD(&heap->_device._shared->live, CRGPU___OBJECT_IMAGE);

@@ -318,6 +318,24 @@ CRGPU_FORMAT_CAPABILITIES crgpumetal___format_capabilities(
 	}
 	if (read_write && (letters & CAP_W))
 		caps |= CRGPU_FORMAT_CAPABILITY_STORAGE_READ;
+	// Card A4: the sample counts an attachment of the format takes, the
+	// device's own supportsTextureSampleCount: for each. Apple's tables'
+	// MSAA and Resolve columns are not transcribed here (the table above
+	// holds Filter, Write, Color and Blend only), so every attachment
+	// format takes the device's counts, and a colour one that isn't integer
+	// resolves; to be checked against those columns on the Mac.
+	if (caps & (CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT | CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT)) {
+		if ([device supportsTextureSampleCount:2])
+			caps |= CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2;
+		if ([device supportsTextureSampleCount:4])
+			caps |= CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4;
+		if ([device supportsTextureSampleCount:8])
+			caps |= CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8;
+		const CRGPU_FORMAT_CAPABILITIES counts =
+		    CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8;
+		if ((caps & CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT) && (caps & counts) && !crgpu___internal_format_is_integer(format))
+			caps |= CRGPU_FORMAT_CAPABILITY_RESOLVE;
+	}
 	return caps;
 }
 

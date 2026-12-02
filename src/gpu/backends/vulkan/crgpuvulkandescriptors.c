@@ -23,6 +23,7 @@ static VkDescriptorType crgpuvulkan___descriptor_type_internal(
         case CRGPU_DESCRIPTOR_TYPE_SAMPLER: return VK_DESCRIPTOR_TYPE_SAMPLER;
         case CRGPU_DESCRIPTOR_TYPE_STORAGE_IMAGE: return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         case CRGPU_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE: return VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        case CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         default: return VK_DESCRIPTOR_TYPE_MAX_ENUM;
     }
 }
@@ -118,8 +119,15 @@ CR_RESULT crgpu_descriptor_set_layout_create(
     if (base_sr != CR_SUCCESS) return base_sr;
     if (!out_layout) return CR_RESULT_NULL_OUTPUT_PARAMETER;
     if (desc->binding_count > CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET) return CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_BINDINGS;
+    // Every binding's type and, for a dynamic uniform buffer, count; then
+    // the dynamic ones against the adapter's most (card A3).
+    crgpu___dynamic_layout dynamic;
+    const CR_RESULT bindings_sr = crgpu___internal_check_layout_bindings(
+        desc, device->_features, device->_adapter->_facts.properties.max_dynamic_uniform_buffers, &dynamic);
+    if (bindings_sr != CR_SUCCESS) return bindings_sr;
 
     crgpu_descriptor_set_layout_vulkan result = {0};
+    result._dynamic = dynamic;
     result.head.allocator = device->head.allocator;
     CR_BIRTH_IN(&result, &device->_shared->quarantine);
     result._device = *device;
@@ -403,6 +411,8 @@ CR_RESULT crgpu_descriptor_set_create(
         CR_BIRTH_IN(pSet, &desc->pool->_device._shared->quarantine);
         pSet->_pool = *desc->pool;
         pSet->_set_vk = vk_sets[i];
+        memset(&pSet->_dynamic, 0, sizeof(pSet->_dynamic));
+        pSet->_dynamic.layout = ((const crgpu_descriptor_set_layout_vulkan *) desc->set_layouts[i])->_dynamic;
         pSet->_next = desc->pool->_sets;
         desc->pool->_sets = pSet;
         out_sets[i] = (crgpu_descriptor_set) pSet;
@@ -437,6 +447,9 @@ void crgpu_device_update_descriptor_sets(
     // Acceleration structure writes: the feature, and every element a live
     // top level (crgpu.h), checked the same way on every backend.
     if (!crgpu___internal_check_acceleration_structure_writes(device->_features, writes, write_count))
+        return;
+    // Dynamic uniform buffer writes (card A3), the same way on every backend.
+    if (!crgpu___internal_check_dynamic_writes(writes, write_count, device->_adapter->_facts.properties.uniform_buffer_offset_alignment))
         return;
 
     // We translate each Carrottus GPU write into a VkWriteDescriptorSet on the stack.
@@ -513,6 +526,13 @@ void crgpu_device_update_descriptor_sets(
     }
     if (packed > 0)
         vkUpdateDescriptorSets(device->_logical_device_vk, packed, vk_writes, 0, NULL);
+    // What each dynamic binding was written with, for the binds' range
+    // check (card A3).
+    for (uint32_t i = 0; i < clamped; i++) {
+        const crgpu_write_descriptor_set *w = &writes[i];
+        if (w->descriptor_type == CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && w->dst_set)
+            crgpu___internal_dynamic_record_write(&((crgpu_descriptor_set_vulkan *) w->dst_set)->_dynamic, w);
+    }
 
     // Each acceleration structure write, its handles from a fixed array in
     // pieces of as many as it holds: no allocation.
@@ -564,6 +584,9 @@ void crgpu_command_list_bind_graphics_descriptor_sets(
         if (!sets[i]) return;
         crgpu_descriptor_set_vulkan *vkSet =
                 (crgpu_descriptor_set_vulkan *) sets[i];
+        // A set with a dynamic uniform buffer is bound only with its
+        // offsets (card A3, crgpu.h).
+        if (vkSet->_dynamic.layout.count) return;
         vk_sets[i] = vkSet->_set_vk;
     }
 
@@ -595,6 +618,9 @@ void crgpu_command_list_bind_compute_descriptor_sets(
         if (!sets[i]) return;
         crgpu_descriptor_set_vulkan *vkSet =
                 (crgpu_descriptor_set_vulkan *) sets[i];
+        // A set with a dynamic uniform buffer is bound only with its
+        // offsets (card A3, crgpu.h).
+        if (vkSet->_dynamic.layout.count) return;
         vk_sets[i] = vkSet->_set_vk;
     }
 
@@ -609,6 +635,80 @@ void crgpu_command_list_bind_compute_descriptor_sets(
         NULL);
 }
 
+
+// Both dynamic binds (card A3): the checks of crgpu.h after the handles, in
+// its order, then vkCmdBindDescriptorSets with the offsets. [pipeline_ok]
+// is the pipeline handle's check, made by the caller.
+static CR_RESULT crgpuvulkan___bind_sets_dynamic(
+    crgpu_command_list cmd,
+    VkPipelineBindPoint bind_point,
+    VkPipelineLayout layout,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count) {
+    if (!sets) return CR_RESULT_GPU_INVALID_DESCRIPTOR_SET;
+    if (!set_count) return CR_RESULT_ZERO_SIZE;
+    if (set_count > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS || first_set > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS - set_count)
+        return CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_SET_LAYOUTS;
+    const crgpu___dynamic_set *dynamic[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
+    VkDescriptorSet vk_sets[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS] = {0};
+    for (uint32_t i = 0; i < set_count; i++) {
+        if (!sets[i]) return CR_RESULT_GPU_INVALID_DESCRIPTOR_SET;
+        if (CR_STALE(sets[i], "crgpu_command_list_bind_descriptor_sets_dynamic", "sets[i]")) return CR_RESULT_GPU_INVALID_DESCRIPTOR_SET;
+        dynamic[i] = &sets[i]->_dynamic;
+        vk_sets[i] = sets[i]->_set_vk;
+    }
+    const CR_RESULT offsets_sr = crgpu___internal_check_dynamic_bind(
+        dynamic, set_count, dynamic_offsets, dynamic_offset_count,
+        cmd->_allocator._device._adapter->_facts.properties.uniform_buffer_offset_alignment);
+    if (offsets_sr != CR_SUCCESS) return offsets_sr;
+    vkCmdBindDescriptorSets(
+        cmd->_command_buffer_vk,
+        bind_point,
+        layout,
+        first_set,
+        set_count,
+        vk_sets,
+        dynamic_offset_count,
+        dynamic_offset_count ? dynamic_offsets : NULL);
+    return CR_SUCCESS;
+}
+
+CR_RESULT crgpu_command_list_bind_graphics_descriptor_sets_dynamic(
+    crgpu_command_list cmd,
+    crgpu_graphics_pipeline pipeline,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count) {
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_bind_graphics_descriptor_sets_dynamic", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (!pipeline) return CR_RESULT_GPU_INVALID_GRAPHICS_PIPELINE;
+    if (CR_STALE(pipeline, "crgpu_command_list_bind_graphics_descriptor_sets_dynamic", "pipeline"))
+        return CR_RESULT_GPU_INVALID_GRAPHICS_PIPELINE;
+    return crgpuvulkan___bind_sets_dynamic(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->_pipeline_layout_vk, first_set, sets,
+                                           set_count, dynamic_offsets, dynamic_offset_count);
+}
+
+CR_RESULT crgpu_command_list_bind_compute_descriptor_sets_dynamic(
+    crgpu_command_list cmd,
+    crgpu_compute_pipeline pipeline,
+    uint32_t first_set,
+    const crgpu_descriptor_set *sets,
+    uint32_t set_count,
+    const uint32_t *dynamic_offsets,
+    uint32_t dynamic_offset_count) {
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_bind_compute_descriptor_sets_dynamic", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (!pipeline) return CR_RESULT_GPU_INVALID_COMPUTE_PIPELINE;
+    if (CR_STALE(pipeline, "crgpu_command_list_bind_compute_descriptor_sets_dynamic", "pipeline"))
+        return CR_RESULT_GPU_INVALID_COMPUTE_PIPELINE;
+    return crgpuvulkan___bind_sets_dynamic(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->_pipeline_layout_vk, first_set, sets,
+                                           set_count, dynamic_offsets, dynamic_offset_count);
+}
 
 // ============================================================================
 //  Bindless / Descriptor Indexing

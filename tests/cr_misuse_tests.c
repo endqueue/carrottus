@@ -2572,6 +2572,15 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
+			expect_refused("crgpu_command_list_bind_compute_descriptor_sets_dynamic", crgpu_command_list_bind_compute_descriptor_sets_dynamic(dead, (crgpu_compute_pipeline){0}, (uint32_t){0}, (const crgpu_descriptor_set *){0}, (uint32_t){0}, (const uint32_t *){0}, (uint32_t){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crgpu_command_list dead = dead_crgpu_command_list();
+		if (dead) {
 			crgpu_command_list_bind_compute_pipeline(dead, (crgpu_compute_pipeline){0});
 			unchecked++;
 			calls++;
@@ -2596,6 +2605,15 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 		if (dead) {
 			crgpu_command_list_bind_graphics_descriptor_sets(dead, (crgpu_graphics_pipeline){0}, (uint32_t){0}, (const crgpu_descriptor_set *){0}, (uint32_t){0});
 			unchecked++;
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crgpu_command_list dead = dead_crgpu_command_list();
+		if (dead) {
+			expect_refused("crgpu_command_list_bind_graphics_descriptor_sets_dynamic", crgpu_command_list_bind_graphics_descriptor_sets_dynamic(dead, (crgpu_graphics_pipeline){0}, (uint32_t){0}, (const crgpu_descriptor_set *){0}, (uint32_t){0}, (const uint32_t *){0}, (uint32_t){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -2941,6 +2959,16 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
 			crgpu_command_list_set_scissor_rects(dead, (uint32_t){0}, (uint32_t){0}, (const CRGPU_SCISSOR_RECT *){0});
+			unchecked++;
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crgpu_command_list dead = dead_crgpu_command_list();
+		if (dead) {
+			crgpu_command_list_set_stencil_reference(dead, (uint8_t){0});
 			unchecked++;
 			calls++;
 		} else {
@@ -4876,6 +4904,8 @@ int main(void)
 	crgpu_command_list_bind_compute_descriptor_sets((crgpu_command_list){0}, (crgpu_compute_pipeline){0}, (uint32_t){0}, (const crgpu_descriptor_set *){0}, (uint32_t){0});
 	unchecked++;
 	calls++;
+	expect_error("crgpu_command_list_bind_compute_descriptor_sets_dynamic", crgpu_command_list_bind_compute_descriptor_sets_dynamic((crgpu_command_list){0}, (crgpu_compute_pipeline){0}, (uint32_t){0}, (const crgpu_descriptor_set *){0}, (uint32_t){0}, (const uint32_t *){0}, (uint32_t){0}));
+	calls++;
 	crgpu_command_list_bind_compute_pipeline((crgpu_command_list){0}, (crgpu_compute_pipeline){0});
 	unchecked++;
 	calls++;
@@ -4886,6 +4916,8 @@ int main(void)
 #endif
 	crgpu_command_list_bind_graphics_descriptor_sets((crgpu_command_list){0}, (crgpu_graphics_pipeline){0}, (uint32_t){0}, (const crgpu_descriptor_set *){0}, (uint32_t){0});
 	unchecked++;
+	calls++;
+	expect_error("crgpu_command_list_bind_graphics_descriptor_sets_dynamic", crgpu_command_list_bind_graphics_descriptor_sets_dynamic((crgpu_command_list){0}, (crgpu_graphics_pipeline){0}, (uint32_t){0}, (const crgpu_descriptor_set *){0}, (uint32_t){0}, (const uint32_t *){0}, (uint32_t){0}));
 	calls++;
 	crgpu_command_list_bind_graphics_pipeline((crgpu_command_list){0}, (crgpu_graphics_pipeline){0});
 	unchecked++;
@@ -4986,6 +5018,9 @@ int main(void)
 	unchecked++;
 	calls++;
 	crgpu_command_list_set_scissor_rects((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (const CRGPU_SCISSOR_RECT *){0});
+	unchecked++;
+	calls++;
+	crgpu_command_list_set_stencil_reference((crgpu_command_list){0}, (uint8_t){0});
 	unchecked++;
 	calls++;
 	crgpu_command_list_set_vertex_buffers((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (crgpu_buffer_view *){0});

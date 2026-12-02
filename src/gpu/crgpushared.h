@@ -92,6 +92,114 @@ CR_RESULT crgpu___internal_check_pipeline_outputs(
     CRGPU_FEATURES features,
     const struct crgpu___adapter_facts *adapter);
 
+/* crgpu_graphics_pipeline_create()'s check of [desc]'s base, in place of
+ * cr_struct_check() (card A5, 0.7.0): CR_RESULT_STRUCT_WRONG_TYPE,
+ * CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN for anything chained but a
+ * crgpu_graphics_pipeline_stencil_desc, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN
+ * for two. [out_stencil] is the chained stencil state, or NULL. */
+CR_RESULT crgpu___internal_graphics_pipeline_chain(
+    const crgpu_graphics_pipeline_desc *desc,
+    const crgpu_graphics_pipeline_stencil_desc **out_stencil,
+    const crgpu_graphics_pipeline_multisample_desc **out_multisample);
+
+/* The stencil state's checks, after crgpu___internal_check_pipeline_outputs()
+ * (card A5): CR_RESULT_GPU_INVALID_FORMAT ([depth_format] has no stencil),
+ * then each face, front then back, its operations
+ * (CR_RESULT_GPU_INVALID_STENCIL_OP) in field order before its comparison
+ * (CR_RESULT_GPU_INVALID_COMPARE_OP). So a backend translates only values of
+ * the enums. */
+CR_RESULT crgpu___internal_check_pipeline_stencil(
+    const crgpu_graphics_pipeline_stencil_desc *stencil,
+    CRGPU_FORMAT depth_format);
+
+/* Whether [fmt] is a depth format with a stencil aspect
+ * (D32_FLOAT_S8X24_UINT, D24_UNORM_S8_UINT). */
+bool crgpu___internal_format_has_stencil(CRGPU_FORMAT fmt);
+
+/* What crgpu_command_list_begin_rendering()'s checks read of a view (card
+ * A4): its format, its image's sample count and usage, and the image's size
+ * at the view's first mip level. Each backend defines
+ * crgpu___backend_view_facts() for its own views; a NULL view gives all
+ * zeros. */
+typedef struct crgpu___view_facts {
+	CRGPU_FORMAT format;
+	uint32_t sample_count;
+	CRGPU_IMAGE_USAGE usage;
+	uint32_t width;
+	uint32_t height;
+} crgpu___view_facts;
+void crgpu___backend_view_facts(crgpu_image_view view, crgpu___view_facts *out);
+
+/* crgpu_command_list_begin_rendering()'s checks of [desc] (cards A11 and
+ * A4, 0.7.0), in the header's order: false if nothing is to be recorded.
+ * [depth_format] is the format of the image of the depth attachment's view
+ * (UNKNOWN for none); [adapter] the device's adapter's facts. [out_layout]
+ * is the depth attachment's layout for the pass:
+ * CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL with no
+ * crgpu_rendering_depth_read_only_desc chained, else its layout.
+ * [out_resolve] is the chained crgpu_rendering_resolve_desc, or NULL;
+ * [out_sample_count] the attachments' one sample count (1 with none). */
+struct crgpu___adapter_facts;
+bool crgpu___internal_check_rendering_begin(
+    const crgpu_rendering_begin_desc *desc,
+    CRGPU_FORMAT depth_format,
+    const struct crgpu___adapter_facts *adapter,
+    CRGPU_IMAGE_LAYOUT *out_layout,
+    const crgpu_rendering_resolve_desc **out_resolve,
+    uint32_t *out_sample_count);
+
+/* The CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_* bit of [count] (2, 4 or 8), or
+ * 0 for any other count. */
+uint32_t crgpu___internal_sample_count_capability(uint32_t count);
+
+/* Whether [fmt] is a colour format of integer channels (_UINT, _SINT),
+ * which a colour resolve never averages (card A4). */
+bool crgpu___internal_format_is_integer(CRGPU_FORMAT fmt);
+
+/* Whether [count] is 1, 2, 4 or 8. */
+bool crgpu___internal_sample_count_valid(uint32_t count);
+
+/* crgpu_image_create()'s (and the placement calls') check of [desc]'s base,
+ * in place of cr_struct_check() (card A4): CR_RESULT_STRUCT_WRONG_TYPE,
+ * _UNKNOWN_IN_CHAIN for anything but a crgpu_image_multisample_desc,
+ * _DUPLICATE_IN_CHAIN for two. [out_sample_count] is the chained count, or
+ * 1 with none (written only on success). */
+CR_RESULT crgpu___internal_image_chain(
+    const crgpu_image_desc *desc,
+    uint32_t *out_sample_count);
+
+/* The multisample checks of an image desc (card A4), after the block-format
+ * checks and before the size check, the same on every backend, in the
+ * header's order: CR_RESULT_GPU_INVALID_SAMPLE_COUNT, then for a count
+ * above 1 CR_RESULT_GPU_INVALID_IMAGE_TYPE, _INVALID_IMAGE_USAGE,
+ * CR_RESULT_DESC_INVALID_PARAMETERS, CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED. */
+CR_RESULT crgpu___internal_check_image_multisample(
+    const struct crgpu___adapter_facts *adapter,
+    const crgpu_image_desc *desc,
+    uint32_t sample_count);
+
+/* The multisample checks of a graphics pipeline (card A4), after the
+ * stencil state's, for a chained [multisample] (NULL: none):
+ * CR_RESULT_GPU_INVALID_SAMPLE_COUNT, then
+ * CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED for the colour formats in order,
+ * then the depth format. */
+CR_RESULT crgpu___internal_check_pipeline_multisample(
+    const struct crgpu___adapter_facts *adapter,
+    const crgpu_graphics_pipeline_desc *desc,
+    const crgpu_graphics_pipeline_multisample_desc *multisample);
+
+/* crgpu_command_list_begin_bundle()'s check of [desc]'s base and chain (card
+ * A4): false if nothing is to be recorded. [out_sample_count] is the
+ * chained count, or 1 with none. */
+bool crgpu___internal_bundle_chain(
+    const crgpu_bundle_inheritance_desc *desc,
+    uint32_t *out_sample_count);
+
+/* Whether depth (or stencil) is read-only in the depth attachment layout
+ * [layout] (CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY and the mixed ones). */
+bool crgpu___internal_layout_depth_read_only(CRGPU_IMAGE_LAYOUT layout);
+bool crgpu___internal_layout_stencil_read_only(CRGPU_IMAGE_LAYOUT layout);
+
 /* Whether [factor] is one of the four that read the fragment's second
  * output (CRGPU_BLEND_FACTOR_SRC1_COLOR to _ONE_MINUS_SRC1_ALPHA). */
 bool crgpu___internal_blend_factor_is_src1(CRGPU_BLEND_FACTOR factor);
@@ -528,6 +636,86 @@ bool crgpu___internal_check_acceleration_structure_writes(
  * CRGPU_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE without
  * CRGPU_FEATURE_RAY_QUERY (card S23). */
 CR_RESULT crgpu___internal_check_descriptor_type(CRGPU_DESCRIPTOR_TYPE type, CRGPU_FEATURES features);
+
+/* ---------------------------------------------------------------------------
+ * Dynamic uniform buffers (card A3)
+ *
+ * What every backend keeps of CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+ * bindings, and the checks of crgpu.h, the same on every backend.
+ * ------------------------------------------------------------------------- */
+
+/* A layout's dynamic uniform buffer bindings, by increasing binding number:
+ * the order a bind's offsets come in. */
+typedef struct crgpu___dynamic_layout {
+	uint32_t count;
+	uint32_t bindings[CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET];
+} crgpu___dynamic_layout;
+
+/* What one of a set's dynamic bindings was last written with; `buffer` NULL
+ * until it is. */
+typedef struct crgpu___dynamic_binding {
+	crgpu_buffer buffer;
+	uint64_t buffer_size;
+	uint64_t offset;
+	uint64_t range;
+} crgpu___dynamic_binding;
+
+/* A set's: its layout's dynamic bindings, copied when the set is made, and
+ * each one's write, at the same index. */
+typedef struct crgpu___dynamic_set {
+	crgpu___dynamic_layout layout;
+	crgpu___dynamic_binding written[CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET];
+} crgpu___dynamic_set;
+
+/* crgpu_descriptor_set_layout_create()'s binding checks, after its count
+ * check: each binding in order, its type
+ * (crgpu___internal_check_descriptor_type()) then, for a dynamic uniform
+ * buffer, its count (CR_RESULT_GPU_DYNAMIC_UNIFORM_BUFFER_ARRAY); then the
+ * dynamic bindings against [max_dynamic]
+ * (CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS). Fills [out] on success. */
+CR_RESULT crgpu___internal_check_layout_bindings(
+    const crgpu_descriptor_set_layout_desc *desc,
+    CRGPU_FEATURES features,
+    uint32_t max_dynamic,
+    crgpu___dynamic_layout *out);
+
+/* A pipeline's layouts' dynamic bindings together against [max_dynamic]:
+ * CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS over it. A NULL layout
+ * counts none. */
+CR_RESULT crgpu___internal_check_pipeline_dynamic(
+    const crgpu___dynamic_layout *const *layouts,
+    uint32_t layout_count,
+    uint32_t max_dynamic);
+
+/* The index of [binding] among [layout]'s dynamic bindings, or -1. */
+int32_t crgpu___internal_dynamic_index(const crgpu___dynamic_layout *layout, uint32_t binding);
+
+/* crgpu_device_update_descriptor_sets()'s checks of its dynamic writes
+ * (crgpu.h): false, and nothing is written, if one has a descriptor_count
+ * other than 1, no buffer info or buffer, a range of 0, an offset not a
+ * multiple of [alignment], or an offset plus range past its buffer. */
+bool crgpu___internal_check_dynamic_writes(
+    const crgpu_write_descriptor_set *writes,
+    uint32_t write_count,
+    uint32_t alignment);
+
+/* Keeps [write], a checked dynamic write, in [set] at its binding's index;
+ * a binding [set]'s layout has no dynamic binding of is left. */
+void crgpu___internal_dynamic_record_write(crgpu___dynamic_set *set, const crgpu_write_descriptor_set *write);
+
+/* The dynamic bindings [sets] have together. */
+uint32_t crgpu___internal_dynamic_count(const crgpu___dynamic_set *const *sets, uint32_t set_count);
+
+/* A bind's offsets, after its handle, set and count checks (crgpu.h's
+ * order): CR_RESULT_GPU_DYNAMIC_OFFSET_COUNT, then each offset in order,
+ * CR_RESULT_GPU_DYNAMIC_OFFSET_ALIGNMENT then
+ * CR_RESULT_GPU_DYNAMIC_OFFSET_RANGE. */
+CR_RESULT crgpu___internal_check_dynamic_bind(
+    const crgpu___dynamic_set *const *sets,
+    uint32_t set_count,
+    const uint32_t *offsets,
+    uint32_t offset_count,
+    uint32_t alignment);
 
 /* ---------------------------------------------------------------------------
  * Live objects (debug builds)

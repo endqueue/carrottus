@@ -162,6 +162,7 @@ static void crgpu_d3d12_fill_srv(
 
 CR_RESULT crgpu_d3d12_create_resource_desc_from_image(
     const crgpu_image_desc *desc,
+    uint32_t sample_count,
     D3D12_RESOURCE_DESC *out_d3d_resource_desc) {
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
@@ -188,7 +189,7 @@ CR_RESULT crgpu_d3d12_create_resource_desc_from_image(
 		result = CD3DX12_RESOURCE_DESC::Tex2D(
 		    dxgiFmt, desc->width, desc->height,
 		    (UINT16)desc->array_layers, (UINT16)desc->mip_levels,
-		    1, 0, d3dResourceFlags);
+		    (UINT)sample_count, 0, d3dResourceFlags);
 		break;
 	case CRGPU_IMAGE_TYPE_3D:
 		result = CD3DX12_RESOURCE_DESC::Tex3D(
@@ -214,7 +215,9 @@ crgpu_d3d12_get_clear_value(const CRGPU_CLEAR_VALUE *c) {
 
 CR_RESULT crgpu_d3d12_check_image_desc(
     CRGPU_FEATURES features,
-    const crgpu_image_desc *desc) {
+    const crgpu___adapter_facts *adapter,
+    const crgpu_image_desc *desc,
+    uint32_t sample_count) {
 	if (!desc->width || !desc->height || !desc->depth || !desc->array_layers || !desc->mip_levels)
 		return CR_RESULT_DESC_INVALID_PARAMETERS;
 	if (desc->usage == CRGPU_IMAGE_USAGE_NONE)
@@ -241,7 +244,10 @@ CR_RESULT crgpu_d3d12_check_image_desc(
 	}
 	if (desc->format == CRGPU_FORMAT_UNKNOWN)
 		return CR_RESULT_GPU_INVALID_FORMAT;
-	return crgpu___internal_check_image_block(features, desc);
+	const CR_RESULT block = crgpu___internal_check_image_block(features, desc);
+	if (block != CR_SUCCESS)
+		return block;
+	return crgpu___internal_check_image_multisample(adapter, desc, sample_count);
 }
 
 bool crgpu_d3d12_get_image_clear_value(
@@ -267,12 +273,13 @@ CR_RESULT crgpu_image_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_IMAGE_DESC);
+	uint32_t sample_count   = 1;
+	const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_image)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
-	const CR_RESULT descResult = crgpu_d3d12_check_image_desc(device->_features, desc);
+	const CR_RESULT descResult = crgpu_d3d12_check_image_desc(device->_features, &device->_adapter->_facts, desc, sample_count);
 	if (descResult != CR_SUCCESS)
 		return descResult;
 	const CR_RESULT sizeResult = crgpu___internal_check_image_size(&device->_adapter->_facts.properties, desc);
@@ -289,9 +296,11 @@ CR_RESULT crgpu_image_create(
 	pResult->_subresource_states = eq::array<D3D12_RESOURCE_STATES>(&device->_eq_allocator);
 	pResult->_device        = device;
 	pResult->_desc          = *desc;
+	pResult->_desc.base     = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_DESC);
+	pResult->_sample_count  = sample_count;
 
 	CR_RESULT sr = crgpu_d3d12_create_resource_desc_from_image(
-	    desc, &pResult->_d3d_resource_desc);
+	    desc, sample_count, &pResult->_d3d_resource_desc);
 	if (sr != CR_SUCCESS) {
 		pResult->~crgpu_image_d3d12();
 		CR_DELETE(&device->head.allocator, crgpu_image_d3d12, pResult);
@@ -393,6 +402,9 @@ CR_RESULT crgpu_image_view_create(
 		    (desc->subresource_range.array_layer_count == 0 || desc->subresource_range.array_layer_count % 6 != 0))
 			return CR_RESULT_GPU_BUFFER_OR_IMAGE_VIEW_RANGE_OUT_OF_SCOPE;
 	}
+	// A multisampled image's views are 2D (card A4), on every backend.
+	if (image->_sample_count > 1 && desc->type != CRGPU_IMAGE_VIEW_TYPE_2D)
+		return CR_RESULT_GPU_INVALID_IMAGE_VIEW_TYPE;
 	// The aspect rule of crgpu.h, the same on every backend.
 	if (desc->subresource_range.aspect_mask == CRGPU_IMAGE_ASPECT_NONE)
 		return CR_RESULT_DESC_INVALID_PARAMETERS;
@@ -416,7 +428,11 @@ CR_RESULT crgpu_image_view_create(
 	if (usage & CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT) {
 		D3D12_DEPTH_STENCIL_VIEW_DESC &dsv = pResult->_d3d_view_desc._dsv;
 		dsv.Format = dxgiFmt;
-		switch (crgpu_d3d12_view_type(desc, false)) {
+		// A multisampled image's one view (card A4): a TEXTURE2DMS view,
+		// which has no mip slice.
+		if (image->_sample_count > 1)
+			dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+		else switch (crgpu_d3d12_view_type(desc, false)) {
 		case CRGPU_IMAGE_VIEW_TYPE_1D:
 			dsv.ViewDimension      = D3D12_DSV_DIMENSION_TEXTURE1D;
 			dsv.Texture1D.MipSlice = (UINT)sr.base_mip_level;
@@ -441,7 +457,9 @@ CR_RESULT crgpu_image_view_create(
 	} else if (usage & CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT) {
 		D3D12_RENDER_TARGET_VIEW_DESC &rtv = pResult->_d3d_view_desc._rtv;
 		rtv.Format = dxgiFmt;
-		switch (crgpu_d3d12_view_type(desc, false)) {
+		if (image->_sample_count > 1)
+			rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+		else switch (crgpu_d3d12_view_type(desc, false)) {
 		case CRGPU_IMAGE_VIEW_TYPE_1D:
 			rtv.ViewDimension      = D3D12_RTV_DIMENSION_TEXTURE1D;
 			rtv.Texture1D.MipSlice = (UINT)sr.base_mip_level;
@@ -508,6 +526,21 @@ CR_RESULT crgpu_image_view_get_desc(
 	*out_desc = image_view->_desc;
 	out_desc->base = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_VIEW_DESC);
 	return CR_SUCCESS;
+}
+
+// What crgpu_command_list_begin_rendering()'s checks read of a view (card
+// A4, crgpushared.h).
+void crgpu___backend_view_facts(crgpu_image_view view, crgpu___view_facts *out) {
+	memset(out, 0, sizeof(*out));
+	if (!view)
+		return;
+	const crgpu_image_d3d12 *image = view->_image;
+	const uint32_t level           = view->_desc.subresource_range.base_mip_level;
+	out->format                    = image->_desc.format;
+	out->sample_count              = image->_sample_count;
+	out->usage                     = image->_desc.usage;
+	out->width                     = image->_desc.width >> level ? image->_desc.width >> level : 1;
+	out->height                    = image->_desc.height >> level ? image->_desc.height >> level : 1;
 }
 }
 

@@ -14,6 +14,20 @@
 #include <assert.h>
 #include "../../../crstructbase.h"
 
+// Where each set's dynamic uniform buffer offsets start in a pipeline's
+// offsets buffer, and their total: the layouts' dynamic bindings in set then
+// binding order (card A3, crgpu_msl's numbering).
+static void crgpumetal___dynamic_firsts(void *const *layouts, uint32_t layout_count, uint32_t first[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS],
+                                        uint32_t *total) {
+	uint32_t at = 0;
+	for (uint32_t s = 0; s < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; ++s) {
+		first[s] = at;
+		if (s < layout_count && layouts[s])
+			at += ((const crgpu_descriptor_set_layout_metal *)layouts[s])->_dynamic.count;
+	}
+	*total = at;
+}
+
 // Whether [function]'s type is [stage]'s: Metal's vertex, fragment, kernel,
 // mesh and object functions. A tessellation control stage is a kernel on
 // Metal and an evaluation stage a post-tessellation vertex function; Metal
@@ -340,7 +354,9 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC);
+	const crgpu_graphics_pipeline_stencil_desc *stencil         = NULL;
+	const crgpu_graphics_pipeline_multisample_desc *multisample = NULL;
+	const CR_RESULT base_sr = crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_pipeline)
@@ -354,6 +370,26 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	CR_RESULT outputs = crgpu___internal_check_pipeline_outputs(desc, device->_features, &device->_adapter->_facts);
 	if (outputs != CR_SUCCESS)
 		return outputs;
+	// The stencil state (card A5), after every other check of the desc and
+	// before the modules' layouts are read.
+	if (stencil) {
+		const CR_RESULT stencil_sr = crgpu___internal_check_pipeline_stencil(stencil, desc->depth_format);
+		if (stencil_sr != CR_SUCCESS)
+			return stencil_sr;
+	}
+	// The sample count against the attachments' formats (card A4).
+	const CR_RESULT multisample_sr = crgpu___internal_check_pipeline_multisample(&device->_adapter->_facts, desc, multisample);
+	if (multisample_sr != CR_SUCCESS)
+		return multisample_sr;
+	// The layouts' dynamic uniform buffers together (card A3).
+	const crgpu___dynamic_layout *dynamic[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS] = {0};
+	for (uint32_t i = 0; i < desc->descriptor_set_layout_count && i < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; ++i)
+		if (desc->descriptor_set_layouts[i])
+			dynamic[i] = &((const crgpu_descriptor_set_layout_metal *)desc->descriptor_set_layouts[i])->_dynamic;
+	const CR_RESULT dynamic_sr =
+	    crgpu___internal_check_pipeline_dynamic(dynamic, desc->descriptor_set_layout_count, device->_adapter->_facts.properties.max_dynamic_uniform_buffers);
+	if (dynamic_sr != CR_SUCCESS)
+		return dynamic_sr;
 	// Geometry and tessellation stages were refused just above
 	// (CRGPU_EXT_GEOMETRY_SHADER and CRGPU_EXT_TESSELLATION are 0 here,
 	// so no Metal device has their bits): Metal has no geometry stage, and
@@ -398,6 +434,10 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	CR_BIRTH_IN(pipeline_metal, &device_metal->_quarantine);
 	pipeline_metal->_parent_device = device_metal;
 	pipeline_metal->_desc          = *desc;
+	crgpumetal___dynamic_firsts(desc->descriptor_set_layouts, desc->descriptor_set_layout_count, pipeline_metal->_dynamic_first,
+	                            &pipeline_metal->_dynamic_total);
+	// The caller's chain is not kept: its structs are gone once this returns.
+	pipeline_metal->_desc.base.next = NULL;
 
 	if (mesh_module_metal) {
 		// Mesh-shader pipeline: no vertex input state/input-assembler at
@@ -407,6 +447,10 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		pipeline_desc.meshFunction                     = mesh_module_metal->_function_mtl;
 		pipeline_desc.fragmentFunction                 = fragment_module_metal->_function_mtl;
 		crgpumetal___internal_set_color_attachments(pipeline_desc.colorAttachments, desc);
+		// One sample without a chained crgpu_graphics_pipeline_multisample_desc
+		// (card A4); its count was checked.
+		pipeline_desc.rasterSampleCount      = multisample ? multisample->sample_count : 1;
+		pipeline_desc.alphaToCoverageEnabled = multisample && multisample->alpha_to_coverage;
 
 		if (depth_format != MTLPixelFormatInvalid) {
 			pipeline_desc.depthAttachmentPixelFormat = depth_format;
@@ -481,6 +525,10 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		// and a pipeline isn't created against a pass, so it is always given.
 		pipeline_desc.inputPrimitiveTopology = crgpumetal___internal_topology_class(desc->primitive_topology);
 		crgpumetal___internal_set_color_attachments(pipeline_desc.colorAttachments, desc);
+		// One sample without a chained crgpu_graphics_pipeline_multisample_desc
+		// (card A4); its count was checked.
+		pipeline_desc.rasterSampleCount      = multisample ? multisample->sample_count : 1;
+		pipeline_desc.alphaToCoverageEnabled = multisample && multisample->alpha_to_coverage;
 
 		if (depth_format != MTLPixelFormatInvalid) {
 			pipeline_desc.depthAttachmentPixelFormat = depth_format;
@@ -528,6 +576,26 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		depth_stencil_desc.depthCompareFunction =
 		    desc->depth_test_enable ? crgpumetal___internal_compare_function(desc->depth_compare_op) : MTLCompareFunctionAlways;
 		depth_stencil_desc.depthWriteEnabled = desc->depth_test_enable && desc->depth_write_enable;
+		// The stencil state (card A5): MTLStencilOperation is
+		// CRGPU_STENCIL_OP minus one; the one pair of masks given to each
+		// face; the reference set on the encoder per draw.
+		if (stencil) {
+			const crgpu_stencil_face_desc *faces[2] = {&stencil->front, &stencil->back};
+			for (int f = 0; f < 2; ++f) {
+				MTLStencilDescriptor *face           = [[MTLStencilDescriptor alloc] init];
+				face.stencilFailureOperation         = (MTLStencilOperation)(faces[f]->fail_op - 1);
+				face.depthFailureOperation           = (MTLStencilOperation)(faces[f]->depth_fail_op - 1);
+				face.depthStencilPassOperation       = (MTLStencilOperation)(faces[f]->pass_op - 1);
+				face.stencilCompareFunction          = crgpumetal___internal_compare_function(faces[f]->compare_op);
+				face.readMask                        = stencil->read_mask;
+				face.writeMask                       = stencil->write_mask;
+				if (f == 0)
+					depth_stencil_desc.frontFaceStencil = face;
+				else
+					depth_stencil_desc.backFaceStencil = face;
+				[face release];
+			}
+		}
 		pipeline_metal->_depth_stencil_state_mtl =
 		    [device_metal->_device_mtl newDepthStencilStateWithDescriptor:depth_stencil_desc];
 		[depth_stencil_desc release];
@@ -601,6 +669,17 @@ CR_RESULT crgpu_compute_pipeline_create(
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 	if (!desc->compute_module)
 		return CR_RESULT_GPU_INVALID_COMPUTE_MODULE;
+	// The layouts' dynamic uniform buffers together (card A3).
+	{
+		const crgpu___dynamic_layout *dynamic[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS] = {0};
+		for (uint32_t i = 0; i < desc->descriptor_set_layout_count && i < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; ++i)
+			if (desc->descriptor_set_layouts[i])
+				dynamic[i] = &((const crgpu_descriptor_set_layout_metal *)desc->descriptor_set_layouts[i])->_dynamic;
+		const CR_RESULT dynamic_sr = crgpu___internal_check_pipeline_dynamic(
+		    dynamic, desc->descriptor_set_layout_count, ((crgpu_device_metal *)device)->_adapter->_facts.properties.max_dynamic_uniform_buffers);
+		if (dynamic_sr != CR_SUCCESS)
+			return dynamic_sr;
+	}
 
 	crgpu_shader_module_metal *compute_module_metal = (crgpu_shader_module_metal *)desc->compute_module;
 	if (!compute_module_metal->_function_mtl)
@@ -618,6 +697,8 @@ CR_RESULT crgpu_compute_pipeline_create(
 	CR_BIRTH_IN(pipeline_metal, &device_metal->_quarantine);
 	pipeline_metal->_parent_device = device_metal;
 	pipeline_metal->_desc          = *desc;
+	crgpumetal___dynamic_firsts(desc->descriptor_set_layouts, desc->descriptor_set_layout_count, pipeline_metal->_dynamic_first,
+	                            &pipeline_metal->_dynamic_total);
 	pipeline_metal->_local_size_x  = compute_module_metal->_workgroup_size_x;
 	pipeline_metal->_local_size_y  = compute_module_metal->_workgroup_size_y;
 	pipeline_metal->_local_size_z  = compute_module_metal->_workgroup_size_z;

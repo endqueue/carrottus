@@ -44,6 +44,10 @@
 // buffer at buffer(CRGPU_METAL_DESCRIPTOR_SET_BUFFER_INDEX_BASE + N), as
 // the binding layout crgpu.h states on crgpu_shader_module_desc, which
 // a caller's library follows; indices below are left for vertex buffers.
+// The pipeline's dynamic uniform buffer offsets (card A3): a buffer of
+// uint, one below the first set's, which crgpu_msl names to SPIRV-Cross as
+// its dynamic_offsets_buffer_index.
+#define CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX 25
 #define CRGPU_METAL_DESCRIPTOR_SET_BUFFER_INDEX_BASE \
 	(CRGPU_METAL_PUSH_CONSTANTS_BUFFER_INDEX - CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS)
 
@@ -190,6 +194,9 @@ typedef struct crgpu_image_t {
 	id<MTLTexture> _texture_mtl;
 	crgpu_device_metal *_parent_device;
 	crgpu_image_desc _desc;
+	// Samples a pixel (crgpu_image_multisample_desc; 1 without one, and
+	// for a swap chain's drawables).
+	uint32_t _sample_count;
 	// NULL for an image made on the device; the heap it was placed in
 	// otherwise (crgpu_image_create_placed).
 	crgpu_heap _heap;
@@ -224,13 +231,17 @@ CR_RESULT crgpumetal___check_buffer_desc(
 // The storage and CPU cache modes a buffer of [memory_kind] is made with.
 MTLResourceOptions crgpumetal___buffer_resource_options(CRGPU_MEMORY_KIND memory_kind);
 // crgpu_image_create's desc checks, in its order, after its argument
-// checks; the block-format ones against the device's [features].
+// checks; the block-format ones against the device's [features], the
+// multisample ones (card A4) last, for [sample_count] against [adapter]'s
+// formats.
 CR_RESULT crgpumetal___check_image_desc(
     CRGPU_FEATURES features,
-    const crgpu_image_desc *desc);
-// A texture descriptor for an image of [desc], which the caller releases.
-// [desc] has passed crgpumetal___check_image_desc.
-MTLTextureDescriptor *crgpumetal___new_texture_descriptor(const crgpu_image_desc *desc);
+    const crgpu___adapter_facts *adapter,
+    const crgpu_image_desc *desc,
+    uint32_t sample_count);
+// A texture descriptor for an image of [desc] of [sample_count] samples,
+// which the caller releases. [desc] has passed crgpumetal___check_image_desc.
+MTLTextureDescriptor *crgpumetal___new_texture_descriptor(const crgpu_image_desc *desc, uint32_t sample_count);
 
 typedef struct crgpu_image_view_t {
 	cr_object_head head;
@@ -422,6 +433,14 @@ typedef struct crgpu_command_list_t {
 	// allowed and leaves the encoder as it is, since Metal's validation
 	// refuses setting the same buffer again. Cleared with the encoder.
 	id<MTLBuffer> _encoder_compute_sets[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
+	// Card A3: the offsets of the graphics and the compute pipeline's
+	// dynamic uniform buffers, at the pipeline's _dynamic_first[set], kept
+	// so a bind of some sets sends the others' too; each bind with offsets
+	// copies them into the encoder by set*Bytes: at
+	// CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX. Only what a bind wrote is
+	// read: a set not bound since has undefined offsets, as on every backend.
+	uint32_t _dynamic_offsets_graphics[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS * CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET];
+	uint32_t _dynamic_offsets_compute[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS * CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET];
 
 	// Blit counterpart to _active_render_encoder/_active_compute_encoder
 	// above, backing crgpu_command_list_copy_buffer/_copy_buffer_to_image/
@@ -580,6 +599,12 @@ typedef struct crgpu_graphics_pipeline_t {
 	// argument takes, and a module declares only what it reads.
 	uint32_t _non_fragment_set_mask;
 	uint32_t _fragment_set_mask;
+	// Card A3: where set n's dynamic uniform buffers' offsets start in the
+	// pipeline's offsets buffer (buffer index 25), and how many it has: its
+	// layouts' dynamic bindings in set then binding order, which is
+	// crgpu_msl's numbering.
+	uint32_t _dynamic_first[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
+	uint32_t _dynamic_total;
 } crgpu_shader_pipeline_metal;
 
 typedef struct crgpu_compute_pipeline_t {
@@ -590,6 +615,9 @@ typedef struct crgpu_compute_pipeline_t {
 	// Copied from the compute module at creation time - see
 	// crgpu_shader_module_metal::_workgroup_size_x/y/z above.
 	uint32_t _local_size_x, _local_size_y, _local_size_z;
+	// As crgpu_shader_pipeline_metal's (card A3).
+	uint32_t _dynamic_first[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
+	uint32_t _dynamic_total;
 } crgpu_compute_pipeline_metal;
 
 typedef struct crgpu_fence_t {
@@ -650,6 +678,10 @@ typedef struct crgpu_descriptor_set_layout_t {
 	cr_object_head head;
 	crgpu_device_metal *_parent_device;
 	crgpu_descriptor_set_layout_desc _desc;
+	// Its CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC bindings (card A3):
+	// argument buffer members as a uniform buffer's, their offsets added by
+	// the shader from the pipeline's offsets buffer.
+	crgpu___dynamic_layout _dynamic;
 	// The argument buffer _argument_encoder_mtl writes, as runs of ids,
 	// normalized (crgpumetal___set_ranges_normalize).
 	crgpumetal_set_range _ranges[CRGPU_METAL_MAX_SET_RANGES];
@@ -699,6 +731,8 @@ typedef struct crgpu_descriptor_set_t {
 	cr_object_head head;
 	crgpu_descriptor_pool_metal *_parent_pool;
 	crgpu_descriptor_set_layout_metal *_layout;
+	// Its layout's dynamic uniform buffers and their writes (card A3).
+	crgpu___dynamic_set _dynamic;
 	// The argument buffer itself, written into by crgpu_device_update_descriptor_sets
 	// via _layout's shared MTLArgumentEncoder.
 	id<MTLBuffer> _argument_buffer_mtl;

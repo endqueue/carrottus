@@ -1,0 +1,12 @@
+# The messages tests/run_validated.sh requires of a test made to provoke
+# one: "<ctest name> <message id>", one a line. That test passes only if its
+# layer log names the id and every message in it is that one.
+#
+# A depth-writing pipeline drawn in a read-only depth pass (card A11):
+# undefined by crgpu.h until card S2's message callback; Vulkan's layer
+# reports the draw.
+crgpu_read_only_depth_misuse VUID-vkCmdDraw-None-06886
+#
+# A pipeline of one sample drawn in a pass of four (card A4): undefined by
+# crgpu.h until card S2; Vulkan's layer reports the draw.
+crgpu_sample_count_misuse VUID-vkCmdDraw-multisampledRenderToSingleSampled-07285
