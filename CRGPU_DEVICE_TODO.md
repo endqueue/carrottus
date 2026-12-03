@@ -2184,6 +2184,15 @@ card X25: Windows and Linux owed), from the approved draft as written:
   RADV), each Vulkan driver's `dualSrcBlend` and
   `maxFragmentDualSrcAttachments` recorded here (the device test prints
   both).
+- **Fedora desktop, 2026-12-02 (RADV, Mesa 25.3.6, the RX 7800 XT;
+  the workspace's Fedora desktop run, Part 2):** Vulkan's half built (GCC 15.2.1 Debug,
+  Release, `-asan`, `-tsan`; clang 21.1.8 `-asan`, `-tsan`), the 37
+  ctests passing in each and under validation and synchronization
+  validation. `crgpu_device_test`: RADV `dualSrcBlend` 1,
+  `maxFragmentDualSrcAttachments` 1 (llvmpipe 1 and 2).
+  `crgpu_objects_test --adapter 0` passing under validation,
+  synchronization and GPU-assisted validation, no message (GPU-AV's notices
+  of its own settings aside). ANV and NVK owed to the ThinkPad.
 
 ## Per-format capabilities (card S51, decided 2026-11-17: a)
 
@@ -2336,6 +2345,44 @@ chained struct on the copy), so the three backends no longer do three
 different things; Metal's FloatRG11B10 and BGRA8 vertex formats mapped.
 
 **Card S58 decided 2026-11-20 with the user (a).** Approved 2026-11-20 with the user after a second seven-pass critique: `carrottus/crgpu_format_uses_draft.h` version 3, 10eda907; not built.
+- **Fedora desktop, 2026-12-02 (RADV, the RX 7800 XT):** built (as S50's
+  line), `crgpu_objects_test` passing on adapter 0 under every validation
+  mode; B5G6R5_UNORM cleared red reads 0xf800 (0x1f9f). R16G16B16A16_FLOAT,
+  R32G32B32A32_FLOAT and R11G11B10_FLOAT all report BLEND (0x1fdf), so no
+  caller's blend is refused on RADV. RADV's table, the slots not 0 (146
+  printed; ASTC all 0):
+  R32G32B32A32_TYPELESS 0x0080, R32G32B32A32_FLOAT 0x1fdf,
+  R32G32B32A32_UINT 0x0fcd, R32G32B32A32_SINT 0x0fcd, R32G32B32_FLOAT
+  0x0040, R32G32B32_UINT 0x0040, R32G32B32_SINT 0x0040,
+  R16G16B16A16_TYPELESS 0x0080, R16G16B16A16_FLOAT 0x1fdf,
+  R16G16B16A16_UNORM 0x1fdf, R16G16B16A16_UINT 0x0fcd,
+  R16G16B16A16_SNORM 0x1fdf, R16G16B16A16_SINT 0x0fcd, R32G32_TYPELESS
+  0x0080, R32G32_FLOAT 0x1fdf, R32G32_UINT 0x0fcd, R32G32_SINT 0x0fcd,
+  D32_FLOAT_S8X24_UINT 0x0e23, R10G10B10A2_TYPELESS 0x0080,
+  R10G10B10A2_UNORM 0x1fdf, R10G10B10A2_UINT 0x0fcd, R11G11B10_FLOAT
+  0x1fdf, R8G8B8A8_TYPELESS 0x0080, R8G8B8A8_UNORM 0x1fdf,
+  R8G8B8A8_UNORM_SRGB 0x1e9b, R8G8B8A8_UINT 0x0fcd, R8G8B8A8_SNORM
+  0x1fdf, R8G8B8A8_SINT 0x0fcd, R16G16_TYPELESS 0x0080, R16G16_FLOAT
+  0x1fdf, R16G16_UNORM 0x1fdf, R16G16_UINT 0x0fcd, R16G16_SNORM 0x1fdf,
+  R16G16_SINT 0x0fcd, R32_TYPELESS 0x0080, D32_FLOAT 0x0fa7, R32_FLOAT
+  0x1fdf, R32_UINT 0x0fcd, R32_SINT 0x0fcd, R8G8_TYPELESS 0x0080,
+  R8G8_UNORM 0x1fdf, R8G8_UINT 0x0fcd, R8G8_SNORM 0x1fdf, R8G8_SINT
+  0x0fcd, R16_TYPELESS 0x0080, R16_FLOAT 0x1fdf, D16_UNORM 0x0fa7,
+  R16_UNORM 0x1fdf, R16_UINT 0x0fcd, R16_SNORM 0x1fdf, R16_SINT 0x0fcd,
+  R8_TYPELESS 0x0080, R8_UNORM 0x1fdf, R8_UINT 0x0fcd, R8_SNORM 0x1fdf,
+  R8_SINT 0x0fcd, A8_UNORM 0x0080, R9G9B9E5_SHAREDEXP 0x1f9f,
+  BC1_TYPELESS 0x0080, BC1_UNORM 0x0083, BC1_UNORM_SRGB 0x0083,
+  BC2_TYPELESS 0x0080, BC2_UNORM 0x0083, BC2_UNORM_SRGB 0x0083,
+  BC3_TYPELESS 0x0080, BC3_UNORM 0x0083, BC3_UNORM_SRGB 0x0083,
+  BC4_TYPELESS 0x0080, BC4_UNORM 0x0083, BC4_SNORM 0x0083, BC5_TYPELESS
+  0x0080, BC5_UNORM 0x0083, BC5_SNORM 0x0083, B5G6R5_UNORM 0x1f9f,
+  B5G5R5A1_UNORM 0x1f9f, B8G8R8A8_UNORM 0x1fdf, B8G8R8X8_UNORM 0x0080,
+  B8G8R8A8_TYPELESS 0x0080, B8G8R8A8_UNORM_SRGB 0x1e9b,
+  B8G8R8X8_TYPELESS 0x0080, B8G8R8X8_UNORM_SRGB 0x0080, BC6H_TYPELESS
+  0x0080, BC6H_UF16 0x0083, BC6H_SF16 0x0083, BC7_TYPELESS 0x0080,
+  BC7_UNORM 0x0083, BC7_UNORM_SRGB 0x0083, B4G4R4A4_UNORM 0x1f9f
+  Instance creation's time not measured here (owed to a quiet Release
+  run); ANV and NVK owed to the ThinkPad.
 
 ## A copy's buffer rows shorter than the image's (card S52, decided 2026-11-17: a)
 
@@ -2414,6 +2461,10 @@ changed, and Vulkan's and D3D12's files are untouched.
   **Card S59 decided 2026-11-20 with the user (b):** the refusal
   (`CR_RESULT_GPU_COPY_SLICE_PITCH_NOT_SUPPORTED`) is kept on every
   backend until a caller needs such a copy; nothing to build until then.
+- **Fedora desktop, 2026-12-02 (RADV):** built; `crgpu_objects_test`
+  passing under every validation mode. RADV can't make a G8R8_G8B8_UNORM
+  image (`CR_RESULT_API_SPECIFIC_FAILURE`, table bits 0), so the packed
+  2 x 1 case skipped there.
 
 ## Indirect dispatch (card A15, decided 2026-10-28; draft approved 2026-11-18)
 
@@ -2551,6 +2602,20 @@ family that has them ("Found in the code" 5;
 Fedora Vulkan runs (the COMPUTE list on a compute-only family, under
 synchronization validation), then fixed; a fix within the contract, no
 public change.
+- **Fedora desktop, 2026-12-02 (RADV):** Vulkan's half built and run:
+  `test_dispatch_indirect` passing under validation, synchronization and
+  GPU-assisted validation ({3, 2, 2} 12 groups; {4, 1, 1} by a dispatch on
+  a DIRECT and a COMPUTE list; offsets 16 and 52; the zero counts;
+  {65535, 1, 1}; every refusal in order). The COMPUTE list ran on RADV's
+  compute-only family (family 1, COMPUTE | TRANSFER | SPARSE; Carrottus
+  takes a compute family without graphics first): **no stage-mask VUID
+  under validation or synchronization validation, so card S57 not seen on
+  RADV**. `cr_noalloc_tests`' indirect dispatch frame 0 of ours (92.8 us
+  an iteration, Debug); `cr_misuse_tests` 10 of 10 (285 calls with a
+  destroyed handle). The mesh grid's check of `CrGPUMeshShaders` is
+  superseded: crgpusamples 01 replaced it with `MeshletRender` and
+  `MeshletInstancing`, which split their dispatches at the rule's limit.
+  ANV and NVK owed to the ThinkPad.
 
 ## A recording dropped without a submit (card S53, decided 2026-11-18: a)
 
@@ -2807,3 +2872,30 @@ buffer error where Metal allows one.
   wait timed out). Owed: the NSError to Carrottus GPU's message callback
   once card S10 gives it one (nothing prints it until then); the swap
   chain's own buffers aren't watched. Nothing changed on D3D12 or Vulkan.
+
+## Vertex and index binds with an offset (card A84, decided 2026-12-02 with the user: a)
+
+`crgpu_command_list_set_vertex_buffers` and `_set_index_buffer` bind
+views with no byte offset, so a caller that suballocates one buffer
+into many spans needs a view per span offset, and makes views inside a
+frame whenever spans land at offsets it hasn't seen lately (a caller's
+no-allocation test failing in Release on RADV, 2026-12-01). Every
+backend's own bind takes an offset: Vulkan's `vkCmdBindVertexBuffers` /
+`vkCmdBindIndexBuffer`, D3D12's buffer views by GPU address, Metal's
+`setVertexBuffer:offset:` and the index offset of its indexed draws.
+
+**Decided:** a byte offset on the vertex and index bindings (a new
+call, or a field beside each view: the draft chooses and says why),
+drafted beside `crgpu.h` (card X21: [ADDED]/[CHANGED], the ABI breaks,
+alignment rules per backend, tests, what was compared) and approved
+before it is built. A caller can then keep one view per buffer and
+stride and pass each span's offset at the bind.
+
+**Shape chosen 2026-12-02 with the user:** no view at the bind at all.
+The calls take a buffer, an offset and a size (the vertex stride the
+pipeline's, the index width a stated `CRGPU_FORMAT`), as Vulkan, D3D12,
+Metal and WebGPU take them. Drafted the same day:
+`crgpu_vertex_index_bind_draft.h`. **Approved 2026-12-02 with the
+user (card S97), every question as recommended;** Q4's Metal vertex
+offset alignment to confirm on the Mac at its port pass. Ready to build
+(Linux first, card X64), every caller moved in the same change.
