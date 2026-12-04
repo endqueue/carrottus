@@ -2924,3 +2924,22 @@ alone and under `ctest -j 8`, 0 of ours in every steady state.
   while the contract says it stays bound: keep the slots on the list and
   set them on each new render encoder, as the index buffer is kept.
 - The ThinkPad: ANV and NVK.
+
+## A Metal-source shader format (card S98, decided 2026-12-01 with the user: as recommended)
+
+A draft of a shader format whose Metal half is Metal source the device
+compiles at run time, the argument buffers padded as `crgpu_msl` does;
+Metal 4's compiler objects not chosen while the OS floor is card S78's
+question. Approved as a draft before it is built (card X21).
+
+## A failed submission's status (card S99, decided 2026-12-01 with the user: as recommended)
+
+A draft reporting, per submission, that the GPU failed it (a command
+buffer's error on Metal, without the whole device being lost), tested by
+Metal's seam. Approved as a draft before it is built.
+
+## Shader modules and pipelines made concurrently (card S100, decided 2026-12-01 with the user: as recommended)
+
+The device's shader-module and pipeline creation callable from more than
+one thread at once: words in the header's threading notes and the locks
+behind them, no ABI break, tested under TSan.
