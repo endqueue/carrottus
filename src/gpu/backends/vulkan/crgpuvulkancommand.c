@@ -346,47 +346,55 @@ void crgpu_command_list_set_scissor_rects(
 void crgpu_command_list_set_vertex_buffers(
     crgpu_command_list cmd,
     uint32_t start_slot,
-    uint32_t view_count,
-    crgpu_buffer_view *buffer_views) {
-    if (!cmd || !buffer_views || view_count == 0) return;
+    uint32_t binding_count,
+    const crgpu_vertex_buffer_binding *bindings) {
+    if (!cmd) return;
     if (CR_STALE(cmd, "crgpu_command_list_set_vertex_buffers", "cmd")) return;
+    // The refusal's words wait for Carrottus GPU's message channel (card S10).
+    if (crgpu___internal_check_vertex_buffer_bindings(start_slot, binding_count, bindings)) return;
 
-    // Both arrays, from one block.
-    const size_t offsets_at = CRGPUVULKAN___SCRATCH_ROUND(sizeof(VkBuffer) * view_count);
-    uint8_t *block = (uint8_t *) crgpuvulkan___scratch_take(&cmd->_scratch, offsets_at + sizeof(VkDeviceSize) * view_count);
+    // The three arrays, from one block. Strides NULL: the pipeline's.
+    const size_t offsets_at = CRGPUVULKAN___SCRATCH_ROUND(sizeof(VkBuffer) * binding_count);
+    const size_t sizes_at = offsets_at + CRGPUVULKAN___SCRATCH_ROUND(sizeof(VkDeviceSize) * binding_count);
+    uint8_t *block = (uint8_t *) crgpuvulkan___scratch_take(&cmd->_scratch, sizes_at + sizeof(VkDeviceSize) * binding_count);
     if (!block) return;
     VkBuffer *vk_buffers = (VkBuffer *) block;
     VkDeviceSize *vk_offsets = (VkDeviceSize *) (block + offsets_at);
+    VkDeviceSize *vk_sizes = (VkDeviceSize *) (block + sizes_at);
 
-    for (uint32_t i = 0; i < view_count; i++) {
-        crgpu_buffer_view_vulkan *bv = (crgpu_buffer_view_vulkan *) buffer_views[i];
-        vk_buffers[i] = bv->_desc.parent_buffer->_buffer_vk;
-        vk_offsets[i] = (VkDeviceSize) bv->_desc.offset_from_parent_buffer;
+    for (uint32_t i = 0; i < binding_count; i++) {
+        vk_buffers[i] = bindings[i].buffer->_buffer_vk;
+        vk_offsets[i] = (VkDeviceSize) bindings[i].offset;
+        vk_sizes[i] = (VkDeviceSize) bindings[i].size;
     }
 
-    vkCmdBindVertexBuffers(
+    vkCmdBindVertexBuffers2(
         cmd->_command_buffer_vk,
         start_slot,
-        view_count,
+        binding_count,
         vk_buffers,
-        vk_offsets);
+        vk_offsets,
+        vk_sizes,
+        NULL);
 }
 
 void crgpu_command_list_set_index_buffer(
     crgpu_command_list cmd,
-    crgpu_buffer_view buffer_view) {
-    if (!cmd || !buffer_view) return;
+    crgpu_buffer buffer,
+    uint64_t offset,
+    uint64_t size,
+    CRGPU_FORMAT format) {
+    if (!cmd) return;
     if (CR_STALE(cmd, "crgpu_command_list_set_index_buffer", "cmd")) return;
-    if (CR_STALE(buffer_view, "crgpu_command_list_set_index_buffer", "buffer_view")) return;
-    crgpu_buffer_view_vulkan *bv = (crgpu_buffer_view_vulkan *) buffer_view;
-    VkIndexType index_type = bv->_desc.stride == sizeof(uint16_t)
-                                 ? VK_INDEX_TYPE_UINT16
-                                 : VK_INDEX_TYPE_UINT32;
+    // The refusal's words wait for Carrottus GPU's message channel (card S10).
+    if (crgpu___internal_check_index_buffer_binding(buffer, offset, size, format)) return;
+    // The size is checked by Carrottus only: vkCmdBindIndexBuffer2 is
+    // VK_KHR_maintenance5, not core 1.3.
     vkCmdBindIndexBuffer(
         cmd->_command_buffer_vk,
-        bv->_desc.parent_buffer->_buffer_vk,
-        (VkDeviceSize) bv->_desc.offset_from_parent_buffer,
-        index_type);
+        buffer->_buffer_vk,
+        (VkDeviceSize) offset,
+        format == CRGPU_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
 }
 
 void crgpu_command_list_draw(

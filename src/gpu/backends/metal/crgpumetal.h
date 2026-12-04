@@ -402,7 +402,7 @@ typedef struct crgpu_command_list_t {
 	MTLScissorRect _encoder_scissor_rects[CRGPU_METAL_MAX_VIEWPORTS];
 	uint32_t _encoder_scissor_rect_count;
 
-	// Borrowed (not owned) - the currently bound pipeline/index buffer view,
+	// Borrowed (not owned) - the currently bound pipeline/index buffer,
 	// needed because Metal's draw calls take primitive type and index
 	// buffer/type as direct arguments rather than consuming previously-set
 	// encoder state the way Vulkan/D3D12 do. crgpu_shader_pipeline_metal
@@ -410,7 +410,11 @@ typedef struct crgpu_command_list_t {
 	// the struct tag is forward-referenced here, which is fine for a
 	// pointer to an as-yet-incomplete type.
 	struct crgpu_graphics_pipeline_t *_bound_pipeline;
-	crgpu_buffer_view_metal *_bound_index_buffer_view;
+	// The index buffer crgpu_command_list_set_index_buffer bound (NULL for
+	// none), its offset and its indices' type (card S97).
+	crgpu_buffer_metal *_bound_index_buffer;
+	NSUInteger _bound_index_offset;
+	MTLIndexType _bound_index_type;
 
 	// Compute counterpart to _active_render_encoder above. Metal disallows
 	// two live encoders of different kinds on one command buffer at once, so

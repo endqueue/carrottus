@@ -117,11 +117,12 @@ typedef union CRGPU_D3D12_BUFFER_VIEW {
 /**
  * @brief Copies the Direct3D 12 view behind @p view into @p out.
  *
- * Which member of the union is filled depends on the parent buffer's usage,
- * tested in this order: `_vb` for CRGPU_BUFFER_USAGE_VERTEX, `_ib` for
- * CRGPU_BUFFER_USAGE_INDEX, `_cb` for CRGPU_BUFFER_USAGE_UNIFORM. A
+ * `_cb` is filled for a parent buffer of CRGPU_BUFFER_USAGE_UNIFORM. A
  * buffer of any other usage has no D3D12 view object, and `*out` is then
- * not meaningful.
+ * not meaningful: vertex and index buffers are bound by buffer, offset and
+ * size (crgpu_command_list_set_vertex_buffers(),
+ * crgpu_command_list_set_index_buffer()), not through a view, so `_vb` and
+ * `_ib` are never filled.
  *
  * @param[in]  view The Carrottus GPU buffer view.
  * @param[out] out  Receives the view.

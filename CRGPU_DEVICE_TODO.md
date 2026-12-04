@@ -2899,3 +2899,28 @@ Metal and WebGPU take them. Drafted the same day:
 user (card S97), every question as recommended;** Q4's Metal vertex
 offset alignment to confirm on the Mac at its port pass. Ready to build
 (Linux first, card X64), every caller moved in the same change.
+
+**Built on Linux 2026-12-02 and 03** (NatesFedoraDesktop, Fedora 43,
+Vulkan on the RX 7800 XT, RADV;
+`../prompts/crgpu_vertex_index_bind_record.md`). Vulkan:
+`vkCmdBindVertexBuffers2` with sizes and the pipeline's strides,
+`vkCmdBindIndexBuffer` with the stated type. The checks once, in
+`crgpushared.c`, in the draft's order; Q3's Debug report waits for
+Carrottus GPU's message channel (card S10), the words ready. Every
+caller moved in the same change, none making a view to bind any more.
+Run: the 37 ctests in Debug, Release, ASan and TSan, under validation
+and synchronization validation, the GPU tests under GPU-AV; each
+caller's own tests and captures passing on it, and the caller's
+no-allocation test that raised card A84 passing in Release and Debug,
+alone and under `ctest -j 8`, 0 of ours in every steady state.
+
+**Not verified yet:**
+- Windows: D3D12 (the slots on the list, their dirty mask flushed at
+  each draw, the index view at the bind; never compiled), and the
+  Vulkan build there; every adapter.
+- The Mac: Metal (never compiled); Q4's vertex offset alignment; and
+  Metal sets vertex buffers only on an open render encoder, so a bind
+  made before `begin_rendering`, or carried across passes, is lost there
+  while the contract says it stays bound: keep the slots on the list and
+  set them on each new render encoder, as the index buffer is kept.
+- The ThinkPad: ANV and NVK.

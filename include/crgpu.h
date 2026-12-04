@@ -2349,8 +2349,7 @@ typedef struct crgpu_buffer_view_desc {
 	/**
 	 * @brief The data structure element stride in bytes.
 	 *
-	 * Crucial for structured storage arrays or vertex inputs (e.g., byte size
-	 * of a single instance of your custom Vertex struct). Pass `0` for raw,
+	 * The byte size of one element of a structured buffer. Pass `0` for raw,
 	 * unformatted buffers.
 	 */
 	uint64_t stride;
@@ -6341,28 +6340,73 @@ void crgpu_command_list_set_scissor_rects(
     const CRGPU_SCISSOR_RECT *scissor_rects);
 
 /**
- * @brief Binds vertex buffers to consecutive input assembler slots.
+ * @brief One vertex buffer slot's binding: a range of a buffer.
  *
- * @param[in] cmd          Command list being recorded.
- * @param[in] start_slot   First vertex buffer slot to set.
- * @param[in] view_count   Number of elements in `buffer_views`.
- * @param[in] buffer_views Array of buffer views holding vertex data.
+ * Its stride is the bound graphics pipeline's for that slot
+ * (crgpu_vertex_binding_desc::stride).
+ */
+/* Frozen: an array element of crgpu_command_list_set_vertex_buffers(). It never changes; a new need gets a new type. */
+typedef struct crgpu_vertex_buffer_binding {
+	/** The buffer, created with CRGPU_BUFFER_USAGE_VERTEX. Not NULL. */
+	crgpu_buffer buffer;
+	/** Byte offset of the slot's first vertex in `buffer`. No alignment
+	 * beyond each attribute's own. */
+	uint64_t offset;
+	/** Bytes from `offset` the slot may read. Not 0; `offset + size` at
+	 * most the buffer's size. */
+	uint64_t size;
+} crgpu_vertex_buffer_binding;
+
+/**
+ * @brief Binds ranges of buffers to consecutive vertex buffer slots.
+ *
+ * The bindings stay bound for later draws in the list until replaced,
+ * across pipeline binds. Each slot's stride is that of the graphics
+ * pipeline bound when a draw is recorded, so the order of this call and the
+ * pipeline's bind doesn't matter, on every backend.
+ *
+ * Nothing is recorded when: `cmd` is NULL; `bindings` is NULL or
+ * `binding_count` is 0; `start_slot + binding_count` is past
+ * CRGPU_MAX_VERTEX_BINDINGS, the vertex buffer slots every device has; a
+ * binding's buffer is NULL, wasn't created with CRGPU_BUFFER_USAGE_VERTEX,
+ * or has `size` 0 or `offset + size` past its end.
+ *
+ * @param[in] cmd           Command list being recorded.
+ * @param[in] start_slot    First vertex buffer slot to set.
+ * @param[in] binding_count Number of elements in `bindings`.
+ * @param[in] bindings      One binding per slot from `start_slot`.
  */
 void crgpu_command_list_set_vertex_buffers(
     crgpu_command_list cmd,
     uint32_t start_slot,
-    uint32_t view_count,
-    crgpu_buffer_view *buffer_views);
+    uint32_t binding_count,
+    const crgpu_vertex_buffer_binding *bindings);
 
 /**
- * @brief Binds the index buffer used by indexed draws.
+ * @brief Binds the index buffer indexed draws read: a range of a buffer and
+ * the indices' width.
  *
- * @param[in] cmd         Command list being recorded.
- * @param[in] buffer_view Buffer view holding index data.
+ * Stays bound for later indexed draws in the list until replaced. Indexed
+ * draws (direct and indirect) read their first index relative to `offset`.
+ *
+ * Nothing is recorded when: `cmd` or `buffer` is NULL; `buffer` wasn't
+ * created with CRGPU_BUFFER_USAGE_INDEX; `format` is not
+ * CRGPU_FORMAT_R16_UINT or CRGPU_FORMAT_R32_UINT; `offset` is not a
+ * multiple of the index size (2 or 4); `size` is 0 or `offset + size` is
+ * past the buffer's end.
+ *
+ * @param[in] cmd    Command list being recorded.
+ * @param[in] buffer Buffer holding the indices.
+ * @param[in] offset Byte offset of the first index.
+ * @param[in] size   Bytes from `offset` indexed draws may read. Not 0.
+ * @param[in] format CRGPU_FORMAT_R16_UINT or CRGPU_FORMAT_R32_UINT.
  */
 void crgpu_command_list_set_index_buffer(
     crgpu_command_list cmd,
-    crgpu_buffer_view buffer_view);
+    crgpu_buffer buffer,
+    uint64_t offset,
+    uint64_t size,
+    CRGPU_FORMAT format);
 
 /**
  * @brief Records a non-indexed, non-instanced draw.
@@ -6940,7 +6984,7 @@ typedef struct crgpu_acceleration_structure_geometry {
 	 * being every three in order). AABBs: boxes, the primitives. Not 0. */
 	uint32_t data_count;
 	/** Triangles: CRGPU_FORMAT_R16_UINT or CRGPU_FORMAT_R32_UINT with an
-	 * index buffer, as index buffer views name their width, or
+	 * index buffer, as crgpu_command_list_set_index_buffer() states it, or
 	 * CRGPU_FORMAT_UNKNOWN for three vertices per triangle. AABBs:
 	 * CRGPU_FORMAT_UNKNOWN. */
 	CRGPU_FORMAT index_format;

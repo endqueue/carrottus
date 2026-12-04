@@ -1158,6 +1158,83 @@ CR_RESULT crgpu___internal_check_dispatch_indirect(
 	return CR_SUCCESS;
 }
 
+// A bound range's buffer: NULL, destroyed (Debug), its usage, a size of 0
+// and the range past its end, in that order; NULL if it passes.
+static const char *crgpu___check_bound_range(
+    crgpu_buffer buffer,
+    uint64_t offset,
+    uint64_t size,
+    CRGPU_BUFFER_USAGE usage,
+    const char *function,
+    const char *param) {
+	if (!buffer)
+		return "the buffer is NULL";
+	if (CR_STALE(buffer, function, param))
+		return "the buffer was destroyed";
+	crgpu_buffer_desc desc;
+	if (crgpu_buffer_get_desc(buffer, &desc) != CR_SUCCESS)
+		return "the buffer's desc can't be read";
+	if (!(desc.usage & usage))
+		return usage == CRGPU_BUFFER_USAGE_VERTEX ? "the buffer wasn't created with CRGPU_BUFFER_USAGE_VERTEX"
+		                                          : "the buffer wasn't created with CRGPU_BUFFER_USAGE_INDEX";
+	if (size == 0)
+		return "the size is 0";
+	// offset past the size: stops there, so the subtraction can't wrap.
+	if (offset > desc.size || desc.size - offset < size)
+		return "offset + size is past the buffer's end";
+	return NULL;
+}
+
+const char *crgpu___internal_check_vertex_buffer_bindings(
+    uint32_t start_slot,
+    uint32_t binding_count,
+    const crgpu_vertex_buffer_binding *bindings) {
+	if (!bindings)
+		return "bindings is NULL";
+	if (binding_count == 0)
+		return "binding_count is 0";
+	// start_slot past the slots: stops there, so the subtraction can't wrap.
+	if (start_slot > CRGPU_MAX_VERTEX_BINDINGS || CRGPU_MAX_VERTEX_BINDINGS - start_slot < binding_count)
+		return "start_slot + binding_count is past CRGPU_MAX_VERTEX_BINDINGS";
+	for (uint32_t i = 0; i < binding_count; ++i) {
+		const char *refused = crgpu___check_bound_range(
+		    bindings[i].buffer,
+		    bindings[i].offset,
+		    bindings[i].size,
+		    CRGPU_BUFFER_USAGE_VERTEX,
+		    "crgpu_command_list_set_vertex_buffers",
+		    "bindings[].buffer");
+		if (refused)
+			return refused;
+	}
+	return NULL;
+}
+
+const char *crgpu___internal_check_index_buffer_binding(
+    crgpu_buffer buffer,
+    uint64_t offset,
+    uint64_t size,
+    CRGPU_FORMAT format) {
+	if (!buffer)
+		return "the buffer is NULL";
+	if (CR_STALE(buffer, "crgpu_command_list_set_index_buffer", "buffer"))
+		return "the buffer was destroyed";
+	crgpu_buffer_desc desc;
+	if (crgpu_buffer_get_desc(buffer, &desc) != CR_SUCCESS)
+		return "the buffer's desc can't be read";
+	if (!(desc.usage & CRGPU_BUFFER_USAGE_INDEX))
+		return "the buffer wasn't created with CRGPU_BUFFER_USAGE_INDEX";
+	if (format != CRGPU_FORMAT_R16_UINT && format != CRGPU_FORMAT_R32_UINT)
+		return "format is not CRGPU_FORMAT_R16_UINT or CRGPU_FORMAT_R32_UINT";
+	if (offset % (format == CRGPU_FORMAT_R16_UINT ? 2u : 4u) != 0)
+		return "offset is not a multiple of the index size";
+	if (size == 0)
+		return "the size is 0";
+	if (offset > desc.size || desc.size - offset < size)
+		return "offset + size is past the buffer's end";
+	return NULL;
+}
+
 // Whether [state]'s last build has exactly [inputs]' layout: what an update
 // must keep, compared value by value.
 static bool crgpu___rq_same_layout(const crgpu___acceleration_structure_state *state, const crgpu_acceleration_structure_inputs *inputs) {

@@ -630,11 +630,14 @@ void crgpu_command_list_set_scissor_rects(
 void crgpu_command_list_set_vertex_buffers(
     crgpu_command_list cmd,
     uint32_t start_slot,
-    uint32_t view_count,
-    crgpu_buffer_view *buffer_views) {
-	if (!cmd || !buffer_views || view_count == 0)
+    uint32_t binding_count,
+    const crgpu_vertex_buffer_binding *bindings) {
+	if (!cmd)
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_set_vertex_buffers", "cmd"))
+		return;
+	// The refusal's words wait for Carrottus GPU's message channel (card S10).
+	if (crgpu___internal_check_vertex_buffer_bindings(start_slot, binding_count, bindings))
 		return;
 
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
@@ -643,20 +646,16 @@ void crgpu_command_list_set_vertex_buffers(
 
 	// Each slot set on its own, and only where it changes: Metal's validation
 	// refuses setting a buffer the encoder already has at that index, and a
-	// caller rebinding the same buffer between draws is ordinary.
+	// caller rebinding the same buffer between draws is ordinary. The size
+	// has no Metal argument: Carrottus checks it, and the pipeline's stride
+	// is the shader's. The checks keep every slot below
+	// CRGPU_MAX_VERTEX_BINDINGS.
 	id<MTLRenderCommandEncoder> encoder = cmd_list_metal->_active_render_encoder;
-	for (uint32_t i = 0; i < view_count; i++) {
-		crgpu_buffer_view_metal *view_metal = (crgpu_buffer_view_metal *)buffer_views[i];
-		crgpu_buffer_metal *parent_buffer_metal =
-		    view_metal ? (crgpu_buffer_metal *)view_metal->_desc.parent_buffer : NULL;
-		id<MTLBuffer> buffer   = parent_buffer_metal ? parent_buffer_metal->_buffer_mtl : nil;
-		NSUInteger offset      = view_metal ? (NSUInteger)view_metal->_desc.offset_from_parent_buffer : 0;
-		const uint32_t slot    = start_slot + i;
-		if (slot >= CRGPU_MAX_VERTEX_BINDINGS) {
-			[encoder setVertexBuffer:buffer offset:offset atIndex:slot];
-			continue;
-		}
-		if (buffer && buffer == cmd_list_metal->_encoder_vertex_buffers[slot]) {
+	for (uint32_t i = 0; i < binding_count; i++) {
+		id<MTLBuffer> buffer = ((crgpu_buffer_metal *)bindings[i].buffer)->_buffer_mtl;
+		NSUInteger offset    = (NSUInteger)bindings[i].offset;
+		const uint32_t slot  = start_slot + i;
+		if (buffer == cmd_list_metal->_encoder_vertex_buffers[slot]) {
 			if (offset != cmd_list_metal->_encoder_vertex_offsets[slot])
 				[encoder setVertexBufferOffset:offset atIndex:slot];
 		} else {
@@ -669,21 +668,27 @@ void crgpu_command_list_set_vertex_buffers(
 
 void crgpu_command_list_set_index_buffer(
     crgpu_command_list cmd,
-    crgpu_buffer_view buffer_view) {
-	if (!cmd || !buffer_view)
+    crgpu_buffer buffer,
+    uint64_t offset,
+    uint64_t size,
+    CRGPU_FORMAT format) {
+	if (!cmd)
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_set_index_buffer", "cmd"))
 		return;
-	if (CR_STALE(buffer_view, "crgpu_command_list_set_index_buffer", "buffer_view"))
+	// The refusal's words wait for Carrottus GPU's message channel (card S10).
+	if (crgpu___internal_check_index_buffer_binding(buffer, offset, size, format))
 		return;
 
 	// Metal has no bind-ahead-of-time index buffer state the way Vulkan's
 	// vkCmdBindIndexBuffer/D3D12's IASetIndexBuffer do - the index buffer,
 	// its offset, and its element type are all passed directly as arguments
 	// to -drawIndexedPrimitives:... itself (see crgpu_command_list_draw_indexed/
-	// _instanced below). This just remembers the view for that call to use.
+	// _instanced below). This just remembers them for that call to use.
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
-	cmd_list_metal->_bound_index_buffer_view    = (crgpu_buffer_view_metal *)buffer_view;
+	cmd_list_metal->_bound_index_buffer = (crgpu_buffer_metal *)buffer;
+	cmd_list_metal->_bound_index_offset = (NSUInteger)offset;
+	cmd_list_metal->_bound_index_type   = format == CRGPU_FORMAT_R16_UINT ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
 }
 
 // CRGPU_PRIMITIVE_TOPOLOGY_PATCH_LIST has no MTLPrimitiveType: Metal has no
@@ -700,21 +705,6 @@ static MTLPrimitiveType crgpumetal___internal_primitive_type(CRGPU_PRIMITIVE_TOP
 	case CRGPU_PRIMITIVE_TOPOLOGY_POINT_LIST:     return MTLPrimitiveTypePoint;
 	default:                                        return MTLPrimitiveTypeTriangle;
 	}
-}
-
-// Metal has no separate index-format enum the way CRGPU_FORMAT/DXGI_FORMAT
-// do - only two widths exist, inferred from the bound view's stride, same
-// convention the D3D12 backend uses for its own index buffer views.
-static bool crgpumetal___internal_resolve_index_type(uint32_t stride, MTLIndexType *out_type) {
-	if (stride == 4) {
-		*out_type = MTLIndexTypeUInt32;
-		return true;
-	}
-	if (stride == 2) {
-		*out_type = MTLIndexTypeUInt16;
-		return true;
-	}
-	return false;
 }
 
 // The push constant block, to the stages crgpu_command_list_push_graphics_constants has
@@ -795,18 +785,13 @@ void crgpu_command_list_draw_indexed(
 		return;
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
-	crgpu_buffer_view_metal *index_view         = cmd_list_metal->_bound_index_buffer_view;
-	if (!pipeline_metal || !index_view)
-		return;
-	crgpu_buffer_metal *index_buffer_metal = (crgpu_buffer_metal *)index_view->_desc.parent_buffer;
-	if (!index_buffer_metal)
+	crgpu_buffer_metal *index_buffer_metal      = cmd_list_metal->_bound_index_buffer;
+	if (!pipeline_metal || !index_buffer_metal)
 		return;
 
-	MTLIndexType index_type;
-	if (!crgpumetal___internal_resolve_index_type(index_view->_desc.stride, &index_type))
-		return;
+	MTLIndexType index_type  = cmd_list_metal->_bound_index_type;
 	NSUInteger index_size    = (index_type == MTLIndexTypeUInt32) ? 4 : 2;
-	NSUInteger buffer_offset = (NSUInteger)index_view->_desc.offset_from_parent_buffer +
+	NSUInteger buffer_offset = cmd_list_metal->_bound_index_offset +
 	                           (NSUInteger)start_index_location * index_size;
 
 	[cmd_list_metal->_active_render_encoder
@@ -864,18 +849,13 @@ void crgpu_command_list_draw_indexed_instanced(
 		return;
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
-	crgpu_buffer_view_metal *index_view         = cmd_list_metal->_bound_index_buffer_view;
-	if (!pipeline_metal || !index_view)
-		return;
-	crgpu_buffer_metal *index_buffer_metal = (crgpu_buffer_metal *)index_view->_desc.parent_buffer;
-	if (!index_buffer_metal)
+	crgpu_buffer_metal *index_buffer_metal      = cmd_list_metal->_bound_index_buffer;
+	if (!pipeline_metal || !index_buffer_metal)
 		return;
 
-	MTLIndexType index_type;
-	if (!crgpumetal___internal_resolve_index_type(index_view->_desc.stride, &index_type))
-		return;
+	MTLIndexType index_type  = cmd_list_metal->_bound_index_type;
 	NSUInteger index_size    = (index_type == MTLIndexTypeUInt32) ? 4 : 2;
-	NSUInteger buffer_offset = (NSUInteger)index_view->_desc.offset_from_parent_buffer +
+	NSUInteger buffer_offset = cmd_list_metal->_bound_index_offset +
 	                           (NSUInteger)start_index_location * index_size;
 
 	[cmd_list_metal->_active_render_encoder
@@ -1220,17 +1200,11 @@ void crgpu_command_list_draw_indexed_indirect(
 		return;
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
-	crgpu_buffer_view_metal *index_view       = cmd_list_metal->_bound_index_buffer_view;
-	if (!pipeline_metal || !index_view)
-		return;
-	crgpu_buffer_metal *index_buffer_metal = (crgpu_buffer_metal *)index_view->_desc.parent_buffer;
-	if (!index_buffer_metal)
+	crgpu_buffer_metal *index_buffer_metal    = cmd_list_metal->_bound_index_buffer;
+	if (!pipeline_metal || !index_buffer_metal)
 		return;
 	crgpu_buffer_metal *buffer_metal = (crgpu_buffer_metal *)buffer;
-
-	MTLIndexType index_type;
-	if (!crgpumetal___internal_resolve_index_type(index_view->_desc.stride, &index_type))
-		return;
+	MTLIndexType index_type          = cmd_list_metal->_bound_index_type;
 
 	MTLPrimitiveType primitive_type =
 	    crgpumetal___internal_primitive_type(pipeline_metal->_desc.primitive_topology);
@@ -1240,7 +1214,7 @@ void crgpu_command_list_draw_indexed_indirect(
 		    drawIndexedPrimitives:primitive_type
 		               indexType:index_type
 		             indexBuffer:index_buffer_metal->_buffer_mtl
-		       indexBufferOffset:(NSUInteger)index_view->_desc.offset_from_parent_buffer
+		       indexBufferOffset:cmd_list_metal->_bound_index_offset
 		          indirectBuffer:buffer_metal->_buffer_mtl
 		    indirectBufferOffset:offset + (uint64_t)i * stride];
 	}

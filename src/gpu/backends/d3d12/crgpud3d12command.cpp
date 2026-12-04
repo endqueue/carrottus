@@ -201,7 +201,6 @@ CR_RESULT crgpu_command_list_create(
     pResult->_allocator = allocator;
     pResult->_scratch_barriers = eq::array<D3D12_RESOURCE_BARRIER>(&allocator->_device->_eq_allocator);
     pResult->_scratch_rects = eq::array<D3D12_RECT>(&allocator->_device->_eq_allocator);
-    pResult->_scratch_vb_views = eq::array<D3D12_VERTEX_BUFFER_VIEW>(&allocator->_device->_eq_allocator);
     pResult->_scratch_geometries = eq::array<D3D12_RAYTRACING_GEOMETRY_DESC>(&allocator->_device->_eq_allocator);
     pResult->_scratch_addresses = eq::array<D3D12_GPU_VIRTUAL_ADDRESS>(&allocator->_device->_eq_allocator);
     if (FAILED(pResult->_allocator->_device->_d3d_device->CreateCommandList1(
@@ -244,6 +243,12 @@ void crgpu_command_list_begin(crgpu_command_list cmd)
 #endif
 	cmd->_d3d_cmd_list->Reset(
 	    cmd->_allocator->_d3d_cmd_allocator.Get(), nullptr);
+	// A list begins with no vertex buffer bound and no pipeline.
+	memset(cmd->_vb_slots, 0, sizeof(cmd->_vb_slots));
+	memset(cmd->_vb_pipeline_strides, 0, sizeof(cmd->_vb_pipeline_strides));
+	memset(cmd->_vb_set_strides, 0, sizeof(cmd->_vb_set_strides));
+	cmd->_vb_bound = 0;
+	cmd->_vb_dirty = 0;
 }
 void crgpu_command_list_end(crgpu_command_list cmd)
 {
@@ -313,37 +318,75 @@ void crgpu_command_list_set_scissor_rects(
 	cmd->_d3d_cmd_list->RSSetScissorRects(
 	    static_cast<UINT>(scissor_rect_count), d3dRects);
 }
+void crgpu_d3d12___flush_vertex_buffers(crgpu_command_list_d3d12 *cmd) {
+	if (!cmd->_vb_dirty)
+		return;
+	uint32_t first = 0;
+	while (!(cmd->_vb_dirty & (1u << first)))
+		++first;
+	uint32_t last = CRGPU_MAX_VERTEX_BINDINGS - 1;
+	while (!(cmd->_vb_dirty & (1u << last)))
+		--last;
+	D3D12_VERTEX_BUFFER_VIEW views[CRGPU_MAX_VERTEX_BINDINGS];
+	for (uint32_t slot = first; slot <= last; ++slot) {
+		views[slot - first].BufferLocation = cmd->_vb_slots[slot].address;
+		views[slot - first].SizeInBytes    = cmd->_vb_slots[slot].size;
+		views[slot - first].StrideInBytes  = cmd->_vb_pipeline_strides[slot];
+		cmd->_vb_set_strides[slot]         = cmd->_vb_pipeline_strides[slot];
+	}
+	cmd->_d3d_cmd_list->IASetVertexBuffers(first, last - first + 1, views);
+	cmd->_vb_dirty = 0;
+}
+
+void crgpu_d3d12___vertex_strides_bound(crgpu_command_list_d3d12 *cmd, const UINT *strides) {
+	for (uint32_t slot = 0; slot < CRGPU_MAX_VERTEX_BINDINGS; ++slot) {
+		cmd->_vb_pipeline_strides[slot] = strides[slot];
+		if ((cmd->_vb_bound & (1u << slot)) && cmd->_vb_set_strides[slot] != strides[slot])
+			cmd->_vb_dirty |= 1u << slot;
+	}
+}
+
 void crgpu_command_list_set_vertex_buffers(
     crgpu_command_list cmd,
     uint32_t start_slot,
-    uint32_t view_count,
-    crgpu_buffer_view *buffer_views) {
-	if (!cmd || !view_count || !buffer_views)
+    uint32_t binding_count,
+    const crgpu_vertex_buffer_binding *bindings) {
+	if (!cmd)
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_set_vertex_buffers", "cmd"))
 		return;
-	cmd->_scratch_vb_views.clear();
-	if (cmd->_scratch_vb_views.resize(view_count) != EQ_SUCCESS)
+	// The refusal's words wait for Carrottus GPU's message channel (card S10).
+	if (crgpu___internal_check_vertex_buffer_bindings(start_slot, binding_count, bindings))
 		return;
-	D3D12_VERTEX_BUFFER_VIEW *d3dVbViews = cmd->_scratch_vb_views.data;
-	for (uint32_t i = 0; i < view_count; ++i)
-		d3dVbViews[i] = buffer_views[i]->_d3d_view._vb;
-	cmd->_d3d_cmd_list->IASetVertexBuffers(
-		static_cast<UINT>(start_slot),
-		static_cast<UINT>(view_count),
-		d3dVbViews
-	);
+	for (uint32_t i = 0; i < binding_count; ++i) {
+		const uint32_t slot = start_slot + i;
+		// D3D12's SizeInBytes is a UINT: a larger range is bound as the
+		// most it can name, which no draw reads past anyway.
+		const uint64_t size = bindings[i].size;
+		cmd->_vb_slots[slot].address = bindings[i].buffer->_d3d_gpu_address + bindings[i].offset;
+		cmd->_vb_slots[slot].size    = size > UINT32_MAX ? UINT32_MAX : (UINT)size;
+		cmd->_vb_bound |= 1u << slot;
+		cmd->_vb_dirty |= 1u << slot;
+	}
 }
 void crgpu_command_list_set_index_buffer(
     crgpu_command_list cmd,
-    crgpu_buffer_view buffer_view) {
-	if (!cmd || !buffer_view)
+    crgpu_buffer buffer,
+    uint64_t offset,
+    uint64_t size,
+    CRGPU_FORMAT format) {
+	if (!cmd)
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_set_index_buffer", "cmd"))
 		return;
-	if (CR_STALE(buffer_view, "crgpu_command_list_set_index_buffer", "buffer_view"))
+	// The refusal's words wait for Carrottus GPU's message channel (card S10).
+	if (crgpu___internal_check_index_buffer_binding(buffer, offset, size, format))
 		return;
-	cmd->_d3d_cmd_list->IASetIndexBuffer(&buffer_view->_d3d_view._ib);
+	D3D12_INDEX_BUFFER_VIEW view = {};
+	view.BufferLocation = buffer->_d3d_gpu_address + offset;
+	view.SizeInBytes    = size > UINT32_MAX ? UINT32_MAX : (UINT)size;
+	view.Format         = format == CRGPU_FORMAT_R16_UINT ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+	cmd->_d3d_cmd_list->IASetIndexBuffer(&view);
 }
 void crgpu_command_list_draw(
     crgpu_command_list cmd,
@@ -353,6 +396,7 @@ void crgpu_command_list_draw(
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_draw", "cmd"))
 		return;
+	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->DrawInstanced(
 	    vertex_count, 1, start_vertex_location, 0);
 }
@@ -365,6 +409,7 @@ void crgpu_command_list_draw_indexed(
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_indexed", "cmd"))
 		return;
+	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->DrawIndexedInstanced(
 		index_count, 1, start_index_location, base_vertex_location, 0);
 }
@@ -378,6 +423,7 @@ void crgpu_command_list_draw_instanced(
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_instanced", "cmd"))
 		return;
+	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->DrawInstanced(
 		vertex_count_per_instance,
 		instance_count,
@@ -395,6 +441,7 @@ void crgpu_command_list_draw_indexed_instanced(
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_indexed_instanced", "cmd"))
 		return;
+	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->DrawIndexedInstanced(
 		index_count_per_instance,
 		instance_count,
@@ -453,6 +500,7 @@ void crgpu_command_list_dispatch_mesh(
 	// DispatchMesh is declared on ID3D12GraphicsCommandList6 - _d3d_cmd_list
 	// is stored as the newer ID3D12GraphicsCommandList10 (crgpud3d12.hpp),
 	// which already inherits it, so no QueryInterface is needed here.
+	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->DispatchMesh(group_count_x, group_count_y, group_count_z);
 }
 #endif
@@ -597,6 +645,7 @@ void crgpu_command_list_draw_indirect(
 	    crgpu_d3d12___get_draw_indirect_signature(cmd->_allocator->_device, false, stride);
 	if (!signature)
 		return;
+	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->ExecuteIndirect(
 	    signature, draw_count, buffer->_d3d_resource.Get(), offset, nullptr, 0);
 }
@@ -621,6 +670,7 @@ void crgpu_command_list_draw_indexed_indirect(
 	    crgpu_d3d12___get_draw_indirect_signature(cmd->_allocator->_device, true, stride);
 	if (!signature)
 		return;
+	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->ExecuteIndirect(
 	    signature, draw_count, buffer->_d3d_resource.Get(), offset, nullptr, 0);
 }
@@ -860,6 +910,9 @@ void crgpu_command_list_execute_bundle(
 	if (CR_STALE(bundle, "crgpu_command_list_execute_bundle", "bundle"))
 		return;
 	cmd->_d3d_cmd_list->ExecuteBundle(bundle->_d3d_cmd_list.Get());
+	// What the bundle bound stays bound after it on D3D12: the list's own
+	// vertex buffers are set again at its next draw.
+	cmd->_vb_dirty |= cmd->_vb_bound;
 }
 #endif // CRGPU_EXT_BUNDLES
 }

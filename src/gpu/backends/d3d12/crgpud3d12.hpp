@@ -431,19 +431,47 @@ typedef struct crgpu_command_list_t {
 	UINT _resolve_count;
 	D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS _resolve_regions[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
 
+	// The vertex buffer slots (card S97): what crgpu_command_list_set_vertex_buffers
+	// bound in each (an address and a size; 0 and 0 for none), and the
+	// strides of the graphics pipeline bound last (0 for a slot it reads
+	// nothing from, or with none bound). D3D12's view takes a stride the
+	// bind doesn't have, so the views are made at the next draw
+	// (crgpu_d3d12___flush_vertex_buffers) for the slots in _vb_dirty: those
+	// bound since, and those a pipeline of another stride was bound over.
+	// _vb_set_strides is the stride each slot's view was last set with.
+	// Cleared by crgpu_command_list_begin. Not verified yet (card X64):
+	// written on Fedora, not compiled.
+	struct vb_slot {
+		D3D12_GPU_VIRTUAL_ADDRESS address;
+		UINT size;
+	} _vb_slots[CRGPU_MAX_VERTEX_BINDINGS];
+	UINT _vb_pipeline_strides[CRGPU_MAX_VERTEX_BINDINGS];
+	UINT _vb_set_strides[CRGPU_MAX_VERTEX_BINDINGS];
+	uint32_t _vb_bound;
+	uint32_t _vb_dirty;
+
 	// What a recording call converts the caller's array into before D3D12
-	// takes it: barriers, scissor rectangles, vertex buffer views. Each
+	// takes it: barriers, scissor rectangles. Each
 	// keeps its capacity from call to call, on the device's _eq_allocator,
 	// so recording allocates only until the largest call has been seen.
 	// Cleared by each call that uses it; nothing is kept between calls.
 	eq::array<D3D12_RESOURCE_BARRIER> _scratch_barriers;
 	eq::array<D3D12_RECT> _scratch_rects;
-	eq::array<D3D12_VERTEX_BUFFER_VIEW> _scratch_vb_views;
 	// An acceleration structure build's geometries and a size write's
 	// addresses (crgpud3d12raytracing.cpp), the same way.
 	eq::array<D3D12_RAYTRACING_GEOMETRY_DESC> _scratch_geometries;
 	eq::array<D3D12_GPU_VIRTUAL_ADDRESS> _scratch_addresses;
 } crgpu_command_list_d3d12;
+
+// Sets the dirty vertex buffer slots' views (crgpu_command_list_d3d12::_vb_dirty)
+// with the bound pipeline's strides, by one IASetVertexBuffers over the
+// slots from the lowest dirty one to the highest; called by every draw
+// before it is recorded. No allocation.
+void crgpu_d3d12___flush_vertex_buffers(crgpu_command_list_d3d12 *cmd);
+
+// Takes [strides], the graphics pipeline just bound's per slot, marking
+// dirty each bound slot whose view was set with another stride.
+void crgpu_d3d12___vertex_strides_bound(crgpu_command_list_d3d12 *cmd, const UINT *strides);
 
 // [state] as a barrier recorded on [cmd] may name it. A compute list takes
 // no state only the pixel shader reads (D3D12's table of the states each

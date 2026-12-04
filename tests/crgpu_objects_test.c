@@ -679,6 +679,16 @@ static crgpu_buffer_view make_view(crgpu_buffer buffer, uint64_t offset, uint64_
 	return view;
 }
 
+// A vertex buffer slot's binding of [size] bytes of [buffer] from [offset]:
+// no view (card S97).
+static crgpu_vertex_buffer_binding make_binding(crgpu_buffer buffer, uint64_t offset, uint64_t size) {
+	crgpu_vertex_buffer_binding binding;
+	binding.buffer = buffer;
+	binding.offset = offset;
+	binding.size   = size;
+	return binding;
+}
+
 static crgpu_image make_image(crgpu_device device, crgpu_heap heap, CRGPU_IMAGE_USAGE usage, CRGPU_FORMAT format, uint32_t width, uint32_t height,
                                 const char *name) {
 	crgpu_image_desc desc;
@@ -1080,7 +1090,8 @@ typedef struct draw_frame {
 	crgpu_image target, copy, depth, texture;
 	crgpu_image_view target_view, depth_view;
 	crgpu_buffer vertex_upload, vertices, texel_upload, indirect, readback_target, readback_copy;
-	crgpu_buffer_view corners, indices, instances[8];
+	crgpu_vertex_buffer_binding corners, instances[8];
+	crgpu_buffer indices;
 	uint64_t texel_row_pitch, row_pitch;
 	crgpu_timestamp_set timestamps;
 } draw_frame;
@@ -1160,8 +1171,8 @@ static void record_frame(crgpu_command_list cmd, void *context) {
 
 	crgpu_command_list_bind_graphics_pipeline(cmd, f->plain);
 	crgpu_command_list_bind_graphics_descriptor_sets(cmd, f->plain, 0, &f->set, 1);
-	crgpu_command_list_set_index_buffer(cmd, f->indices);
-	crgpu_buffer_view views[2] = {f->corners, f->instances[0]};
+	crgpu_command_list_set_index_buffer(cmd, f->indices, 0, 12 * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT);
+	crgpu_vertex_buffer_binding views[2] = {f->corners, f->instances[0]};
 
 	// Row 0, each call in its own colour.
 	// (0, 0): a plain draw of six corners.
@@ -1430,7 +1441,7 @@ static void test_draw_frame(crgpu_device device, crgpu_command_queue queue, crgp
 		// Past the heap's start, at the alignment asked for.
 		CHECK(crgpu_buffer_create_placed(buffer_heap, needs.alignment, &desc, &f.vertices) == CR_SUCCESS);
 	}
-	f.corners = make_view(f.vertices, 0, sizeof(cell), sizeof(corners));
+	f.corners = make_binding(f.vertices, 0, sizeof(corners));
 	// The instances: one list per draw call, a cell each. (-1, -1) is off
 	// the target: what a draw that ignored its first instance would draw.
 	static const cell instances[8][3] = {
@@ -1450,10 +1461,10 @@ static void test_draw_frame(crgpu_device device, crgpu_command_queue queue, crgp
 	memcpy(instance_data + 8 * 3, bounded, sizeof(bounded));
 	crgpu_buffer instance_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(instance_data), instance_data);
 	for (int i = 0; i < 8; ++i)
-		f.instances[i] = make_view(instance_buffer, (uint64_t)i * 3 * sizeof(cell), sizeof(cell), (i == 7 ? 6 : 3) * sizeof(cell));
+		f.instances[i] = make_binding(instance_buffer, (uint64_t)i * 3 * sizeof(cell), (i == 7 ? 6 : 3) * sizeof(cell));
 	static const uint16_t indices[12] = {0, 1, 2, 2, 1, 3, 0, 1, 2, 2, 1, 3};
 	crgpu_buffer index_buffer       = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_INDEX, sizeof(indices), indices);
-	f.indices                         = make_view(index_buffer, 0, sizeof(uint16_t), sizeof(indices));
+	f.indices                         = index_buffer;
 	// Indirect arguments: two draws 32 bytes apart at 0, two indexed draws
 	// 20 bytes apart at 64.
 	uint8_t indirect[104];
@@ -1573,8 +1584,8 @@ static void test_draw_frame(crgpu_device device, crgpu_command_queue queue, crgp
 	else
 		printf("crgpu_objects_test: the device has no pass timestamps, they are not run\n");
 
-	const bool ready = f.plain && f.depth_tested && f.set && f.vertex_upload && f.vertices && f.corners && f.indices && f.indirect && f.texel_upload &&
-	                   f.target_view && f.depth_view && f.copy && f.readback_target && f.readback_copy && instance_buffer && f.instances[7];
+	const bool ready = f.plain && f.depth_tested && f.set && f.vertex_upload && f.vertices && f.indices && f.indirect && f.texel_upload &&
+	                   f.target_view && f.depth_view && f.copy && f.readback_target && f.readback_copy && instance_buffer;
 	CHECK(ready);
 	if (ready) {
 		run_once(queue, allocator, cmd, record_uploads, &f);
@@ -1607,12 +1618,8 @@ static void test_draw_frame(crgpu_device device, crgpu_command_queue queue, crgp
 	crgpu_buffer_destroy(f.texel_upload);
 	crgpu_buffer_destroy(uniform);
 	crgpu_buffer_destroy(f.indirect);
-	crgpu_buffer_view_destroy(f.indices);
 	crgpu_buffer_destroy(index_buffer);
-	for (int i = 0; i < 8; ++i)
-		crgpu_buffer_view_destroy(f.instances[i]);
 	crgpu_buffer_destroy(instance_buffer);
-	crgpu_buffer_view_destroy(f.corners);
 	crgpu_buffer_destroy(f.vertices);
 	crgpu_heap_destroy(buffer_heap);
 	crgpu_buffer_destroy(f.vertex_upload);
@@ -2252,7 +2259,7 @@ typedef struct clip_run {
 	crgpu_graphics_pipeline pipeline;
 	crgpu_image target, depth;
 	crgpu_image_view target_view, depth_view;
-	crgpu_buffer_view vertices;
+	crgpu_vertex_buffer_binding vertices;
 	crgpu_buffer readback;
 	uint64_t row_pitch;
 	uint32_t which;
@@ -2364,7 +2371,7 @@ static void test_clip_depth(crgpu_device device, crgpu_command_queue queue, crgp
 			corners[c * 6 + v][3] = k->w;
 		}
 	crgpu_buffer vertex_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(corners), corners);
-	r.vertices                   = make_view(vertex_buffer, 0, 4 * sizeof(float), sizeof(corners));
+	r.vertices                   = make_binding(vertex_buffer, 0, sizeof(corners));
 	r.target = make_image(device, NULL, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC, CRGPU_FORMAT_R8G8B8A8_UNORM, CLIP_SIZE,
 	                      CLIP_SIZE, "clip target");
 	r.depth       = make_image(device, NULL, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, CRGPU_FORMAT_D32_FLOAT, CLIP_SIZE, CLIP_SIZE, "clip depth");
@@ -2380,7 +2387,7 @@ static void test_clip_depth(crgpu_device device, crgpu_command_queue queue, crgp
 		for (uint32_t m = 0; m < 3; ++m)
 			pipelines[m] = clip_pipeline(device, vertex, fragment, m);
 	uint32_t wrong = 0;
-	if (pipelines[0] && pipelines[1] && pipelines[2] && r.vertices && r.target_view && r.depth_view && r.readback) {
+	if (pipelines[0] && pipelines[1] && pipelines[2] && r.vertices.buffer && r.target_view && r.depth_view && r.readback) {
 		for (uint32_t p = 0; p < 3; ++p)
 			for (uint32_t c = 0; c < CLIP_CASES; ++c) {
 				r.pipeline     = pipelines[p];
@@ -2415,7 +2422,6 @@ static void test_clip_depth(crgpu_device device, crgpu_command_queue queue, crgp
 	crgpu_image_view_destroy(r.target_view);
 	crgpu_image_destroy(r.depth);
 	crgpu_image_destroy(r.target);
-	crgpu_buffer_view_destroy(r.vertices);
 	crgpu_buffer_destroy(vertex_buffer);
 	crgpu_shader_module_destroy(fragment);
 	crgpu_shader_module_destroy(vertex);
@@ -2462,7 +2468,7 @@ typedef struct ds_run {
 	crgpu_image target, depth;
 	crgpu_image_view target_view, depth_view, depth_sampled_view;
 	crgpu_buffer vertex_buffer;
-	crgpu_buffer_view vertices;
+	crgpu_vertex_buffer_binding vertices;
 	crgpu_buffer readback;
 	uint64_t row_pitch;
 	crgpu_descriptor_set set;
@@ -2763,7 +2769,7 @@ static bool ds_setup(ds_run *r, crgpu_device device, crgpu_adapter adapter, crgp
 	ds_quad(quads[DS_QUAD_FRONT], -1.0f, -1.0f, 0.0f, 1.0f, 0.5f, false);
 	ds_quad(quads[DS_QUAD_BACK], 0.0f, -1.0f, 1.0f, 1.0f, 0.5f, true);
 	r->vertex_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(quads), quads);
-	r->vertices      = make_view(r->vertex_buffer, 0, 4 * sizeof(float), sizeof(quads));
+	r->vertices      = make_binding(r->vertex_buffer, 0, sizeof(quads));
 	r->target = make_image(device, NULL, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC, CRGPU_FORMAT_R8G8B8A8_UNORM, DS_SIZE,
 	                       DS_SIZE, "read-only depth target");
 	r->depth  = ds_make_depth(device, r->format);
@@ -2804,7 +2810,7 @@ static bool ds_setup(ds_run *r, crgpu_device device, crgpu_adapter adapter, crgp
 		d                 = ds_pipeline_desc(vertex, clip_fragment, NULL, r->format, true, true, CRGPU_COMPARE_OP_ALWAYS, &s_equal, "ds depth write eq");
 		r->depth_write_eq = ds_pipeline(device, &d);
 	}
-	return r->vertices && r->target_view && r->depth_view && r->depth_sampled_view && r->readback && r->write && r->read && r->probe &&
+	return r->vertices.buffer && r->target_view && r->depth_view && r->depth_sampled_view && r->readback && r->write && r->read && r->probe &&
 	       (!layout || r->set) && (!r->stencil || (r->read_stencil && r->stencil_equal && r->depth_write_eq));
 }
 
@@ -2821,7 +2827,6 @@ static void ds_teardown(ds_run *r) {
 	crgpu_image_view_destroy(r->target_view);
 	crgpu_image_destroy(r->depth);
 	crgpu_image_destroy(r->target);
-	crgpu_buffer_view_destroy(r->vertices);
 	crgpu_buffer_destroy(r->vertex_buffer);
 }
 
@@ -3321,7 +3326,7 @@ typedef struct ms_run {
 	crgpu_command_list cmd;
 	crgpu_shader_module vertex, fragment;
 	crgpu_buffer vertex_buffer;
-	crgpu_buffer_view vertices;
+	crgpu_vertex_buffer_binding vertices;
 	crgpu_buffer probe; // ds_pass_open()'s
 	CRGPU_RESOLVE_MODES depth_modes;
 	CRGPU_FORMAT_CAPABILITIES color_caps, depth_caps;
@@ -4128,9 +4133,9 @@ static void test_multisample(crgpu_adapter adapter, crgpu_device device, crgpu_c
 	m.vertex   = make_module(device, &crgpu_test_objects_clip_vert, "ms vertex");
 	m.fragment = make_module(device, &crgpu_test_objects_clip_frag, "ms fragment");
 	m.vertex_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(ms_vertices), ms_vertices);
-	m.vertices      = make_view(m.vertex_buffer, 0, 4 * sizeof(float), sizeof(ms_vertices));
+	m.vertices      = make_binding(m.vertex_buffer, 0, sizeof(ms_vertices));
 	m.probe         = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE, 64, NULL);
-	if (m.vertex && m.fragment && m.vertices && m.probe) {
+	if (m.vertex && m.fragment && m.vertices.buffer && m.probe) {
 		test_multisample_image_refusals(&m);
 		test_multisample_pipeline_refusals(&m);
 		const uint32_t counts[3] = {2, 4, 8};
@@ -4184,7 +4189,6 @@ static void test_multisample(crgpu_adapter adapter, crgpu_device device, crgpu_c
 		CHECK(!"the multisample tests' objects were made");
 	}
 	crgpu_buffer_destroy(m.probe);
-	crgpu_buffer_view_destroy(m.vertices);
 	crgpu_buffer_destroy(m.vertex_buffer);
 	crgpu_shader_module_destroy(m.fragment);
 	crgpu_shader_module_destroy(m.vertex);
@@ -4278,8 +4282,8 @@ static int provoke_sample_count_mismatch(crgpu_adapter adapter) {
 	m.vertex        = make_module(device, &crgpu_test_objects_clip_vert, "provoke vertex");
 	m.fragment      = make_module(device, &crgpu_test_objects_clip_frag, "provoke fragment");
 	m.vertex_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(ms_vertices), ms_vertices);
-	m.vertices      = make_view(m.vertex_buffer, 0, 4 * sizeof(float), sizeof(ms_vertices));
-	if (m.queue && m.cmd && m.vertex && m.fragment && m.vertices) {
+	m.vertices      = make_binding(m.vertex_buffer, 0, sizeof(ms_vertices));
+	if (m.queue && m.cmd && m.vertex && m.fragment && m.vertices.buffer) {
 		ms_draw d;
 		memset(&d, 0, sizeof(d));
 		d.m        = &m;
@@ -4288,7 +4292,6 @@ static int provoke_sample_count_mismatch(crgpu_adapter adapter) {
 		ms_draw_run(&d, "provoked");
 		printf("crgpu_objects_test: provoked: a pipeline of one sample drawn in a pass of four\n");
 	}
-	crgpu_buffer_view_destroy(m.vertices);
 	crgpu_buffer_destroy(m.vertex_buffer);
 	crgpu_shader_module_destroy(m.fragment);
 	crgpu_shader_module_destroy(m.vertex);
@@ -4966,7 +4969,7 @@ typedef struct dual_run {
 	crgpu_image target;
 	crgpu_image_view target_view;
 	crgpu_buffer readback;
-	crgpu_buffer_view corners, cells[DUAL_DRAWS];
+	crgpu_vertex_buffer_binding corners, cells[DUAL_DRAWS];
 	uint64_t row_pitch;
 } dual_run;
 
@@ -5084,7 +5087,7 @@ static void record_dual_source(crgpu_command_list cmd, void *context) {
 	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
 	for (uint32_t i = 0; i < DUAL_DRAWS; ++i) {
 		crgpu_command_list_bind_graphics_pipeline(cmd, r->pipelines[i]);
-		crgpu_buffer_view views[2] = {r->corners, r->cells[i]};
+		crgpu_vertex_buffer_binding views[2] = {r->corners, r->cells[i]};
 		crgpu_command_list_set_vertex_buffers(cmd, 0, 2, views);
 		crgpu_command_list_push_graphics_constants(cmd, r->pipelines[i], 0, sizeof(draw_push), &r->pushes[i]);
 		crgpu_command_list_draw(cmd, 6, 0);
@@ -5150,9 +5153,9 @@ static void test_dual_source_draws(crgpu_device device) {
 	static const cell cells[DUAL_DRAWS] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}};
 	crgpu_buffer corner_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(corners), corners);
 	crgpu_buffer cell_buffer   = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(cells), cells);
-	r.corners                  = make_view(corner_buffer, 0, sizeof(cell), sizeof(corners));
+	r.corners                  = make_binding(corner_buffer, 0, sizeof(corners));
 	for (uint32_t i = 0; i < DUAL_DRAWS; ++i)
-		r.cells[i] = make_view(cell_buffer, (uint64_t)i * sizeof(cell), sizeof(cell), sizeof(cell));
+		r.cells[i] = make_binding(cell_buffer, (uint64_t)i * sizeof(cell), sizeof(cell));
 
 	crgpu_image_desc image_desc;
 	memset(&image_desc, 0, sizeof(image_desc));
@@ -5175,7 +5178,7 @@ static void test_dual_source_draws(crgpu_device device) {
 		crgpu_image_get_buffer_copy_size(r.target, 0, &r.row_pitch, &total);
 		r.readback = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, total, NULL);
 	}
-	if (made && queue && cmd && r.target_view && r.readback && r.corners && r.cells[DUAL_DRAWS - 1]) {
+	if (made && queue && cmd && r.target_view && r.readback && corner_buffer && cell_buffer) {
 		run_once(queue, allocator, cmd, record_dual_source, &r);
 		void *mapped = NULL;
 		CHECK(crgpu_buffer_map(r.readback, 0, total, &mapped) == CR_SUCCESS);
@@ -5203,9 +5206,6 @@ static void test_dual_source_draws(crgpu_device device) {
 	crgpu_buffer_destroy(r.readback);
 	crgpu_image_view_destroy(r.target_view);
 	crgpu_image_destroy(r.target);
-	for (uint32_t i = 0; i < DUAL_DRAWS; ++i)
-		crgpu_buffer_view_destroy(r.cells[i]);
-	crgpu_buffer_view_destroy(r.corners);
 	crgpu_buffer_destroy(cell_buffer);
 	crgpu_buffer_destroy(corner_buffer);
 	for (uint32_t i = 0; i < DUAL_DRAWS; ++i)
@@ -5354,6 +5354,290 @@ static void test_dual_source(crgpu_adapter adapter, CRGPU_FEATURES supported) {
 			test_dual_source_draws(device);
 		crgpu_device_destroy(device);
 	}
+}
+
+// ---- Vertex and index binds by buffer, offset and size (card S97) ----------
+
+// An 8 x 8 R8G8B8A8_UNORM target, a cell a pixel (the draw vertex shader's
+// grid), cleared to black. Every draw takes its corners and cells from
+// ranges of two buffers, with no view: offsets past the start, a cell
+// buffer read at three offsets, a second pipeline of another stride over
+// the same bound slot, 16- and 32-bit indices at offsets, direct and
+// indirect, and the refused binds leaving the last good one bound.
+#define BIND_SIZE 8u
+
+typedef struct bind_run {
+	crgpu_graphics_pipeline narrow, wide; // slot 1's stride: a cell, two cells
+	crgpu_buffer vertices, cells, indices, indirect;
+	crgpu_image target;
+	crgpu_image_view target_view;
+	crgpu_buffer readback;
+	uint64_t row_pitch;
+} bind_run;
+
+// The vertex buffer: two cells of padding, the six corners of a quad, then
+// its four corners for the indexed draws.
+#define BIND_SIX_AT (2 * sizeof(cell))
+#define BIND_FOUR_AT (BIND_SIX_AT + 6 * sizeof(cell))
+// The index buffer: six 16-bit indices at byte 6, six 32-bit ones at 20.
+#define BIND_INDEX16_AT 6u
+#define BIND_INDEX32_AT 20u
+#define BIND_INDEX_BYTES 48u
+
+static crgpu_graphics_pipeline bind_pipeline(crgpu_device device, crgpu_shader_module vertex, crgpu_shader_module fragment, uint32_t cell_stride) {
+	crgpu_graphics_pipeline_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type                           = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC;
+	desc.debug_name                          = "bind ranges";
+	desc.vertex_module                       = vertex;
+	desc.fragment_module                     = fragment;
+	desc.vertex_attributes[0].location       = 0;
+	desc.vertex_attributes[0].binding        = 0;
+	desc.vertex_attributes[0].format         = CRGPU_FORMAT_R32G32_FLOAT;
+	desc.vertex_attributes[1].location       = 1;
+	desc.vertex_attributes[1].binding        = 1;
+	desc.vertex_attributes[1].format         = CRGPU_FORMAT_R32G32_FLOAT;
+	desc.vertex_attribute_count              = 2;
+	desc.vertex_bindings[0].binding          = 0;
+	desc.vertex_bindings[0].stride           = sizeof(cell);
+	desc.vertex_bindings[1].binding          = 1;
+	desc.vertex_bindings[1].stride           = cell_stride;
+	desc.vertex_bindings[1].per_instance     = true;
+	desc.vertex_binding_count                = 2;
+	desc.primitive_topology                  = CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	desc.cull_mode                           = CRGPU_CULL_MODE_NONE;
+	desc.color_attachment_formats[0]         = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	desc.color_attachment_count              = 1;
+	desc.push_constant_ranges[0].stage_flags = CRGPU_SHADER_STAGE_VERTEX | CRGPU_SHADER_STAGE_FRAGMENT;
+	desc.push_constant_ranges[0].size        = sizeof(draw_push);
+	desc.push_constant_range_count           = 1;
+	crgpu_graphics_pipeline pipeline         = NULL;
+	CHECK(crgpu_graphics_pipeline_create(device, &desc, &pipeline) == CR_SUCCESS);
+	return pipeline;
+}
+
+// Slot 0 the six corners or the four, slot 1 the cells from cell [first].
+static void bind_slots(crgpu_command_list cmd, const bind_run *r, bool four, uint32_t first) {
+	crgpu_vertex_buffer_binding bindings[2];
+	bindings[0] = make_binding(r->vertices, four ? BIND_FOUR_AT : BIND_SIX_AT, (four ? 4 : 6) * sizeof(cell));
+	bindings[1] = make_binding(r->cells, (uint64_t)first * sizeof(cell), (12u - first) * sizeof(cell));
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 2, bindings);
+}
+
+static void record_bind_ranges(crgpu_command_list cmd, void *context) {
+	bind_run *r = (bind_run *)context;
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                       = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.color_attachments[0].image_view = r->target_view;
+	pass.color_attachments[0].load_op    = CRGPU_LOAD_OP_CLEAR;
+	pass.color_attachments[0].store_op   = CRGPU_STORE_OP_STORE;
+	pass.color_attachments[0].clear_color[3] = 1.0f;
+	pass.color_attachment_count = 1;
+	pass.width                  = BIND_SIZE;
+	pass.height                 = BIND_SIZE;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	CRGPU_VIEWPORT viewport = {0.0f, 0.0f, (float)BIND_SIZE, (float)BIND_SIZE, 0.0f, 1.0f};
+	crgpu_command_list_set_viewports(cmd, 0, 1, &viewport);
+	CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)BIND_SIZE, (float)BIND_SIZE};
+	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
+
+	// Bound before any pipeline: (0, 0) and (1, 0) red.
+	bind_slots(cmd, r, false, 0);
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->narrow);
+	push_draw(cmd, r->narrow, 1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.0f);
+	crgpu_command_list_draw_instanced(cmd, 6, 2, 0, 0);
+	// The same cell buffer two cells on: (2, 0) green.
+	bind_slots(cmd, r, false, 2);
+	push_draw(cmd, r->narrow, 0.0f, 1.0f, 0.0f, 1.0f, 0.5f, 0.0f);
+	crgpu_command_list_draw_instanced(cmd, 6, 1, 0, 0);
+	// Cells 4 and 5 with a cell's stride, (0, 2) and (1, 2) blue; then the
+	// wide pipeline over the same bound slot, cells 4 and 6, (0, 2) and
+	// (2, 2) yellow.
+	bind_slots(cmd, r, false, 4);
+	push_draw(cmd, r->narrow, 0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.0f);
+	crgpu_command_list_draw_instanced(cmd, 6, 2, 0, 0);
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->wide);
+	push_draw(cmd, r->wide, 1.0f, 1.0f, 0.0f, 1.0f, 0.5f, 0.0f);
+	crgpu_command_list_draw_instanced(cmd, 6, 2, 0, 0);
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->narrow);
+
+	// 16-bit indices at byte 6: (0, 4) magenta.
+	crgpu_command_list_set_index_buffer(cmd, r->indices, BIND_INDEX16_AT, 6 * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT);
+	bind_slots(cmd, r, true, 7);
+	push_draw(cmd, r->narrow, 1.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.0f);
+	crgpu_command_list_draw_indexed_instanced(cmd, 6, 1, 0, 0, 0);
+	// The same, indirect: (2, 4) white.
+	bind_slots(cmd, r, true, 9);
+	push_draw(cmd, r->narrow, 1.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f);
+	crgpu_command_list_draw_indexed_indirect(cmd, r->indirect, 0, 1, sizeof(crgpu_draw_indexed_indirect_args));
+	// 32-bit indices at byte 20: (1, 4) cyan.
+	crgpu_command_list_set_index_buffer(cmd, r->indices, BIND_INDEX32_AT, 6 * sizeof(uint32_t), CRGPU_FORMAT_R32_UINT);
+	bind_slots(cmd, r, true, 8);
+	push_draw(cmd, r->narrow, 0.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.0f);
+	crgpu_command_list_draw_indexed_instanced(cmd, 6, 1, 0, 0, 0);
+
+	// Refused vertex binds after a good one: (3, 4) orange, nothing at
+	// (0, 0) or (4, 4), which the refused ones name.
+	bind_slots(cmd, r, false, 10);
+	crgpu_vertex_buffer_binding refused[2];
+	refused[0] = make_binding(r->vertices, BIND_SIX_AT, 6 * sizeof(cell));
+	refused[1] = make_binding(r->cells, 0, 0);
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 2, refused); // a size of 0
+	refused[1] = make_binding(r->cells, 0, 13 * sizeof(cell));
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 2, refused); // past the end
+	refused[1] = make_binding(r->indices, 0, sizeof(cell));
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 2, refused); // not VERTEX
+	refused[1] = make_binding(NULL, 0, sizeof(cell));
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 2, refused); // NULL
+	refused[0] = make_binding(r->cells, 11 * sizeof(cell), sizeof(cell));
+	crgpu_command_list_set_vertex_buffers(cmd, CRGPU_MAX_VERTEX_BINDINGS - 1, 2, refused); // past the slots
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 0, refused);                              // no binding
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 1, NULL);                                 // NULL
+	push_draw(cmd, r->narrow, 1.0f, 0.5f, 0.0f, 1.0f, 0.5f, 0.0f);
+	crgpu_command_list_draw_instanced(cmd, 6, 1, 0, 0);
+
+	// Refused index binds after a good 32-bit one: (5, 4) grey drawn by it.
+	crgpu_command_list_set_index_buffer(cmd, r->indices, BIND_INDEX32_AT, 6 * sizeof(uint32_t), CRGPU_FORMAT_R32_UINT);
+	crgpu_command_list_set_index_buffer(cmd, r->indices, BIND_INDEX16_AT + 1, 6 * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT); // misaligned
+	crgpu_command_list_set_index_buffer(cmd, r->indices, BIND_INDEX32_AT + 2, 6 * sizeof(uint16_t), CRGPU_FORMAT_R32_UINT); // misaligned
+	crgpu_command_list_set_index_buffer(cmd, r->indices, 0, 4, CRGPU_FORMAT_R8_UINT);                                      // the format
+	crgpu_command_list_set_index_buffer(cmd, r->indices, BIND_INDEX16_AT, 0, CRGPU_FORMAT_R16_UINT);                       // a size of 0
+	crgpu_command_list_set_index_buffer(cmd, r->indices, BIND_INDEX16_AT, BIND_INDEX_BYTES, CRGPU_FORMAT_R16_UINT);        // past the end
+	crgpu_command_list_set_index_buffer(cmd, NULL, 0, 4, CRGPU_FORMAT_R16_UINT);                                           // NULL
+	crgpu_command_list_set_index_buffer(cmd, r->vertices, 0, 12, CRGPU_FORMAT_R16_UINT);                                   // not INDEX
+	bind_slots(cmd, r, true, 11);
+	push_draw(cmd, r->narrow, 0.5f, 0.5f, 0.5f, 1.0f, 0.5f, 0.0f);
+	crgpu_command_list_draw_indexed_instanced(cmd, 6, 1, 0, 0, 0);
+
+	crgpu_command_list_end_rendering(cmd);
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(r->row_pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = BIND_SIZE;
+	copy.height            = BIND_SIZE;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_image_to_buffer(cmd, r->target, r->readback, &copy) == CR_SUCCESS);
+}
+
+static void test_bind_ranges(crgpu_adapter adapter) {
+	crgpu_device_desc device_desc;
+	memset(&device_desc, 0, sizeof(device_desc));
+	device_desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	device_desc.direct_queue_count = 1;
+	device_desc.debug_name         = "crgpu_objects_test bind ranges";
+	crgpu_device device            = NULL;
+	CHECK(crgpu_device_create(adapter, &device_desc, &device) == CR_SUCCESS);
+	if (!device)
+		return;
+	crgpu_command_queue queue = NULL;
+	CHECK(crgpu_command_queue_get(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &queue) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type          = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type               = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator allocator = NULL;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+	crgpu_command_list cmd = NULL;
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &cmd) == CR_SUCCESS);
+
+	bind_run r;
+	memset(&r, 0, sizeof(r));
+	crgpu_shader_module vertex   = make_module(device, &crgpu_test_objects_draw_vert, "bind ranges vertex");
+	crgpu_shader_module fragment = make_module(device, &crgpu_test_objects_clip_frag, "bind ranges fragment");
+	if (vertex && fragment) {
+		r.narrow = bind_pipeline(device, vertex, fragment, sizeof(cell));
+		r.wide   = bind_pipeline(device, vertex, fragment, 2 * sizeof(cell));
+	}
+
+	static const cell vertices[12] = {{-9, -9}, {-9, -9}, {0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}, {0, 0}, {1, 0}, {0, 1}, {1, 1}};
+	static const cell cells[12]    = {{0, 0}, {1, 0}, {2, 0}, {7, 7}, {0, 2}, {1, 2}, {2, 2}, {0, 4}, {1, 4}, {2, 4}, {3, 4}, {5, 4}};
+	uint8_t indices[BIND_INDEX_BYTES];
+	memset(indices, 0xFF, sizeof(indices));
+	static const uint16_t quad16[6] = {0, 1, 2, 2, 1, 3};
+	static const uint32_t quad32[6] = {0, 1, 2, 2, 1, 3};
+	memcpy(indices + BIND_INDEX16_AT, quad16, sizeof(quad16));
+	memcpy(indices + BIND_INDEX32_AT, quad32, sizeof(quad32));
+	crgpu_draw_indexed_indirect_args args;
+	memset(&args, 0, sizeof(args));
+	args.index_count    = 6;
+	args.instance_count = 1;
+	r.vertices = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(vertices), vertices);
+	r.cells    = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(cells), cells);
+	r.indices  = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_INDEX, sizeof(indices), indices);
+	r.indirect = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_INDIRECT, sizeof(args), &args);
+
+	crgpu_image_desc image_desc;
+	memset(&image_desc, 0, sizeof(image_desc));
+	image_desc.base.type             = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	image_desc.usage                 = CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC;
+	image_desc.type                  = CRGPU_IMAGE_TYPE_2D;
+	image_desc.format                = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	image_desc.clear_value.format    = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	image_desc.clear_value.color[3]  = 1.0f;
+	image_desc.width                 = BIND_SIZE;
+	image_desc.height                = BIND_SIZE;
+	image_desc.depth                 = 1;
+	image_desc.array_layers          = 1;
+	image_desc.mip_levels            = 1;
+	image_desc.debug_name            = "bind ranges target";
+	CHECK(crgpu_image_create(device, &image_desc, &r.target) == CR_SUCCESS);
+	r.target_view  = make_image_view(r.target, CRGPU_IMAGE_ASPECT_COLOR);
+	uint64_t total = 0;
+	if (r.target) {
+		crgpu_image_get_buffer_copy_size(r.target, 0, &r.row_pitch, &total);
+		r.readback = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, total, NULL);
+	}
+	if (queue && cmd && r.narrow && r.wide && r.vertices && r.cells && r.indices && r.indirect && r.target_view && r.readback) {
+		run_once(queue, allocator, cmd, record_bind_ranges, &r);
+		void *mapped = NULL;
+		CHECK(crgpu_buffer_map(r.readback, 0, total, &mapped) == CR_SUCCESS);
+		if (mapped) {
+			CHECK(crgpu_buffer_invalidate(r.readback, 0, total) == CR_SUCCESS);
+			// Each cell drawn, by (x, y), and its colour; every other is black.
+			static const struct {
+				uint32_t x, y;
+				int r, g, b;
+			} drawn[] = {
+			    {0, 0, 255, 0, 0},     {1, 0, 255, 0, 0},     {2, 0, 0, 255, 0},     {0, 2, 255, 255, 0},   {1, 2, 0, 0, 255},     {2, 2, 255, 255, 0},
+			    {0, 4, 255, 0, 255},   {1, 4, 0, 255, 255},   {2, 4, 255, 255, 255}, {3, 4, 255, 128, 0},   {5, 4, 128, 128, 128},
+			};
+			uint32_t wrong = 0;
+			for (uint32_t y = 0; y < BIND_SIZE; ++y)
+				for (uint32_t x = 0; x < BIND_SIZE; ++x) {
+					int want[3] = {0, 0, 0};
+					for (size_t i = 0; i < sizeof(drawn) / sizeof(drawn[0]); ++i)
+						if (drawn[i].x == x && drawn[i].y == y) {
+							want[0] = drawn[i].r;
+							want[1] = drawn[i].g;
+							want[2] = drawn[i].b;
+						}
+					if (!pixel_is((const uint8_t *)mapped, (uint32_t)r.row_pitch, x, y, want[0], want[1], want[2], 255))
+						++wrong;
+				}
+			CHECK(wrong == 0);
+			printf("crgpu_objects_test: vertex and index binds by range, 11 cells drawn and every refused bind left out: %u pixels wrong\n", wrong);
+			crgpu_buffer_unmap(r.readback);
+		}
+	}
+	crgpu_buffer_destroy(r.readback);
+	crgpu_image_view_destroy(r.target_view);
+	crgpu_image_destroy(r.target);
+	crgpu_buffer_destroy(r.indirect);
+	crgpu_buffer_destroy(r.indices);
+	crgpu_buffer_destroy(r.cells);
+	crgpu_buffer_destroy(r.vertices);
+	crgpu_graphics_pipeline_destroy(r.wide);
+	crgpu_graphics_pipeline_destroy(r.narrow);
+	crgpu_shader_module_destroy(fragment);
+	crgpu_shader_module_destroy(vertex);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+	crgpu_device_destroy(device);
 }
 
 // ---- Format capabilities (card S51) -------------------------------------------
@@ -6126,7 +6410,7 @@ static void caps_vertex(caps_run *r, CRGPU_FORMAT format, const char *name) {
 	for (uint32_t i = 0; i < 3; ++i)
 		memcpy(vertices + i * 16, attribute, 16);
 	crgpu_buffer buffer    = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(vertices), vertices);
-	crgpu_buffer_view view = make_view(buffer, 0, 16, sizeof(vertices));
+	crgpu_vertex_buffer_binding view = make_binding(buffer, 0, sizeof(vertices));
 	caps_image target;
 	memset(&target, 0, sizeof(target));
 	crgpu_image_desc image_desc;
@@ -6150,7 +6434,7 @@ static void caps_vertex(caps_run *r, CRGPU_FORMAT format, const char *name) {
 	if (target.image)
 		crgpu_image_get_buffer_copy_size(target.image, 0, &row_pitch, &total);
 	crgpu_buffer readback = total ? make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, total, NULL) : NULL;
-	if (pipeline && view && target.view && readback) {
+	if (pipeline && buffer && target.view && readback) {
 		caps_begin(r);
 		caps_to(r->cmd, &target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 		crgpu_rendering_begin_desc pass;
@@ -6201,7 +6485,6 @@ static void caps_vertex(caps_run *r, CRGPU_FORMAT format, const char *name) {
 	crgpu_buffer_destroy(readback);
 	crgpu_image_view_destroy(target.view);
 	crgpu_image_destroy(target.image);
-	crgpu_buffer_view_destroy(view);
 	crgpu_buffer_destroy(buffer);
 	crgpu_graphics_pipeline_destroy(pipeline);
 }
@@ -10753,6 +11036,7 @@ int main(int argc, char **argv) {
 	test_drawing(adapter, properties.supported_features);
 	test_block_formats(adapter, properties.supported_features, &properties);
 	test_dual_source(adapter, properties.supported_features);
+	test_bind_ranges(adapter);
 	test_format_capabilities(adapter, properties.supported_features);
 	test_copy_rows(adapter, properties.supported_features);
 	test_dispatch_indirect(adapter);

@@ -146,11 +146,19 @@ typedef struct gpu_frame {
 	crgpu_command_list cmd;
 } gpu_frame;
 
+/* A vertex and an index buffer the offscreen frame binds at an offset that
+ * moves with the frame (card S97); NULL for none. */
+typedef struct frame_binds {
+	crgpu_buffer vertices, indices;
+} frame_binds;
+#define FRAME_BIND_SPANS 8u
+#define FRAME_BIND_SPAN 64u
+
 /* The commands of one frame: the target into a colour attachment, a pass
- * that clears it (and sets the stencil reference), and the target out to
- * [after]. */
+ * that clears it (and sets the stencil reference, and binds [binds]' spans
+ * when given), and the target out to [after]. */
 static void record_frame(crgpu_command_list cmd, crgpu_image_view view, uint32_t width, uint32_t height, CRGPU_IMAGE_LAYOUT before,
-                         CRGPU_IMAGE_LAYOUT after, uint64_t frame) {
+                         CRGPU_IMAGE_LAYOUT after, uint64_t frame, const frame_binds *binds) {
 	crgpu_command_list_begin(cmd);
 	crgpu_command_list_image_barrier_view(cmd, view, before, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	crgpu_rendering_begin_desc pass;
@@ -168,6 +176,15 @@ static void record_frame(crgpu_command_list cmd, crgpu_image_view view, uint32_t
 	// A per-draw call (card A5): the stencil reference, which no pipeline
 	// here reads; set each frame, so its recording is counted.
 	crgpu_command_list_set_stencil_reference(cmd, (uint8_t)frame);
+	// The binds (card S97): a span of each buffer at an offset the frame
+	// moves, as a per-frame ring's spans fall, with no view to make.
+	if (binds) {
+		const uint64_t at                   = (frame % FRAME_BIND_SPANS) * FRAME_BIND_SPAN;
+		const crgpu_vertex_buffer_binding b = {binds->vertices, at, FRAME_BIND_SPAN};
+		crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &b);
+		crgpu_command_list_set_index_buffer(cmd, binds->indices, at + 2 * (frame % 2), FRAME_BIND_SPAN - 2,
+		                                    (frame % 2) ? CRGPU_FORMAT_R16_UINT : CRGPU_FORMAT_R32_UINT);
+	}
 	crgpu_command_list_end_rendering(cmd);
 	crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, after);
 	crgpu_command_list_end(cmd);
@@ -180,6 +197,7 @@ typedef struct offscreen {
 	crgpu_image image;
 	crgpu_image_view view;
 	crgpu_fence fence;
+	frame_binds binds;
 	uint64_t frame;
 	/* Of the timed runs: the time in crgpu_command_queue_submit() alone. */
 	uint64_t submit_ns;
@@ -201,7 +219,7 @@ static bool offscreen_frame(offscreen *o) {
 		return false;
 	record_frame(o->f.cmd, o->view, TARGET_SIZE, TARGET_SIZE,
 	             o->frame == 0 ? CRGPU_IMAGE_LAYOUT_UNDEFINED : CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY,
-	             CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, o->frame);
+	             CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, o->frame, &o->binds);
 	++o->frame;
 	crgpu_submit_desc submit;
 	memset(&submit, 0, sizeof(submit));
@@ -215,6 +233,8 @@ static bool offscreen_frame(offscreen *o) {
 	o->submit_ns += crperf_get_monotonic_time_ns() - start;
 	return submitted == CR_SUCCESS;
 }
+
+static crgpu_buffer indirect_buffer(gpu_frame f, CRGPU_BUFFER_USAGE usage, uint64_t size, const char *name);
 
 static void test_gpu_offscreen(gpu_frame f) {
 	offscreen o;
@@ -245,7 +265,9 @@ static void test_gpu_offscreen(gpu_frame f) {
 	if (o.image)
 		CHECK(crgpu_image_view_create(o.image, &view_desc, &o.view) == CR_SUCCESS);
 	CHECK(crgpu_fence_create(f.device, CRGPU_FENCE_FLAG_NONE, 0, &o.fence) == CR_SUCCESS);
-	if (o.view && o.fence) {
+	o.binds.vertices = indirect_buffer(f, CRGPU_BUFFER_USAGE_VERTEX, FRAME_BIND_SPANS * FRAME_BIND_SPAN, "noalloc vertices");
+	o.binds.indices  = indirect_buffer(f, CRGPU_BUFFER_USAGE_INDEX, FRAME_BIND_SPANS * FRAME_BIND_SPAN, "noalloc indices");
+	if (o.view && o.fence && o.binds.vertices && o.binds.indices) {
 		bool ok = true;
 		for (int i = 0; i < WARM_UP && ok; ++i)
 			ok = offscreen_frame(&o);
@@ -255,7 +277,7 @@ static void test_gpu_offscreen(gpu_frame f) {
 			ok = offscreen_frame(&o);
 		alloc_trace_stop();
 		CHECK(ok);
-		report("Carrottus GPU recording and submitting a frame offscreen (its format's capabilities asked), a fence waited on");
+		report("Carrottus GPU recording and submitting a frame offscreen (its format's capabilities asked, a vertex and an index span bound at a new offset), a fence waited on");
 
 		uint64_t best = UINT64_MAX, best_submit = UINT64_MAX;
 		for (int run = 0; run < TIMED_RUNS && ok; ++run) {
@@ -276,6 +298,8 @@ static void test_gpu_offscreen(gpu_frame f) {
 		uint64_t value = o.frame;
 		crgpu_fence_wait(f.device, &o.fence, &value, 1, true, UINT64_MAX);
 	}
+	crgpu_buffer_destroy(o.binds.indices);
+	crgpu_buffer_destroy(o.binds.vertices);
 	crgpu_fence_destroy(o.fence);
 	crgpu_image_view_destroy(o.view);
 	crgpu_image_destroy(o.image);
@@ -730,7 +754,7 @@ static bool present_frame(presenting *p) {
 	const uint64_t start = crperf_get_monotonic_time_ns();
 	if (crgpu_command_allocator_reset(p->f.allocator) != CR_SUCCESS)
 		return false;
-	record_frame(p->f.cmd, view, p->width, p->height, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_PRESENT_SRC, p->frame++);
+	record_frame(p->f.cmd, view, p->width, p->height, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_PRESENT_SRC, p->frame++, NULL);
 	const uint64_t submit_start = crperf_get_monotonic_time_ns();
 	const CR_RESULT submitted  = crgpu_command_queue_submit_lists_synced(p->f.queue, &p->f.cmd, 1, p->swap_chain);
 	const uint64_t end          = crperf_get_monotonic_time_ns();

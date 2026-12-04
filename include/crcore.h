@@ -250,7 +250,8 @@ typedef enum CR_RESULT {
 	CR_RESULT_GPU_INVALID_IMAGE_USAGE                         = 222,
 	/** Reserved: no call returns it. */
 	CR_RESULT_GPU_INVALID_BUFFER_STRIDE                       = 223,
-	/** An index buffer view's stride is not 2 or 4 bytes. */
+	/** Returned by no call since card S97 (an index buffer is bound with
+	 * its format, not a view's stride); kept, results being append-only. */
 	CR_RESULT_GPU_INVALID_INDEX_STRIDE                        = 224,
 	/** The device can't give the memory kind asked for: it wasn't created
 	 * with the feature that kind needs. */

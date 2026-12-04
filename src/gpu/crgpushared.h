@@ -560,6 +560,28 @@ CR_RESULT crgpu___internal_check_dispatch_indirect(
     const crgpu_buffer_desc *buffer,
     uint64_t offset);
 
+/* crgpu_command_list_set_vertex_buffers()'s checks after the list's
+ * handle (card S97), in the header's order: [bindings] NULL or
+ * [binding_count] 0, the slots past CRGPU_MAX_VERTEX_BINDINGS, then each
+ * binding's buffer NULL (or destroyed, Debug), its usage, its size and
+ * range. NULL when the bind is to be recorded; otherwise the check that
+ * refused it, in words, for the message channel Carrottus GPU doesn't have
+ * yet (card S10). No allocation. */
+const char *crgpu___internal_check_vertex_buffer_bindings(
+    uint32_t start_slot,
+    uint32_t binding_count,
+    const crgpu_vertex_buffer_binding *bindings);
+
+/* crgpu_command_list_set_index_buffer()'s checks after the list's handle,
+ * in the header's order: [buffer] NULL (or destroyed, Debug), its usage,
+ * [format], [offset]'s alignment to the index size, [size] and the range.
+ * Returns as crgpu___internal_check_vertex_buffer_bindings() does. */
+const char *crgpu___internal_check_index_buffer_binding(
+    crgpu_buffer buffer,
+    uint64_t offset,
+    uint64_t size,
+    CRGPU_FORMAT format);
+
 /* Room in [destination]'s geometry layouts for what a build of [inputs]
  * (which have passed their checks) records: CR_RESULT_OUT_OF_MEMORY when
  * the array can't grow, the structure otherwise unchanged. */

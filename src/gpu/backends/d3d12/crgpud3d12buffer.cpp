@@ -176,37 +176,16 @@ CR_RESULT crgpu_buffer_view_create(
 	pResult->_buffer        = buffer;
 	pResult->_desc          = *desc;
 
-	// crgpu_buffer_desc::usage is a bitmask (a buffer can legitimately carry
-	// more than one usage, e.g. UNIFORM | VERTEX for a per-instance buffer
-	// also read by a compute pass) -- test membership, not exact equality,
-	// or a multi-usage buffer falls through to default below. VERTEX/INDEX
-	// are checked first since they're what crgpu_buffer_view_create is
-	// actually for; a buffer's UNIFORM/STORAGE binding goes through
-	// crgpu_write_descriptor_set instead and never reaches here in
-	// practice, but the case is kept for a caller that does.
-	if (buffer->_desc.usage & CRGPU_BUFFER_USAGE_VERTEX) {
-		pResult->_d3d_view._vb.BufferLocation =
-		    buffer->_d3d_gpu_address + desc->offset_from_parent_buffer;
-		pResult->_d3d_view._vb.StrideInBytes  = desc->stride;
-		pResult->_d3d_view._vb.SizeInBytes    = desc->size;
-	} else if (buffer->_desc.usage & CRGPU_BUFFER_USAGE_INDEX) {
-		pResult->_d3d_view._ib.BufferLocation =
-		    buffer->_d3d_gpu_address + desc->offset_from_parent_buffer;
-		if (desc->stride == 4)
-			pResult->_d3d_view._ib.Format = DXGI_FORMAT_R32_UINT;
-		else if (desc->stride == 2)
-			pResult->_d3d_view._ib.Format = DXGI_FORMAT_R16_UINT;
-		else {
-			CR_DELETE(&buffer->_device->head.allocator, crgpu_buffer_view_d3d12, pResult);
-			return CR_RESULT_GPU_INVALID_INDEX_STRIDE;
-		}
-		pResult->_d3d_view._ib.SizeInBytes = desc->size;
-	} else if (buffer->_desc.usage & CRGPU_BUFFER_USAGE_UNIFORM) {
+	// A uniform buffer's view is a constant buffer view's range. Vertex and
+	// index buffers are bound by buffer, offset and size, never through a
+	// view (card S97, Q5), so no D3D12_VERTEX_BUFFER_VIEW or
+	// D3D12_INDEX_BUFFER_VIEW is built here.
+	if (buffer->_desc.usage & CRGPU_BUFFER_USAGE_UNIFORM) {
 		pResult->_d3d_view._cb.BufferLocation =
 		    buffer->_d3d_gpu_address + desc->offset_from_parent_buffer;
 		pResult->_d3d_view._cb.SizeInBytes    = desc->size;
 	}
-	// Any other buffer (storage, indirect arguments, copies only) has no
+	// Any other buffer (storage, vertex, index, indirect arguments, copies only) has no
 	// D3D12 view object: what reads it through the view - a storage
 	// descriptor written by crgpu_bindless_register_storage_buffer - is
 	// made from _desc's range. Vulkan and Metal make a view of a buffer of

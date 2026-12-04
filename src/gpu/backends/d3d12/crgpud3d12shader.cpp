@@ -991,6 +991,14 @@ void crgpu_command_list_bind_graphics_pipeline(
 	// anything meaningful for it (see crgpu_d3d12___create_mesh_shader_pipeline).
 	if (!pipeline->_is_mesh_pipeline)
 		cmdList->IASetPrimitiveTopology(pipeline->_d3d_primitive_topology);
+	// Each slot's stride is the bound pipeline's (card S97, Q2): a mesh
+	// pipeline reads no slot.
+	UINT strides[CRGPU_MAX_VERTEX_BINDINGS] = {};
+	if (!pipeline->_is_mesh_pipeline)
+		for (uint32_t i = 0; i < pipeline->_desc.vertex_binding_count && i < CRGPU_MAX_VERTEX_BINDINGS; ++i)
+			if (pipeline->_desc.vertex_bindings[i].binding < CRGPU_MAX_VERTEX_BINDINGS)
+				strides[pipeline->_desc.vertex_bindings[i].binding] = pipeline->_desc.vertex_bindings[i].stride;
+	crgpu_d3d12___vertex_strides_bound(cmd, strides);
 }
 
 void crgpu_command_list_bind_compute_pipeline(

@@ -2948,7 +2948,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
-			crgpu_command_list_set_index_buffer(dead, (crgpu_buffer_view){0});
+			crgpu_command_list_set_index_buffer(dead, (crgpu_buffer){0}, (uint64_t){0}, (uint64_t){0}, (CRGPU_FORMAT){0});
 			unchecked++;
 			calls++;
 		} else {
@@ -2978,7 +2978,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
-			crgpu_command_list_set_vertex_buffers(dead, (uint32_t){0}, (uint32_t){0}, (crgpu_buffer_view *){0});
+			crgpu_command_list_set_vertex_buffers(dead, (uint32_t){0}, (uint32_t){0}, (const crgpu_vertex_buffer_binding *){0});
 			unchecked++;
 			calls++;
 		} else {
@@ -5014,7 +5014,7 @@ int main(void)
 	crgpu_command_list_set_depth_bounds((crgpu_command_list){0}, (float){0}, (float){0});
 	unchecked++;
 	calls++;
-	crgpu_command_list_set_index_buffer((crgpu_command_list){0}, (crgpu_buffer_view){0});
+	crgpu_command_list_set_index_buffer((crgpu_command_list){0}, (crgpu_buffer){0}, (uint64_t){0}, (uint64_t){0}, (CRGPU_FORMAT){0});
 	unchecked++;
 	calls++;
 	crgpu_command_list_set_scissor_rects((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (const CRGPU_SCISSOR_RECT *){0});
@@ -5023,7 +5023,7 @@ int main(void)
 	crgpu_command_list_set_stencil_reference((crgpu_command_list){0}, (uint8_t){0});
 	unchecked++;
 	calls++;
-	crgpu_command_list_set_vertex_buffers((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (crgpu_buffer_view *){0});
+	crgpu_command_list_set_vertex_buffers((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (const crgpu_vertex_buffer_binding *){0});
 	unchecked++;
 	calls++;
 	crgpu_command_list_set_viewports((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (const CRGPU_VIEWPORT *){0});

@@ -580,6 +580,23 @@ GameInput and evdev builds were not run.
   `CRGPU_ADAPTER_PROPERTIES` grew 316 to 328 bytes (a break, every caller
   rebuilt). The next gaps are drafts awaiting approval (cards S89 to S96,
   `crgpu_*_draft.h` beside the header).
+- **Vertex and index binds by buffer, offset and size** (cards A84 and
+  S97, 0.7.0 untagged; built from the approved
+  `crgpu_vertex_index_bind_draft.h`). `crgpu_command_list_set_vertex_buffers()`
+  takes `const crgpu_vertex_buffer_binding *` (buffer, offset, size; the
+  stride the bound pipeline's) and `crgpu_command_list_set_index_buffer()`
+  a buffer, offset, size and `CRGPU_FORMAT` (`R16_UINT` or `R32_UINT`, the
+  offset a multiple of it); no view is made to bind, and a refused bind
+  records nothing. The checks are once, in `crgpushared.c`; their words
+  wait for Carrottus GPU's message channel (card S10). Views no longer
+  build D3D12's `_vb`/`_ib`. **Built on Linux 2026-12-02 and 03** (Vulkan
+  on the RX 7800 XT, RADV: every ctest in Debug, Release, ASan and TSan,
+  under validation and synchronization validation, the GPU tests under
+  GPU-AV; every caller moved and run on it, a caller's no-allocation
+  test passing); **not verified yet on Windows and Metal** (D3D12 and Metal
+  written, not compiled; Metal's vertex offset alignment, Q4, and its
+  vertex binds kept across render encoders, to confirm at the Mac's port
+  pass). The record is `../prompts/crgpu_vertex_index_bind_record.md`.
 - **Native escape hatches are interop-only.** `crgpu_vulkan_natives.h` /
   `_d3d12_natives.h` / `_metal_natives.h` unwrap a handle back to its raw native type
   (`VkInstance`, `ID3D12Device14`, ...) for third-party libraries Carrottus doesn't wrap
