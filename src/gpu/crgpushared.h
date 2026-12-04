@@ -188,12 +188,14 @@ CR_RESULT crgpu___internal_check_pipeline_multisample(
     const crgpu_graphics_pipeline_desc *desc,
     const crgpu_graphics_pipeline_multisample_desc *multisample);
 
+#if CRGPU_EXT_BUNDLES
 /* crgpu_command_list_begin_bundle()'s check of [desc]'s base and chain (card
  * A4): false if nothing is to be recorded. [out_sample_count] is the
  * chained count, or 1 with none. */
 bool crgpu___internal_bundle_chain(
     const crgpu_bundle_inheritance_desc *desc,
     uint32_t *out_sample_count);
+#endif // CRGPU_EXT_BUNDLES
 
 /* Whether depth (or stencil) is read-only in the depth attachment layout
  * [layout] (CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY and the mixed ones). */

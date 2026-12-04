@@ -666,6 +666,8 @@ static void test_format_capabilities(
 		for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); ++i) {
 			flags = 0xDEADBEEFu;
 			CHECK(crgpu_adapter_get_format_capabilities(adapter, exact[i].format, &flags) == CR_SUCCESS);
+			// A4's sample-count bits come from the device, as above.
+			flags &= 0x1FFu;
 			if (flags != exact[i].caps)
 				fprintf(stderr, "  format %u: 0x%03x, expected 0x%03x\n", (unsigned)exact[i].format, (unsigned)flags, (unsigned)exact[i].caps);
 			CHECK(flags == exact[i].caps);

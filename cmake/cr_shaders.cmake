@@ -233,9 +233,12 @@ function(cr_add_shader name)
         if("SLANG" IN_LIST ARG_METAL_ROUTE)
             set(metal_src ${out}.slang.metal)
         endif()
+        # Generated source: SPIRV-Cross writes an OpUndef the optimizer left
+        # (a vector insert into a lane nothing reads) as an unused
+        # `constant float4 _N = {};`, which no shader source can avoid.
         add_custom_command(
             OUTPUT ${out}.metallib ${out}.metallib.inc
-            COMMAND xcrun -sdk ${metal_sdk} metal -std=metal3.1 ${metal_flags} -Werror -c ${metal_src} -o ${out}.air
+            COMMAND xcrun -sdk ${metal_sdk} metal -std=metal3.1 ${metal_flags} -Werror -Wno-unused-const-variable -c ${metal_src} -o ${out}.air
             COMMAND xcrun -sdk ${metal_sdk} metallib ${out}.air -o ${out}.metallib
             COMMAND ${CMAKE_COMMAND} -DIN=${out}.metallib -DOUT=${out}.metallib.inc -DNAME=${name}_metallib -P ${embed}
             DEPENDS ${metal_src} ${embed}

@@ -3525,8 +3525,13 @@ static void test_multisample_image_refusals(ms_run *m) {
 	CHECK(crgpu_adapter_get_format_capabilities(m->adapter, desc.format, &e5) == CR_SUCCESS);
 	CHECK(!(e5 & (CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_2 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_4 | CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_8)) ||
 	      (e5 & (CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT | CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT)));
-	if (!(e5 & CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT)) {
+	// Only where the adapter has the format at all (Metal's table makes no
+	// image of it, so any image of it is CR_RESULT_GPU_INVALID_FORMAT there).
+	if ((e5 & CRGPU_FORMAT_CAPABILITY_SAMPLED) && !(e5 & CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT)) {
 		ms_expect_image(m, &desc, CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED, "a multisampled image of a format no attachment takes");
+		++n;
+	} else if (!e5) {
+		ms_expect_image(m, &desc, CR_RESULT_GPU_INVALID_FORMAT, "a multisampled image of a format the adapter lacks");
 		++n;
 	}
 	// One sample is an ordinary image, any usage.

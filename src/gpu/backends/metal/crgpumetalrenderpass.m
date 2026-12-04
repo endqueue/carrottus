@@ -29,7 +29,8 @@
 // limitation - there is nothing in the recognized range Metal "doesn't
 // support," since none of it does anything here regardless.
 static bool crgpumetal___internal_layout_recognized(CRGPU_IMAGE_LAYOUT layout) {
-	return layout <= CRGPU_IMAGE_LAYOUT_PRESENT_SRC;
+	// The read-only depth layouts (card A11, 0.7.0) are the enum's last.
+	return layout <= CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY;
 }
 
 void crgpu_command_list_image_barrier(
@@ -417,6 +418,13 @@ void crgpu_command_list_begin_rendering(
 	pass_desc.depthAttachment.resolveTexture           = nil;
 	pass_desc.stencilAttachment.texture                = nil;
 	pass_desc.sampleBufferAttachments[0].sampleBuffer = nil;
+	// The actions too: Metal validates the depth and stencil store actions
+	// together (a resolve beside a plain store is refused) even with no
+	// stencil texture, so an earlier pass's are never left behind.
+	pass_desc.depthAttachment.loadAction    = MTLLoadActionDontCare;
+	pass_desc.depthAttachment.storeAction   = MTLStoreActionDontCare;
+	pass_desc.stencilAttachment.loadAction  = MTLLoadActionDontCare;
+	pass_desc.stencilAttachment.storeAction = MTLStoreActionDontCare;
 
 	uint32_t color_count = desc->color_attachment_count;
 	if (color_count > CRGPU_MAX_COLOR_ATTACHMENTS)

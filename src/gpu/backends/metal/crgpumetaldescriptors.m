@@ -275,6 +275,13 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 
 		layout_metal->_range_count = crgpumetal___set_ranges_normalize(layout_metal->_ranges, layout_metal->_range_count);
 
+		// Metal lays an encoder's arguments out in the array's order and
+		// expects their indices ascending; a layout may list its bindings
+		// in any order (crgpu.h), so they are sorted by index first.
+		[argument_descs sortUsingComparator:^NSComparisonResult(MTLArgumentDescriptor *a, MTLArgumentDescriptor *b) {
+			return a.index < b.index ? NSOrderedAscending : (a.index > b.index ? NSOrderedDescending : NSOrderedSame);
+		}];
+
 		layout_metal->_argument_encoder_mtl =
 		    [layout_metal->_parent_device->_device_mtl newArgumentEncoderWithArguments:argument_descs];
 		if (!layout_metal->_argument_encoder_mtl) {

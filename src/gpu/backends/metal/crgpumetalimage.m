@@ -335,10 +335,21 @@ CR_RESULT crgpu_image_view_create(
 		MTLPixelFormat view_format = parent_image_metal->_texture_mtl.pixelFormat;
 		if (desc->subresource_range.aspect_mask == CRGPU_IMAGE_ASPECT_STENCIL && format_info->stencil_view != MTLPixelFormatInvalid)
 			view_format = format_info->stencil_view;
-		view_metal->_texture_view_mtl = [parent_image_metal->_texture_mtl newTextureViewWithPixelFormat:view_format
-		                                                                                    textureType:view_type
-		                                                                                         levels:levels
-		                                                                                         slices:slices];
+		id<MTLTexture> parent_texture = parent_image_metal->_texture_mtl;
+		if (parent_texture.storageMode == MTLStorageModeMemoryless) {
+			// A transient attachment (memoryless) can have no texture view:
+			// Metal refuses one. Its only use is as a pass's attachment, so a
+			// view of the whole texture in its own format is the texture
+			// itself; anything narrower can't be made.
+			if (view_format == parent_texture.pixelFormat && levels.location == 0 && levels.length == parent_texture.mipmapLevelCount &&
+			    slices.location == 0 && slices.length == parent_texture.arrayLength)
+				view_metal->_texture_view_mtl = [parent_texture retain];
+		} else {
+			view_metal->_texture_view_mtl = [parent_texture newTextureViewWithPixelFormat:view_format
+			                                                                  textureType:view_type
+			                                                                       levels:levels
+			                                                                       slices:slices];
+		}
 	}
 	if (!view_metal->_texture_view_mtl) {
 		sr = CR_RESULT_API_SPECIFIC_FAILURE;

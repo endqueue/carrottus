@@ -140,6 +140,7 @@ CR_RESULT crgpu___internal_check_pipeline_multisample(
 	return CR_SUCCESS;
 }
 
+#if CRGPU_EXT_BUNDLES
 bool crgpu___internal_bundle_chain(
     const crgpu_bundle_inheritance_desc *desc,
     uint32_t *out_sample_count) {
@@ -153,6 +154,7 @@ bool crgpu___internal_bundle_chain(
 	*out_sample_count = count;
 	return true;
 }
+#endif // CRGPU_EXT_BUNDLES
 
 // One resolve's checks after its view is known not NULL (the header's order
 // for colour and depth alike): the attachment single sampled, the resolve
