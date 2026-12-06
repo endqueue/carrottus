@@ -2089,3 +2089,31 @@ tests, and its version. Written after N26's build; until then
 `CR_RESULT_NET_INVALID_SCOPE`'s and `scope_id`'s comments say the rule is
 each call's.
 
+## An HTTP client's address policy and peer address (card S101, decided 2026-12-05 with you; draft approved 2026-12-05, card S103)
+
+A caller fetching URLs it didn't write can't refuse a name that resolves
+to loopback, a private or a link-local address (DNS rebinding). K1: a
+`crnet_address_policy_desc` chained onto `crnet_http_client_desc` and
+`crnet_websocket_connect_desc`, checked on every hop at the latest check
+point the caller accepts; K2: `crnet_*_get_peer_address()`.
+
+**Drafted 2026-12-05** (`crnet_http_address_policy_draft.h`, version 8,
+seven critique lenses; `../prompts/crnet_http_address_policy_draft_record.md`
+has the probes on macOS 27 and every finding).
+
+- **Approved by you 2026-12-05** (card S103, a: Q1 to Q10 each a, as
+  recommended): version 8 as written, its header line then made
+  "APPROVED". SHA-256 with carriage returns removed (card X23):
+  `5812598b1f2fad3242a1f8d20da286c60d09918a2ae4f822d8a6a994b29b98ec`.
+  Every session building it checks this first and stops on a mismatch.
+- **Built** in a session of its own on the Mac, when the caller that
+  needs it asks (card S101 says which). Owed to their platforms, each failing closed until run:
+  W1 (Windows: CONNECTION_INFO at SENDING_REQUEST per hop), W2 and W3
+  (the iOS simulator: the WebSocket's metrics before the open, their
+  order), W4 (watchOS: a first build); on a device, Private Relay, an
+  IPv6-only NAT64 network, a denied Local Network prompt.
+- **The one behaviour break**, for the build's commit and `abi.txt`'s
+  notes: no stack follows a redirect to a scheme other than http(s)
+  (`CR_RESULT_NET_UNSUPPORTED`; libcurl followed ftp://).
+- **Proposed with it, cards of their own:** a system-proxy query per URL
+  (S104) and a NAT64 prefix query, RFC 7050 (S105).
