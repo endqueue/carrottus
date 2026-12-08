@@ -38,6 +38,7 @@
  */
 
 #include "../../crnetshared.h"
+#include "../../crnetaddressclass.h"
 #include "crnet.h"
 
 #include <curl/curl.h>
@@ -630,6 +631,185 @@ static enum crnet_curl_outcome crnet_curl_drive(
  * one: taking a finished easy handle off the multi handle keeps the
  * connection, taking an unfinished one off drops it. */
 
+// --------------------------------------------------------------------------
+// The address policy (card S101)
+// --------------------------------------------------------------------------
+
+/* libcurl hands every connection's address to CURLOPT_OPENSOCKETFUNCTION
+ * in place of socket(), a redirect's included, and CURL_SOCKET_BAD refuses
+ * it ("can be used for IP address block listing", its man page); 8.x then
+ * tries the name's next address and fails CURLE_COULDNT_CONNECT when none
+ * is left. CURLOPT_PREREQFUNCTION (7.80.0) comes for every request on a new
+ * or reused connection, after TLS, before the request, a CONNECT_ONLY
+ * WebSocket's upgrade included: checked again there, and the peer address
+ * recorded. So libcurl's earliest check is BEFORE_CONNECT. */
+
+/* The addresses the opensocket callback let through, most recent first
+ * out: PREREQ's primary IP is text without a scope, and a link-local one
+ * takes its scope from the entry of the same bytes and port. Kept on the
+ * client, whose multi handle's connections outlive a transfer, and on a
+ * WebSocket. */
+#define CRNET_CURL_SEEN_CAPACITY 16
+struct crnet_curl_seen {
+	crnet_address entries[CRNET_CURL_SEEN_CAPACITY];
+	uint32_t      count;
+	uint32_t      next;
+};
+
+/* The policy on one handle, and what it found. */
+struct crnet_curl_guard {
+	const struct crnet_address_policy *policy; // NULL: none
+	struct crnet_curl_seen            *seen;
+	// An attempt the opensocket callback refused since the hop's PREREQ:
+	// a connection failure after it is the policy's (crnet.h: where the
+	// stack saw a refused address before a connection failed, the failure
+	// is CR_RESULT_NET_ADDRESS_REFUSED), and it is forgotten once the hop
+	// connects elsewhere.
+	bool                         attempt_failed;
+	struct crnet_address_verdict attempt_verdict;
+	bool                         attempt_has_address;
+	crnet_address                attempt_address;
+	struct crnet_peer_record     record;
+	// The Debug seams: what the next callbacks are handed instead.
+	int         testing_purpose;    // -1 for none
+	const char *testing_primary_ip; // NULL for none
+};
+
+static void crnet_curl_guard_init(struct crnet_curl_guard *guard, const struct crnet_address_policy *policy, struct crnet_curl_seen *seen) {
+	memset(guard, 0, sizeof(*guard));
+	guard->policy          = policy;
+	guard->seen            = seen;
+	guard->testing_purpose = -1;
+}
+
+static void crnet_curl_guard_attempt(struct crnet_curl_guard *guard, CRNET_ADDRESS_REFUSAL reason, const struct crnet_address_verdict *verdict,
+                                     const crnet_address *address) {
+	guard->attempt_failed = true;
+	if (verdict) {
+		guard->attempt_verdict = *verdict;
+	} else {
+		guard->attempt_verdict.reason       = reason;
+		guard->attempt_verdict.classes      = 0;
+		guard->attempt_verdict.prefix_index = UINT32_MAX;
+	}
+	guard->attempt_has_address = address != NULL;
+	if (address)
+		guard->attempt_address = *address;
+}
+
+static curl_socket_t crnet_curl_open_socket(void *user, curlsocktype purpose, struct curl_sockaddr *address) {
+	struct crnet_curl_guard *guard = (struct crnet_curl_guard *)user;
+	if (guard->testing_purpose >= 0) {
+		purpose                = (curlsocktype)guard->testing_purpose;
+		guard->testing_purpose = -1;
+	}
+	crnet_address parsed;
+	bool          embedded = false;
+	// Another purpose or family, or an address that isn't one: the policy
+	// can't be held for it.
+	if (purpose != CURLSOCKTYPE_IPCXN || !crnet_address_from_sockaddr(&address->addr, address->addrlen, 0, &parsed, &embedded)) {
+		crnet_curl_guard_attempt(guard, CRNET_ADDRESS_REFUSAL_NO_ADDRESS, NULL, NULL);
+		return CURL_SOCKET_BAD;
+	}
+	struct crnet_address_verdict verdict;
+	if (crnet_address_policy_judge(guard->policy, &parsed, &verdict)) {
+		crnet_curl_guard_attempt(guard, verdict.reason, &verdict, &parsed);
+		return CURL_SOCKET_BAD;
+	}
+	struct crnet_curl_seen *seen = guard->seen;
+	seen->entries[seen->next]    = parsed;
+	seen->next                   = (seen->next + 1) % CRNET_CURL_SEEN_CAPACITY;
+	if (seen->count < CRNET_CURL_SEEN_CAPACITY)
+		seen->count++;
+	// The socket made with what libcurl hands over (IPPROTO_TCP), as it
+	// would have made it.
+	return socket(address->family, address->socktype, address->protocol);
+}
+
+/* PREREQ's check: the primary IP and port as a crnet_address (a
+ * link-local one's scope from the opensocket record), recorded as the peer
+ * and judged. CURL_PREREQFUNC_ABORT on a refusal or an address that isn't
+ * one, which ends the transfer CURLE_ABORTED_BY_CALLBACK. */
+static int crnet_curl_guard_prereq(struct crnet_curl_guard *guard, const char *primary_ip, int primary_port) {
+	if (guard->testing_primary_ip) {
+		primary_ip                = guard->testing_primary_ip;
+		guard->testing_primary_ip = NULL;
+	}
+	// The hop has connected: an attempt refused before it is forgotten.
+	guard->attempt_failed = false;
+	crnet_address parsed;
+	bool          ok = primary_ip && primary_port > 0 && primary_port <= 65535 &&
+	          crnet_address_from_string(primary_ip, (uint16_t)primary_port, 0, &parsed) == CR_SUCCESS;
+	if (ok && parsed.family == CRNET_ADDRESS_FAMILY_IPV6 && crnet_address_is_link_local(parsed.bytes)) {
+		const struct crnet_curl_seen *seen = guard->seen;
+		for (uint32_t i = 0; i < seen->count; ++i) {
+			const crnet_address *entry = &seen->entries[i];
+			if (entry->family == parsed.family && entry->port == parsed.port && memcmp(entry->bytes, parsed.bytes, 16) == 0)
+				parsed.scope_id = entry->scope_id;
+		}
+	}
+	if (!ok) {
+		if (!guard->policy)
+			return CURL_PREREQFUNC_OK;
+		struct crnet_address_verdict verdict = {CRNET_ADDRESS_REFUSAL_NO_ADDRESS, 0, UINT32_MAX};
+		crnet_peer_record_fail(&guard->record, &verdict, NULL);
+		return CURL_PREREQFUNC_ABORT;
+	}
+	guard->record.peer_known = true;
+	guard->record.peer       = parsed;
+	struct crnet_address_verdict verdict;
+	if (guard->policy && crnet_address_policy_judge(guard->policy, &parsed, &verdict)) {
+		crnet_peer_record_fail(&guard->record, &verdict, &parsed);
+		return CURL_PREREQFUNC_ABORT;
+	}
+	return CURL_PREREQFUNC_OK;
+}
+
+static CR_RESULT crnet_curl_guard_code(const struct crnet_address_verdict *verdict) {
+	return verdict->reason == CRNET_ADDRESS_REFUSAL_CLASS || verdict->reason == CRNET_ADDRESS_REFUSAL_PREFIX ? CR_RESULT_NET_ADDRESS_REFUSED
+	                                                                                                          : CR_RESULT_NET_ADDRESS_UNVERIFIED;
+}
+
+/* What a transfer or an opening that ended with `code` returns where the
+ * policy was its cause: the PREREQ check's verdict, or a refused attempt
+ * before a connection failure (any, TLS's included); CR_SUCCESS where the
+ * failure is its own. Nothing is recorded for the policy's own doing. */
+static CR_RESULT crnet_curl_guard_result(struct crnet_curl_guard *guard, CURLcode code) {
+	if (!guard->policy || code == CURLE_OK)
+		return CR_SUCCESS;
+	if (guard->record.failed)
+		return crnet_curl_guard_code(&guard->record.verdict);
+	if (guard->attempt_failed) {
+		crnet_peer_record_fail(&guard->record, &guard->attempt_verdict, guard->attempt_has_address ? &guard->attempt_address : NULL);
+		return crnet_curl_guard_code(&guard->record.verdict);
+	}
+	return CR_SUCCESS;
+}
+
+/* The options every client's and WebSocket's handle takes: a redirect to
+ * http(s) only, whose other schemes fail CURLE_UNSUPPORTED_PROTOCOL
+ * (crnet.h, follow_redirects; libcurl's default also followed ftp://), and
+ * under a policy the opensocket check. */
+static void crnet_curl_guard_apply(CURL *curl, struct crnet_curl_guard *guard) {
+#if LIBCURL_VERSION_NUM >= 0x075500
+	curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+	curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+	if (guard->policy) {
+		curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, crnet_curl_open_socket);
+		curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, guard);
+	}
+}
+
+#if _DEBUG
+/* The test seams (Debug only, in no public header; the test declares
+ * them): what the client's next transfer's first opensocket callback is
+ * handed as its purpose, and its first PREREQ as the primary IP. */
+void crnet_curl___testing_opensocket_purpose(crnet_http_client client, int purpose);
+void crnet_curl___testing_primary_ip(crnet_http_client client, const char *text);
+#endif
+
 struct crnet_http_client_t {
 	cr_object_head head; // first: crnethttp.c reaches the allocator through it
 	crnet_instance instance; // for a wait set's check (crnet_http_client_instance)
@@ -644,7 +824,34 @@ struct crnet_http_client_t {
 	// the client's next transfer (the multi handle, and the waits, are the
 	// one transfer under way's).
 	struct crnet_curl_wait_fds wait_fds;
+	// The address policy's copy (card S101), NULL for none, and the
+	// addresses its opensocket check let through.
+	struct crnet_address_policy *policy;
+	struct crnet_curl_seen       seen;
+	// The Debug seams, for the next transfer.
+	int  testing_purpose;
+	bool testing_primary_ip_set;
+	char testing_primary_ip[64];
 };
+
+CRNET_ADDRESS_CHECK crnet_http_backend_address_check(crnet_instance instance) {
+	(void)instance;
+	return CRNET_ADDRESS_CHECK_BEFORE_CONNECT;
+}
+
+#if _DEBUG
+void crnet_curl___testing_opensocket_purpose(crnet_http_client client, int purpose) {
+	if (client)
+		client->testing_purpose = purpose;
+}
+
+void crnet_curl___testing_primary_ip(crnet_http_client client, const char *text) {
+	if (!client || !text)
+		return;
+	snprintf(client->testing_primary_ip, sizeof(client->testing_primary_ip), "%s", text);
+	client->testing_primary_ip_set = true;
+}
+#endif
 
 crnet_instance crnet_http_client_instance(crnet_http_client client) { return client ? client->instance : NULL; }
 
@@ -669,6 +876,7 @@ void crnet_http_client_destroy(crnet_http_client client) {
 	crnet_curl_tls_free(&allocator, &client->tls);
 	crnet_proxy_free(&allocator, &client->proxy);
 	crnet_curl_wait_fds_free(&allocator, &client->wait_fds);
+	crnet_address_policy_free(&allocator, client->policy);
 	cr_string_free(&allocator, client->head.debug_name);
 	CR_RETIRE(CR_QUARANTINE_OF(client), &allocator, struct crnet_http_client_t, client);
 }
@@ -686,24 +894,35 @@ CR_RESULT crnet_http_client_create(
 		return CR_RESULT_NET_INVALID_INSTANCE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC);
+	const crnet_address_policy_desc *policy_desc = NULL;
+	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC, &policy_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
-	// After the argument checks, before anything is made (Q9): nothing to
-	// record, since nothing of the platform's failed.
-	if (!crnet_curl_resolves_asynchronously())
-		return CR_RESULT_NET_UNSUPPORTED;
+	// The desc's own contradictions, then the policy's rules, before the
+	// stack's refusals below (crnet.h, crnet_http_client_create()'s order).
+	CR_RESULT result = crnet_tls_desc_check(&desc->tls);
+	if (!CR_FAILED(result) && policy_desc)
+		result = crnet_address_policy_check(policy_desc, desc->proxy.mode);
+	if (CR_FAILED(result))
+		return result;
 
 	struct crnet_http_client_t *client = CR_NEW_ZEROED(&instance->head.allocator, struct crnet_http_client_t);
 	if (!client)
 		return CR_RESULT_OUT_OF_MEMORY;
 	client->head.allocator = instance->head.allocator;
 	CR_BIRTH_IN(client, &instance->quarantine);
-	client->instance       = instance;
+	client->instance        = instance;
+	client->testing_purpose = -1;
 	atomic_init(&client->busy, false);
-	CR_RESULT result = crnet_curl_tls_create(&client->head.allocator, &desc->tls, &client->tls);
+	result = crnet_proxy_parse(&client->head.allocator, &desc->proxy, &client->proxy);
 	if (!CR_FAILED(result))
-		result = crnet_proxy_parse(&client->head.allocator, &desc->proxy, &client->proxy);
+		result = crnet_address_policy_take(&client->head.allocator, policy_desc, desc->proxy.mode, crnet_http_backend_address_check(instance), &client->policy);
+	// Nothing to record for this one, since nothing of the platform's
+	// failed (Q9).
+	if (!CR_FAILED(result) && !crnet_curl_resolves_asynchronously())
+		result = CR_RESULT_NET_UNSUPPORTED;
+	if (!CR_FAILED(result))
+		result = crnet_curl_tls_create(&client->head.allocator, &desc->tls, &client->tls);
 	if (!CR_FAILED(result)) {
 		client->multi = curl_multi_init();
 		if (!client->multi)
@@ -761,6 +980,9 @@ struct crnet_curl_http {
 	// The transfer has ended, and how.
 	bool     finished;
 	CURLcode finish_code;
+
+	// The client's address policy on this handle, and the peer (card S101).
+	struct crnet_curl_guard guard;
 };
 
 static size_t crnet_curl_http_on_header(char *data, size_t size, size_t count, void *user) {
@@ -848,12 +1070,11 @@ static size_t crnet_curl_http_on_read(char *buffer, size_t size, size_t count, v
 /* Called when the connection is up - a new one, or one the multi handle
  * was keeping - and before the request is sent on it. */
 static int crnet_curl_http_on_connected(void *user, char *primary_ip, char *local_ip, int primary_port, int local_port) {
-	(void)primary_ip;
 	(void)local_ip;
-	(void)primary_port;
 	(void)local_port;
-	((struct crnet_curl_http *)user)->connected = true;
-	return CURL_PREREQFUNC_OK;
+	struct crnet_curl_http *http = (struct crnet_curl_http *)user;
+	http->connected              = true;
+	return crnet_curl_guard_prereq(&http->guard, primary_ip, primary_port);
 }
 #endif
 
@@ -914,7 +1135,16 @@ static CR_RESULT crnet_curl_http_drive(struct crnet_curl_http *http, enum crnet_
 
 /* The record and the result for a transfer libcurl ended with an error. */
 static CR_RESULT crnet_curl_http_failed(struct crnet_curl_http *http, CR_RESULT otherwise) {
+	// The policy's own doing records nothing (crnet.h, "Error detail").
+	const CR_RESULT policy = crnet_curl_guard_result(&http->guard, http->finish_code);
+	if (CR_FAILED(policy))
+		return policy;
 	return crnet_curl_failed(&http->owner->error, http->finish_code, otherwise, http->detail);
+}
+
+void crnet_http_backend_peer_record(struct crnet_http_transfer_t *transfer, struct crnet_peer_record *out_record) {
+	// libcurl's callbacks run inside the caller's own calls: no lock.
+	*out_record = ((struct crnet_curl_http *)transfer->backend)->guard.record;
 }
 
 /* Lets a paused direction go on. It lifts both, which is harmless: the
@@ -932,6 +1162,7 @@ CR_RESULT crnet_http_backend_create(struct crnet_http_transfer_t *transfer) {
 	http->owner  = transfer;
 	http->client = transfer->client;
 	atomic_init(&http->aborted, false);
+	crnet_curl_guard_init(&http->guard, http->client->policy, &http->client->seen);
 	http->curl = curl_easy_init();
 	if (!http->curl) {
 		CR_DELETE(&transfer->head.allocator, struct crnet_curl_http, http);
@@ -989,6 +1220,14 @@ CR_RESULT crnet_http_backend_start(
 	crnet_curl_common_options(curl);
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, http->detail);
 	curl_easy_setopt(curl, CURLOPT_URL, desc->url);
+	// The address policy's checks (card S101), and the seams' edits.
+	http->guard.testing_purpose     = http->client->testing_purpose;
+	http->client->testing_purpose   = -1;
+	if (http->client->testing_primary_ip_set) {
+		http->guard.testing_primary_ip       = http->client->testing_primary_ip;
+		http->client->testing_primary_ip_set = false;
+	}
+	crnet_curl_guard_apply(curl, &http->guard);
 	// The method as given. On its own this only renames the request;
 	// libcurl takes the request's shape from the body options below.
 	curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, desc->method);
@@ -1341,6 +1580,13 @@ struct crnet_websocket_t {
 	bool     peer_closed;
 	uint16_t close_code;
 	bool     close_requested;
+
+	// The address policy's copy (card S101), set by connect, NULL for none;
+	// its checks on the handle, and the peer. Written only inside connect
+	// and continue, on the caller's thread.
+	struct crnet_address_policy *policy;
+	struct crnet_curl_seen       seen;
+	struct crnet_curl_guard      guard;
 };
 
 static bool crnet_curl_has_websocket(void) {
@@ -1488,6 +1734,7 @@ void crnet_websocket_destroy(crnet_websocket socket) {
 	curl_slist_free_all(socket->headers);
 	CR_KILL(socket);
 	const CR_ALLOCATOR allocator = socket->head.allocator;
+	crnet_address_policy_free(&allocator, socket->policy);
 	crnet_curl_tls_free(&allocator, &socket->tls);
 	crnet_curl_wait_fds_free(&allocator, &socket->wait_fds);
 	cr_free(&allocator, socket->send_buffer, socket->send_capacity, 1);
@@ -1660,6 +1907,16 @@ void crnet_websocket_abort(crnet_websocket socket) {
  * once (marked taken), or CR_RESULT_NET_TIMED_OUT with the opening left
  * on the multi handle for connect_continue. A call on the whole socket. An
  * opening a wait set's prepare saw end is returned without a drive. */
+#if LIBCURL_VERSION_NUM >= 0x075000
+/* The opening's PREREQ: before the upgrade request, on a new or reused
+ * connection (card S101). */
+static int crnet_curl_websocket_on_connected(void *user, char *primary_ip, char *local_ip, int primary_port, int local_port) {
+	(void)local_ip;
+	(void)local_port;
+	return crnet_curl_guard_prereq(&((struct crnet_websocket_t *)user)->guard, primary_ip, primary_port);
+}
+#endif
+
 static CR_RESULT crnet_curl_websocket_open(struct crnet_websocket_t *socket, uint64_t start, uint32_t timeout_ms, uint32_t *out_http_status) {
 	enum crnet_curl_outcome outcome = crnet_curl_websocket_step(socket, start, timeout_ms);
 	if (outcome == CRNET_CURL_STOPPED || atomic_load(&socket->aborted))
@@ -1668,12 +1925,21 @@ static CR_RESULT crnet_curl_websocket_open(struct crnet_websocket_t *socket, uin
 		return CR_RESULT_NET_TIMED_OUT; // the opening goes on; status stays 0
 	CURLcode code = socket->opening_code;
 
+	// The policy's refusal: status 0, nothing recorded.
+	CR_RESULT result = crnet_curl_guard_result(&socket->guard, code);
+	if (CR_FAILED(result)) {
+		pthread_mutex_lock(&socket->lock);
+		socket->outcome_taken = true;
+		socket->finished      = true;
+		pthread_mutex_unlock(&socket->lock);
+		return result;
+	}
+
 	long status = 0;
 	curl_easy_getinfo(socket->curl, CURLINFO_RESPONSE_CODE, &status);
 	if (out_http_status)
 		*out_http_status = (uint32_t)status;
 
-	CR_RESULT result = CR_SUCCESS;
 	if (code == CURLE_OK)
 		code = curl_easy_getinfo(socket->curl, CURLINFO_ACTIVESOCKET, &socket->descriptor);
 	if (code == CURLE_OK && socket->descriptor != CURL_SOCKET_BAD)
@@ -1707,13 +1973,21 @@ CR_RESULT crnet_websocket_connect(
 		return CR_RESULT_NET_INVALID_WEBSOCKET;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC);
+	const crnet_address_policy_desc *policy_desc = NULL;
+	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC, &policy_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!desc->url || desc->max_message_size == 0 || (desc->header_count > 0 && !desc->headers))
 		return CR_RESULT_DESC_INVALID_PARAMETERS;
 	if (!crnet_url_has_scheme(desc->url, "ws") && !crnet_url_has_scheme(desc->url, "wss"))
 		return CR_RESULT_NET_INVALID_URL;
+	if (crnet_tls_desc_check(&desc->tls) != CR_SUCCESS)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	if (policy_desc) {
+		const CR_RESULT policy_result = crnet_address_policy_check(policy_desc, desc->proxy.mode);
+		if (CR_FAILED(policy_result))
+			return policy_result;
+	}
 
 	const CR_ALLOCATOR *allocator = &socket->head.allocator;
 	uint64_t              start     = crnet_curl_now_ms();
@@ -1738,20 +2012,29 @@ CR_RESULT crnet_websocket_connect(
 		return result;
 	}
 
-	pthread_mutex_lock(&socket->lock);
-	if (atomic_load(&socket->aborted))
-		result = CR_RESULT_NET_ABORTED;
-	else if (socket->connect_called)
-		result = CR_RESULT_NET_INVALID_WEBSOCKET;
-	else
-		socket->connect_called = true; // begun whatever the limit, CRNET_NO_WAIT included
-	pthread_mutex_unlock(&socket->lock);
+	// The policy's copy, then whether libcurl checks by its latest point.
+	struct crnet_address_policy *policy = NULL;
+	result = crnet_address_policy_take(allocator, policy_desc, desc->proxy.mode, crnet_websocket_backend_address_check(socket->instance), &policy);
+
+	if (!CR_FAILED(result)) {
+		pthread_mutex_lock(&socket->lock);
+		if (atomic_load(&socket->aborted))
+			result = CR_RESULT_NET_ABORTED;
+		else if (socket->connect_called)
+			result = CR_RESULT_NET_INVALID_WEBSOCKET;
+		else
+			socket->connect_called = true; // begun whatever the limit, CRNET_NO_WAIT included
+		pthread_mutex_unlock(&socket->lock);
+	}
 	if (CR_FAILED(result)) {
 		curl_slist_free_all(headers);
 		crnet_curl_tls_free(allocator, &tls);
 		crnet_proxy_free(allocator, &proxy);
+		crnet_address_policy_free(allocator, policy);
 		return result;
 	}
+	socket->policy = policy; // the socket's from here
+	crnet_curl_guard_init(&socket->guard, socket->policy, &socket->seen);
 	socket->headers          = headers;
 	socket->tls              = tls; // the socket's from here
 	socket->max_message_size = desc->max_message_size;
@@ -1766,6 +2049,13 @@ CR_RESULT crnet_websocket_connect(
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, desc->follow_redirects ? 1L : 0L);
 	crnet_curl_proxy_apply(curl, &proxy);
 	crnet_proxy_free(allocator, &proxy);
+	// The address policy's checks (card S101): opensocket, and PREREQ
+	// before the upgrade request, which also records the peer.
+	crnet_curl_guard_apply(curl, &socket->guard);
+#if LIBCURL_VERSION_NUM >= 0x075000
+	curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, crnet_curl_websocket_on_connected);
+	curl_easy_setopt(curl, CURLOPT_PREREQDATA, socket);
+#endif
 	// 2: do the opening request, then hand the connection over for
 	// curl_ws_send/curl_ws_recv instead of running a transfer on it.
 	curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 2L);
@@ -2087,6 +2377,38 @@ CR_RESULT crnet_websocket_close(
 	return result;
 }
 
+CRNET_ADDRESS_CHECK crnet_websocket_backend_address_check(crnet_instance instance) {
+	(void)instance;
+	return crnet_curl_has_websocket() ? CRNET_ADDRESS_CHECK_BEFORE_CONNECT : CRNET_ADDRESS_CHECK_NONE;
+}
+
+CR_RESULT crnet_websocket_get_peer_address(
+    crnet_websocket socket,
+    crnet_address *out_address) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (CR_STALE(socket, "crnet_websocket_get_peer_address", "socket"))
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (!out_address)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	return crnet_peer_record_get_address(&socket->guard.record, out_address);
+}
+
+CR_RESULT crnet_websocket_get_address_refusal(
+    crnet_websocket socket,
+    crnet_address_refusal *out_refusal) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (CR_STALE(socket, "crnet_websocket_get_address_refusal", "socket"))
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (!out_refusal)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	const CR_RESULT base_sr = cr_struct_out_check(&out_refusal->base, CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL);
+	if (base_sr != CR_SUCCESS)
+		return base_sr;
+	return crnet_peer_record_get_refusal(&socket->guard.record, out_refusal);
+}
+
 uint16_t crnet_websocket_get_close_code(crnet_websocket socket) {
 	if (!socket)
 		return 0;
@@ -2100,6 +2422,25 @@ uint16_t crnet_websocket_get_close_code(crnet_websocket socket) {
 }
 
 #else // libcurl older than 8.11
+
+CRNET_ADDRESS_CHECK crnet_websocket_backend_address_check(crnet_instance instance) {
+	(void)instance;
+	return CRNET_ADDRESS_CHECK_NONE;
+}
+
+CR_RESULT crnet_websocket_get_peer_address(crnet_websocket socket, crnet_address *out_address) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	(void)out_address;
+	return CR_RESULT_NET_INVALID_WEBSOCKET; // no socket can be made: only NULL comes here
+}
+
+CR_RESULT crnet_websocket_get_address_refusal(crnet_websocket socket, crnet_address_refusal *out_refusal) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	(void)out_refusal;
+	return CR_RESULT_NET_INVALID_WEBSOCKET;
+}
 
 CR_RESULT crnet_websocket_create(
     crnet_instance instance,

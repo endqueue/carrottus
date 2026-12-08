@@ -542,9 +542,33 @@ const CRINPUT_NATIVE_API_GAMECONTROLLER = 1
 const CRINPUT_NATIVE_API_GAMEINPUT = 2
 const CRINPUT_NATIVE_API_NONE = 0
 const CRINPUT_NATIVE_API_XINPUT = 3
+const CRNET_ADDRESS_CHECK_BEFORE_CONNECT = 1
+const CRNET_ADDRESS_CHECK_BEFORE_END = 3
+const CRNET_ADDRESS_CHECK_BEFORE_REQUEST = 2
+const CRNET_ADDRESS_CHECK_NONE = 0
+const CRNET_ADDRESS_CLASS_BROADCAST = 256
+const CRNET_ADDRESS_CLASS_LINK_LOCAL = 16
+const CRNET_ADDRESS_CLASS_LOOPBACK = 1
+const CRNET_ADDRESS_CLASS_MULTICAST = 128
+const CRNET_ADDRESS_CLASS_NOT_GLOBAL = 1024
+const CRNET_ADDRESS_CLASS_ON_LINK = 4096
+const CRNET_ADDRESS_CLASS_PRIVATE = 2
+const CRNET_ADDRESS_CLASS_RESERVED = 512
+const CRNET_ADDRESS_CLASS_SHARED = 4
+const CRNET_ADDRESS_CLASS_SITE_LOCAL = 32
+const CRNET_ADDRESS_CLASS_THIS_MACHINE = 2048
+const CRNET_ADDRESS_CLASS_UNIQUE_LOCAL = 8
+const CRNET_ADDRESS_CLASS_UNSPECIFIED = 64
 const CRNET_ADDRESS_FAMILY_ANY = 0
 const CRNET_ADDRESS_FAMILY_IPV4 = 1
 const CRNET_ADDRESS_FAMILY_IPV6 = 2
+const CRNET_ADDRESS_REFUSAL_CLASS = 1
+const CRNET_ADDRESS_REFUSAL_FROM_CACHE = 5
+const CRNET_ADDRESS_REFUSAL_HOP_UNCHECKED = 6
+const CRNET_ADDRESS_REFUSAL_NONE = 0
+const CRNET_ADDRESS_REFUSAL_NO_ADDRESS = 4
+const CRNET_ADDRESS_REFUSAL_PREFIX = 2
+const CRNET_ADDRESS_REFUSAL_THROUGH_SYSTEM_PROXY = 3
 const CRNET_DISCOVERY_SCOPE_ALL_INTERFACES = 1
 const CRNET_DISCOVERY_SCOPE_NONE = 0
 const CRNET_DISCOVERY_SCOPE_ONE_INTERFACE = 2
@@ -784,6 +808,9 @@ const CR_RESULT_NET_ABORTED = 3022
 const CR_RESULT_NET_ACCEPT_FAILED = 3006
 const CR_RESULT_NET_ACCESS_DENIED = 3047
 const CR_RESULT_NET_ADDRESS_IN_USE = 3026
+const CR_RESULT_NET_ADDRESS_NOT_AVAILABLE = 3051
+const CR_RESULT_NET_ADDRESS_REFUSED = 3050
+const CR_RESULT_NET_ADDRESS_UNVERIFIED = 3052
 const CR_RESULT_NET_ALREADY_IN_WAIT_SET = 3028
 const CR_RESULT_NET_BIND_FAILED = 3037
 const CR_RESULT_NET_CONNECT_FAILED = 3004
@@ -888,6 +915,8 @@ const CR_STRUCT_TYPE_INPUT_GAMEPAD_PROPERTIES = 4001
 const CR_STRUCT_TYPE_INPUT_INSTANCE_DESC = 4000
 const CR_STRUCT_TYPE_MAX_ENUM = 2147483647
 const CR_STRUCT_TYPE_MESSAGE = 1
+const CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC = 3017
+const CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL = 3018
 const CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC = 3003
 const CR_STRUCT_TYPE_NET_HTTP_TRANSFER_DESC = 3004
 const CR_STRUCT_TYPE_NET_INSTANCE_DESC = 3006
@@ -1137,10 +1166,12 @@ fn crnet_http_client_destroy void (crnet_http_client)
 fn crnet_http_transfer_abort void (crnet_http_transfer)
 fn crnet_http_transfer_create CR_RESULT (crnet_http_client, crnet_http_transfer *)
 fn crnet_http_transfer_destroy void (crnet_http_transfer)
+fn crnet_http_transfer_get_address_refusal CR_RESULT (crnet_http_transfer, crnet_address_refusal *)
 fn crnet_http_transfer_get_error void (crnet_http_transfer, crnet_error *)
 fn crnet_http_transfer_get_header const char *(crnet_http_transfer, const char *)
 fn crnet_http_transfer_get_header_at CR_RESULT (crnet_http_transfer, uint32_t, const char **, const char **)
 fn crnet_http_transfer_get_header_count uint32_t (crnet_http_transfer)
+fn crnet_http_transfer_get_peer_address CR_RESULT (crnet_http_transfer, crnet_address *)
 fn crnet_http_transfer_get_status uint32_t (crnet_http_transfer)
 fn crnet_http_transfer_receive_response CR_RESULT (crnet_http_transfer, uint32_t)
 fn crnet_http_transfer_recv CR_RESULT (crnet_http_transfer, void *, uint64_t, uint32_t, uint64_t *)
@@ -1148,6 +1179,7 @@ fn crnet_http_transfer_send CR_RESULT (crnet_http_transfer, const void *, uint64
 fn crnet_http_transfer_start CR_RESULT (crnet_http_transfer, const crnet_http_transfer_desc *)
 fn crnet_instance_create CR_RESULT (const crnet_instance_desc *, crnet_instance *, crnet_error *)
 fn crnet_instance_destroy void (crnet_instance)
+fn crnet_instance_get_address_check CR_RESULT (crnet_instance, CRNET_ADDRESS_CHECK *, CRNET_ADDRESS_CHECK *)
 fn crnet_interface_enumerate CR_RESULT (crnet_instance, crnet_interface_list *, crnet_error *)
 fn crnet_interface_list_destroy void (crnet_interface_list)
 fn crnet_interface_list_get_address CR_RESULT (crnet_interface_list, uint32_t, uint32_t, crnet_interface_address *)
@@ -1228,8 +1260,10 @@ fn crnet_websocket_connect_continue CR_RESULT (crnet_websocket, uint32_t, uint32
 fn crnet_websocket_create CR_RESULT (crnet_instance, crnet_websocket *)
 fn crnet_websocket_destroy void (crnet_websocket)
 fn crnet_websocket_flush CR_RESULT (crnet_websocket, uint32_t)
+fn crnet_websocket_get_address_refusal CR_RESULT (crnet_websocket, crnet_address_refusal *)
 fn crnet_websocket_get_close_code uint16_t (crnet_websocket)
 fn crnet_websocket_get_error void (crnet_websocket, CRNET_ERROR_SIDE, crnet_error *)
+fn crnet_websocket_get_peer_address CR_RESULT (crnet_websocket, crnet_address *)
 fn crnet_websocket_recv CR_RESULT (crnet_websocket, void *, uint64_t, uint32_t, uint64_t *, CRNET_WEBSOCKET_MESSAGE *, _Bool *)
 fn crnet_websocket_send CR_RESULT (crnet_websocket, CRNET_WEBSOCKET_MESSAGE, const void *, uint64_t, uint32_t)
 fn crperf_catch_current_clock_cycle uint64_t (void)
@@ -1338,6 +1372,7 @@ macro CRINPUT_RUMBLE_POLL_INTERVAL_MAX_MS 1000
 macro CRMEM_GiB(n) ((uint64_t)(n) << 30)
 macro CRMEM_KiB(n) ((uint64_t)(n) << 10)
 macro CRMEM_MiB(n) ((uint64_t)(n) << 20)
+macro CRNET_ADDRESS_CLASS_ALL 0x1FFFu
 macro CRNET_ERROR_TEXT_SIZE 256
 macro CRNET_EXT_DISCOVERY 1
 macro CRNET_EXT_TCP 1
@@ -2056,6 +2091,27 @@ field crnet_address.scope_id @4 uint32_t
 field crnet_address.bytes @8 uint8_t[16]
 field crnet_address.port @24 uint16_t
 field crnet_address.reserved @26 uint16_t
+struct crnet_address_policy_desc size=64 align=8
+field crnet_address_policy_desc.base @0 CR_STRUCT_BASE
+field crnet_address_policy_desc.refused_prefixes @16 const crnet_address_prefix *
+field crnet_address_policy_desc.nat64_prefixes @24 const crnet_address_prefix *
+field crnet_address_policy_desc.allowed_prefixes @32 const crnet_address_prefix *
+field crnet_address_policy_desc.refused @40 uint32_t
+field crnet_address_policy_desc.latest_check @44 CRNET_ADDRESS_CHECK
+field crnet_address_policy_desc.refused_prefix_count @48 uint32_t
+field crnet_address_policy_desc.nat64_prefix_count @52 uint32_t
+field crnet_address_policy_desc.allowed_prefix_count @56 uint32_t
+struct crnet_address_prefix size=24 align=4
+field crnet_address_prefix.family @0 CRNET_ADDRESS_FAMILY
+field crnet_address_prefix.bytes @4 uint8_t[16]
+field crnet_address_prefix.length @20 uint8_t
+field crnet_address_prefix.reserved @21 uint8_t[3]
+struct crnet_address_refusal size=56 align=8
+field crnet_address_refusal.base @0 CR_STRUCT_BASE_OUT
+field crnet_address_refusal.reason @16 CRNET_ADDRESS_REFUSAL
+field crnet_address_refusal.classes @20 uint32_t
+field crnet_address_refusal.prefix_index @24 uint32_t
+field crnet_address_refusal.address @28 crnet_address
 struct crnet_error size=272 align=8
 field crnet_error.result @0 CR_RESULT
 field crnet_error.source @4 CR_PLATFORM_ERROR_SOURCE
@@ -2286,7 +2342,10 @@ typedef CRINPUT_GAMEPAD_TOUCH_STATE = struct CRINPUT_GAMEPAD_TOUCH_STATE
 typedef CRINPUT_GAMEPAD_TOUCH_SURFACE = struct CRINPUT_GAMEPAD_TOUCH_SURFACE
 typedef CRINPUT_INSTANCE_DESC = struct CRINPUT_INSTANCE_DESC
 typedef CRINPUT_NATIVE_API = uint32_t
+typedef CRNET_ADDRESS_CHECK = enum CRNET_ADDRESS_CHECK
+typedef CRNET_ADDRESS_CLASS = enum CRNET_ADDRESS_CLASS
 typedef CRNET_ADDRESS_FAMILY = enum CRNET_ADDRESS_FAMILY
+typedef CRNET_ADDRESS_REFUSAL = enum CRNET_ADDRESS_REFUSAL
 typedef CRNET_DISCOVERY_SCOPE = enum CRNET_DISCOVERY_SCOPE
 typedef CRNET_ERROR_SIDE = enum CRNET_ERROR_SIDE
 typedef CRNET_HTTP_BODY = enum CRNET_HTTP_BODY
@@ -2408,6 +2467,9 @@ typedef crgpu_write_descriptor_set = struct crgpu_write_descriptor_set
 typedef crinput_gamepad_id = uint64_t
 typedef crinput_instance = struct crinput_instance_t *
 typedef crnet_address = struct crnet_address
+typedef crnet_address_policy_desc = struct crnet_address_policy_desc
+typedef crnet_address_prefix = struct crnet_address_prefix
+typedef crnet_address_refusal = struct crnet_address_refusal
 typedef crnet_error = struct crnet_error
 typedef crnet_header = struct crnet_header
 typedef crnet_http_client = struct crnet_http_client_t *

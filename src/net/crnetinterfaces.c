@@ -19,8 +19,6 @@
 #include "crnet.h"
 #include "../crstructbase.h"
 
-#if CRNET_EXT_TCP
-
 #if CARROTTUS_PLATFORM_WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -62,6 +60,11 @@ bool crnet_address_valid(const crnet_address *address) {
 
 bool crnet_address_is_link_local(const uint8_t bytes[16]) { return bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80; }
 
+// The rest of this file is TCP's address rule and the interface listing;
+// the two text functions below are pure and on every platform (crnet.h,
+// "Addresses", since 0.7.0).
+#if CRNET_EXT_TCP
+
 /* fe80::/64, link-local unicast (RFC 4291, 2.5.6): fe80 and 54 zero bits. */
 static bool crnet_address_is_link_local_unicast(const uint8_t bytes[16]) {
 	if (bytes[0] != 0xFE || bytes[1] != 0x80)
@@ -97,6 +100,8 @@ CR_RESULT crnet_tcp_address_check(const crnet_address *address, enum crnet_tcp_a
 		return CR_RESULT_NET_INVALID_SCOPE;
 	return CR_SUCCESS;
 }
+
+#endif // CRNET_EXT_TCP
 
 CR_RESULT crnet_address_from_string(
     const char *text,
@@ -146,6 +151,8 @@ CR_RESULT crnet_address_to_string(
 	memcpy(out_text, text, strlen(text) + 1);
 	return CR_SUCCESS;
 }
+
+#if CRNET_EXT_TCP
 
 uint32_t crnet_sockaddr_from_address(const crnet_address *address, void *out_storage, size_t capacity) {
 	if (address->family == CRNET_ADDRESS_FAMILY_IPV4) {
@@ -473,8 +480,8 @@ uint32_t crnet_interface_list_debug_embedded_scopes(crnet_interface_list list) {
 uint32_t crnet_interface_list_debug_overlaps(crnet_interface_list list) { return list ? (uint32_t)crnet_debug_count_load(&list->debug_overlaps) : 0; }
 #endif
 
+#endif // CRNET_EXT_TCP
+
 #if __cplusplus
 }
 #endif
-
-#endif // CRNET_EXT_TCP

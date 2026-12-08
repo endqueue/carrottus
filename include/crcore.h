@@ -49,7 +49,7 @@ extern "C" {
  * | Change in | May add | May change or remove |
  * |-----------|---------|----------------------|
  * | patch     | nothing | nothing: fixes only, no header change but comments |
- * | minor     | functions, CR_RESULT values, CR_STRUCT_TYPE values, chained structs, enumerators | nothing |
+ * | minor     | functions, CR_RESULT values, CR_STRUCT_TYPE values, chained structs, enumerators, and an `_ALL` mask macro grown with its enum | nothing |
  * | major     | anything | anything |
  *
  * "Released" means a commit tagged vMAJOR.MINOR.PATCH. Before 1.0.0, a
@@ -144,7 +144,7 @@ uint32_t cr_get_version(void);
  *
  * The values are grouped by module: 1-16 are general, 199-369 are Carrottus GPU
  * (`CR_RESULT_GPU_*`), 1001-1024 Carrottus Files (`CR_RESULT_CRFILES_*`), 2027-2028
- * Carrottus Memory (`CR_RESULT_MEM_*`), 3001-3048 Carrottus Net (`CR_RESULT_CRNET_*`),
+ * Carrottus Memory (`CR_RESULT_MEM_*`), 3001-3052 Carrottus Net (`CR_RESULT_NET_*`),
  * 4001-4015 Carrottus Audio (`CR_RESULT_SAUD_*`) and 5001-5005 Carrottus Input
  * (`CR_RESULT_CRINPUT_*`). A value is never reused for
  * a different meaning.
@@ -610,6 +610,20 @@ typedef enum CR_RESULT {
 	 * another IPv6 address with one, or a scope_id of 2^28 or more. An IPv4
 	 * address with a scope is CR_RESULT_NET_INVALID_ADDRESS. Since 0.6.0. */
 	CR_RESULT_NET_INVALID_SCOPE = 3049,
+	/** A connection the stack made, or was about to make, under the object's
+	 * crnet_address_policy_desc was to an address the policy refuses: on a
+	 * redirect's hop as well as the first. Only destroy is left. Since
+	 * 0.7.0. */
+	CR_RESULT_NET_ADDRESS_REFUSED = 3050,
+	/** The stack hasn't said which address the object connected to: not
+	 * yet, or not at all (no connection was made). Since 0.7.0. */
+	CR_RESULT_NET_ADDRESS_NOT_AVAILABLE = 3051,
+	/** The stack didn't say which address a connection under the object's
+	 * address policy was to, or said one that isn't an address: a hop through
+	 * a proxy the object didn't ask for, with no address, from a cache, or
+	 * missing from what the stack reported. The policy can't be held for it.
+	 * Only destroy is left. Since 0.7.0. */
+	CR_RESULT_NET_ADDRESS_UNVERIFIED = 3052,
 
 	CR_RESULT_AUDIO_INVALID_INSTANCE      = 4001, /**< A Carrottus Audio instance argument is NULL. */
 	CR_RESULT_AUDIO_INVALID_DEVICE        = 4002, /**< An audio device argument, or a desc's device, is NULL. */
@@ -832,6 +846,11 @@ typedef enum CR_STRUCT_TYPE {
 	CR_STRUCT_TYPE_NET_SERVICE_RESOLVER_DESC      = 3014,
 	/** crnet_service_resolve_event (CR_STRUCT_BASE_OUT). */
 	CR_STRUCT_TYPE_NET_SERVICE_RESOLVE_EVENT      = 3015,
+	/* 3016 is held by the approved wait set draft (crnet_wait_set_draft.h). */
+	/** crnet_address_policy_desc (CR_STRUCT_BASE). Since 0.7.0. */
+	CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC        = 3017,
+	/** crnet_address_refusal (CR_STRUCT_BASE_OUT). Since 0.7.0. */
+	CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL            = 3018,
 
 	/* Carrottus Input */
 	/** CRINPUT_INSTANCE_DESC (CR_STRUCT_BASE). */

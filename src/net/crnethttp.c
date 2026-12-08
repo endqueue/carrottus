@@ -20,6 +20,7 @@
  */
 
 #include "crnetshared.h"
+#include "crnetaddressclass.h"
 #include "crnet.h"
 
 #include <stdbool.h>
@@ -550,6 +551,60 @@ CR_RESULT crnet_http_transfer_recv(
 		transfer->phase = CRNET_HTTP_PHASE_ENDED;
 	*out_received = received;
 	return CR_SUCCESS;
+}
+
+// --------------------------------------------------------------------------
+// The address policy's calls (card S101)
+// --------------------------------------------------------------------------
+
+CR_RESULT crnet_instance_get_address_check(
+    crnet_instance instance,
+    CRNET_ADDRESS_CHECK *out_http,
+    CRNET_ADDRESS_CHECK *out_websocket) {
+	if (!instance)
+		return CR_RESULT_NET_INVALID_INSTANCE;
+	if (CR_STALE(instance, "crnet_instance_get_address_check", "instance"))
+		return CR_RESULT_NET_INVALID_INSTANCE;
+	if (!out_http || !out_websocket)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	*out_http = crnet_http_backend_address_check(instance);
+#if CRNET_EXT_WEBSOCKET
+	*out_websocket = crnet_websocket_backend_address_check(instance);
+#else
+	*out_websocket = CRNET_ADDRESS_CHECK_NONE;
+#endif
+	return CR_SUCCESS;
+}
+
+CR_RESULT crnet_http_transfer_get_peer_address(
+    crnet_http_transfer transfer,
+    crnet_address *out_address) {
+	if (!transfer)
+		return CR_RESULT_NET_INVALID_HTTP_TRANSFER;
+	if (CR_STALE(transfer, "crnet_http_transfer_get_peer_address", "transfer"))
+		return CR_RESULT_NET_INVALID_HTTP_TRANSFER;
+	if (!out_address)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	struct crnet_peer_record record;
+	crnet_http_backend_peer_record(transfer, &record);
+	return crnet_peer_record_get_address(&record, out_address);
+}
+
+CR_RESULT crnet_http_transfer_get_address_refusal(
+    crnet_http_transfer transfer,
+    crnet_address_refusal *out_refusal) {
+	if (!transfer)
+		return CR_RESULT_NET_INVALID_HTTP_TRANSFER;
+	if (CR_STALE(transfer, "crnet_http_transfer_get_address_refusal", "transfer"))
+		return CR_RESULT_NET_INVALID_HTTP_TRANSFER;
+	if (!out_refusal)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	const CR_RESULT base_sr = cr_struct_out_check(&out_refusal->base, CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL);
+	if (base_sr != CR_SUCCESS)
+		return base_sr;
+	struct crnet_peer_record record;
+	crnet_http_backend_peer_record(transfer, &record);
+	return crnet_peer_record_get_refusal(&record, out_refusal);
 }
 
 uint32_t crnet_http_transfer_wait_prepare(struct crnet_http_transfer_t *transfer, uint32_t wait_for, struct crnet_wait_poll *poll) {

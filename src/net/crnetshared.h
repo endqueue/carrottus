@@ -351,17 +351,38 @@ CR_RESULT crnet_http_backend_recv(
     size_t *out_received);
 
 // --------------------------------------------------------------------------
+// HTTP and WebSocket: the address policy (card S101)
+// --------------------------------------------------------------------------
+
+struct crnet_peer_record;
+
+/* The earliest CRNET_ADDRESS_CHECK this platform's HTTP client, and its
+ * WebSocket, hold (crnet_instance_get_address_check()): libcurl
+ * BEFORE_CONNECT, WinHTTP BEFORE_REQUEST (BEFORE_CONNECT once W1 holds),
+ * NSURLSession BEFORE_END; NONE where none is held. Asked of the stack
+ * where it must (WinHTTP: whether a session keeps its connections to
+ * itself), never blocking on the network. Each HTTP backend defines them;
+ * a create or connect refuses a policy whose latest_check is earlier. */
+CRNET_ADDRESS_CHECK crnet_http_backend_address_check(crnet_instance instance);
+CRNET_ADDRESS_CHECK crnet_websocket_backend_address_check(crnet_instance instance);
+
+/* The transfer's peer and refusal record, copied out under whatever the
+ * backend guards it with. */
+void crnet_http_backend_peer_record(struct crnet_http_transfer_t *transfer, struct crnet_peer_record *out_record);
+
+// --------------------------------------------------------------------------
 // Addresses and the interface listing
 // --------------------------------------------------------------------------
 
-#if CRNET_EXT_TCP
-
 /* True for an address crnet.h takes: IPv4 or IPv6, `reserved` 0, and for
- * IPv4 no scope and nothing past its fourth byte. False for NULL. */
+ * IPv4 no scope and nothing past its fourth byte. False for NULL. On every
+ * platform, as crnet_address is since 0.7.0. */
 bool crnet_address_valid(const crnet_address *address);
 
 /* True for fe80::/10. */
 bool crnet_address_is_link_local(const uint8_t bytes[16]);
+
+#if CRNET_EXT_TCP
 
 /* Which side of a TCP connection an address is for: a listener's own
  * (LOCAL) or a connect's destination (REMOTE). */
@@ -475,6 +496,15 @@ static inline int32_t crnet_atomic_load32(volatile int32_t *value) {
 	return (int32_t)_InterlockedOr((volatile long *)value, 0);
 #else
 	return __atomic_load_n(value, __ATOMIC_SEQ_CST);
+#endif
+}
+
+/* Stores `to` and returns what was there, in one step. */
+static inline int32_t crnet_atomic_exchange32(volatile int32_t *value, int32_t to) {
+#if defined(_MSC_VER)
+	return (int32_t)_InterlockedExchange((volatile long *)value, to);
+#else
+	return __atomic_exchange_n(value, to, __ATOMIC_SEQ_CST);
 #endif
 }
 

@@ -107,6 +107,8 @@ if(NOT TARGET carrottus)
         src/crrandom.c
         src/crnet.c
         src/net/crnethttp.c
+        src/net/crnetaddressclass.c
+        src/net/crnetaddressclass.h
         src/net/crnetinterfaces.c
         src/net/crnetudp.c
         src/net/crnetdiscovery.c
@@ -596,7 +598,8 @@ if(NOT TARGET carrottus)
         crnet_fuzz_proxy
         crnet_fuzz_txt
         crnet_fuzz_service_name
-        crnet_fuzz_ifaddr)
+        crnet_fuzz_ifaddr
+        crnet_fuzz_address_class)
 
     option(CARROTTUS_BUILD_TESTS "Build Carrottus's hardware tests" ON)
     if(CARROTTUS_BUILD_TESTS)
@@ -997,6 +1000,18 @@ if(NOT TARGET carrottus)
         endif()
         add_test(NAME crnet_address_rule_test COMMAND crnet_address_rule_test)
         set_tests_properties(crnet_address_rule_test PROPERTIES TIMEOUT 120)
+        # An HTTP client's address policy from inside (card S101, T1): the
+        # classes of every prefix's bounds, the embedded forms, the check's
+        # prefixes, THIS_MACHINE and ON_LINK against a made table. No
+        # network; on every platform.
+        add_executable(crnet_address_class_test tests/crnet_address_class_test.c)
+        target_include_directories(crnet_address_class_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(crnet_address_class_test PRIVATE carrottus eqstd)
+        if(WIN32)
+            target_link_libraries(crnet_address_class_test PRIVATE ws2_32)
+        endif()
+        add_test(NAME crnet_address_class_test COMMAND crnet_address_class_test)
+        set_tests_properties(crnet_address_class_test PROPERTIES TIMEOUT 120)
         # Discovery and UDP between two processes through the system's
         # service: the driver spawns itself as the advertiser. Apple (not
         # iOS, which can't spawn), Windows and Linux (not Android, which has

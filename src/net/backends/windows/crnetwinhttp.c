@@ -32,6 +32,7 @@
  */
 
 #include "../../crnetshared.h"
+#include "../../crnetaddressclass.h"
 #include "crnet.h"
 #include "crnetwinhttphead.h"
 #include "../../../crstructbase.h"
@@ -41,6 +42,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+// winsock2.h first: winhttp.h declares WINHTTP_CONNECTION_INFO (its
+// SOCKADDR_STORAGE) only after ws2def.h (card S101).
+#include <winsock2.h>
 #include <windows.h>
 #include <winhttp.h>
 // Left out of windows.h by WIN32_LEAN_AND_MEAN.
@@ -508,13 +512,230 @@ static bool crnet_win_tls_accepts(HINTERNET request, const struct crnet_win_tls 
 // and a line ending before it, a line ending after.
 #define CRNET_WIN_HTTP_CHUNK_FRAME 32
 
+// --------------------------------------------------------------------------
+// The address policy (card S101)
+// --------------------------------------------------------------------------
+
+/* WinHTTP names a connection's address at CONNECTING_TO_SERVER (text, no
+ * port) and, at SENDING_REQUEST, through WINHTTP_OPTION_CONNECTION_INFO
+ * (RemoteAddress, a SOCKADDR_STORAGE with its scope): the request handle
+ * closed there keeps the request from going out. So WinHTTP's earliest
+ * check is BEFORE_REQUEST; BEFORE_CONNECT waits on W1 showing that a
+ * close inside CONNECTING_TO_SERVER stops the connection. A per-hop flag,
+ * set by a SENDING_REQUEST whose check passed and cleared at each
+ * REDIRECT, makes a REDIRECT or HEADERS_AVAILABLE that finds it clear
+ * UNVERIFIED: a hop sent unchecked is never passed. Not run: Windows'
+ * build is its own prompt's (W1). */
+
+#ifndef WINHTTP_OPTION_DISABLE_GLOBAL_POOLING
+#define WINHTTP_OPTION_DISABLE_GLOBAL_POOLING 195
+#endif
+
+/* The policy on one request handle, and what it found. Every member is
+ * read and written under the owner's lock: the callbacks run on WinHTTP's
+ * threads, the getters on the caller's. */
+struct crnet_win_guard {
+	const struct crnet_address_policy *policy; // NULL: none
+	bool                               hop_checked;
+	bool                               failed; // the policy closed the request
+	bool                               redirect_refused;
+	// An address CONNECTING_TO_SERVER named that the policy refuses: a
+	// connection failure after it is the policy's, closing the port oracle.
+	bool                         attempt_failed;
+	struct crnet_address_verdict attempt_verdict;
+	crnet_address                attempt_address;
+	struct crnet_peer_record     record;
+	// The Debug seams: skip the next SENDING_REQUEST check, and the
+	// owner's count of checks made.
+	bool              testing_skip;
+	volatile int32_t *testing_checks;
+};
+
+/* A WinHTTP address string ("127.0.0.1", "fe80::1%12") as a crnet_address
+ * of port 0. */
+static bool crnet_win_guard_parse(const wchar_t *text, crnet_address *out) {
+	char narrow[96];
+	if (!text || WideCharToMultiByte(CP_UTF8, 0, text, -1, narrow, (int)sizeof(narrow), NULL, NULL) <= 0)
+		return false;
+	uint32_t scope   = 0;
+	char    *percent = strchr(narrow, '%');
+	if (percent) {
+		*percent            = '\0';
+		char         *end   = NULL;
+		unsigned long value = strtoul(percent + 1, &end, 10);
+		if (!end || *end != '\0' || value > UINT32_MAX)
+			return false;
+		scope = (uint32_t)value;
+	}
+	if (crnet_address_from_string(narrow, 0, 0, out) != CR_SUCCESS)
+		return false;
+	if (out->family == CRNET_ADDRESS_FAMILY_IPV6)
+		out->scope_id = scope & 0x0FFFFFFFu; // SCOPE_ID's Zone
+	return true;
+}
+
+static void crnet_win_guard_fail(struct crnet_win_guard *guard, CRNET_ADDRESS_REFUSAL reason, const struct crnet_address_verdict *verdict,
+                                 const crnet_address *address) {
+	struct crnet_address_verdict made = {reason, 0, UINT32_MAX};
+	crnet_peer_record_fail(&guard->record, verdict ? verdict : &made, address);
+	guard->failed = true;
+}
+
+/* CONNECTING_TO_SERVER: the address recorded, never refused here. */
+static void crnet_win_guard_connecting(struct crnet_win_guard *guard, const wchar_t *text) {
+	crnet_address                address;
+	struct crnet_address_verdict verdict;
+	if (guard->policy && crnet_win_guard_parse(text, &address) && crnet_address_policy_judge(guard->policy, &address, &verdict)) {
+		guard->attempt_failed  = true;
+		guard->attempt_verdict = verdict;
+		guard->attempt_address = address;
+	}
+}
+
+/* SENDING_REQUEST: the connection's address read, recorded as the peer and
+ * judged. False when the request is to be closed. */
+static bool crnet_win_guard_sending(struct crnet_win_guard *guard, HINTERNET request) {
+	WINHTTP_CONNECTION_INFO info;
+	DWORD                   size = sizeof(info);
+	memset(&info, 0, sizeof(info));
+	info.cbSize = sizeof(info);
+	crnet_address address;
+	bool          embedded = false;
+	const bool    read     = WinHttpQueryOption(request, WINHTTP_OPTION_CONNECTION_INFO, &info, &size) &&
+	                  crnet_address_from_sockaddr(&info.RemoteAddress, sizeof(info.RemoteAddress), 0, &address, &embedded);
+	if (read) {
+		guard->record.peer_known = true;
+		guard->record.peer       = address;
+	}
+	if (!guard->policy)
+		return true;
+	// One transfer at a time per client, each under its own lock.
+	if (guard->testing_checks)
+		crnet_atomic_store32(guard->testing_checks, crnet_atomic_load32(guard->testing_checks) + 1);
+	if (guard->testing_skip) {
+		guard->testing_skip = false;
+		return true; // the hop goes out unchecked: its flag stays clear
+	}
+	if (!read) {
+		crnet_win_guard_fail(guard, CRNET_ADDRESS_REFUSAL_NO_ADDRESS, NULL, NULL);
+		return false;
+	}
+	struct crnet_address_verdict verdict;
+	if (crnet_address_policy_judge(guard->policy, &address, &verdict)) {
+		crnet_win_guard_fail(guard, verdict.reason, &verdict, &address);
+		return false;
+	}
+	guard->hop_checked    = true;
+	guard->attempt_failed = false;
+	return true;
+}
+
+/* REDIRECT, its new URL: http(s) only on every client; under a policy the
+ * hop just ended was checked, and the next starts unchecked. False when
+ * the request is to be closed. */
+static bool crnet_win_guard_redirect(struct crnet_win_guard *guard, const wchar_t *url, bool websocket) {
+	const bool allowed = url && (_wcsnicmp(url, L"http://", 7) == 0 || _wcsnicmp(url, L"https://", 8) == 0 ||
+	                             (websocket && (_wcsnicmp(url, L"ws://", 5) == 0 || _wcsnicmp(url, L"wss://", 6) == 0)));
+	if (!allowed) {
+		guard->redirect_refused = true;
+		return false;
+	}
+	if (!guard->policy)
+		return true;
+	if (!guard->hop_checked) {
+		crnet_win_guard_fail(guard, CRNET_ADDRESS_REFUSAL_HOP_UNCHECKED, NULL, guard->record.peer_known ? &guard->record.peer : NULL);
+		return false;
+	}
+	guard->hop_checked = false;
+	return true;
+}
+
+/* HEADERS_AVAILABLE: under a policy the last hop was checked. False when
+ * the request is to be closed. */
+static bool crnet_win_guard_headers(struct crnet_win_guard *guard) {
+	if (!guard->policy || guard->hop_checked)
+		return true;
+	crnet_win_guard_fail(guard, CRNET_ADDRESS_REFUSAL_HOP_UNCHECKED, NULL, guard->record.peer_known ? &guard->record.peer : NULL);
+	return false;
+}
+
+/* What a call that found `error` returns where the policy or a refused
+ * redirect was its cause, recording nothing; CR_SUCCESS where it is
+ * WinHTTP's own. */
+static CR_RESULT crnet_win_guard_result(struct crnet_win_guard *guard, DWORD error) {
+	if (guard->redirect_refused)
+		return CR_RESULT_NET_UNSUPPORTED;
+	if (guard->failed)
+		return guard->record.verdict.reason == CRNET_ADDRESS_REFUSAL_CLASS || guard->record.verdict.reason == CRNET_ADDRESS_REFUSAL_PREFIX
+		           ? CR_RESULT_NET_ADDRESS_REFUSED
+		           : CR_RESULT_NET_ADDRESS_UNVERIFIED;
+	if (guard->attempt_failed && error != ERROR_SUCCESS) {
+		crnet_peer_record_fail(&guard->record, &guard->attempt_verdict, &guard->attempt_address);
+		guard->failed = true;
+		return CR_RESULT_NET_ADDRESS_REFUSED;
+	}
+	return CR_SUCCESS;
+}
+
+/* Under a policy a session keeps its connections to itself (crnet.h: the
+ * object shares no connection with any other); false where WinHTTP refuses
+ * the option. */
+static bool crnet_win_session_private(HINTERNET session) {
+	BOOL disable = TRUE;
+	return WinHttpSetOption(session, WINHTTP_OPTION_DISABLE_GLOBAL_POOLING, &disable, sizeof(disable)) != FALSE;
+}
+
+/* The earliest point held: BEFORE_REQUEST where a session can keep its
+ * connections to itself (asked of a session of no use otherwise), NONE
+ * where it can't. */
+static CRNET_ADDRESS_CHECK crnet_win_address_check(void) {
+	HINTERNET session = WinHttpOpen(NULL, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+	if (!session)
+		return CRNET_ADDRESS_CHECK_NONE;
+	const bool held = crnet_win_session_private(session);
+	WinHttpCloseHandle(session);
+	return held ? CRNET_ADDRESS_CHECK_BEFORE_REQUEST : CRNET_ADDRESS_CHECK_NONE;
+}
+
+CRNET_ADDRESS_CHECK crnet_http_backend_address_check(crnet_instance instance) {
+	(void)instance;
+	return crnet_win_address_check();
+}
+
+CRNET_ADDRESS_CHECK crnet_websocket_backend_address_check(crnet_instance instance) {
+	(void)instance;
+	return crnet_win_address_check();
+}
+
+#define CRNET_WIN_CALLBACK_FLAGS                                                                                                         \
+	(WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES | WINHTTP_CALLBACK_FLAG_SEND_REQUEST | WINHTTP_CALLBACK_FLAG_REDIRECT | \
+	 WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER)
+
 struct crnet_http_client_t {
 	cr_object_head head; // first: crnethttp.c reaches the allocator through it
 	crnet_instance instance; // for a wait set's instance check
 	// Holds the connections. Its proxy was settled when it was opened.
 	HINTERNET              session;
 	struct crnet_win_tls tls;
+	// The address policy's copy (card S101), NULL for none; the Debug
+	// seams' skip for the next transfer and count of checks.
+	struct crnet_address_policy *policy;
+	bool                         testing_skip;
+	volatile int32_t             testing_checks;
 };
+
+#if _DEBUG
+/* The test seams (Debug only, in no public header; the test declares
+ * them): the client's next transfer's first SENDING_REQUEST goes out
+ * unchecked; how many checks the client's transfers have made. */
+void     crnet_winhttp___testing_skip_next_check(crnet_http_client client);
+uint32_t crnet_winhttp___testing_check_count(crnet_http_client client);
+void     crnet_winhttp___testing_skip_next_check(crnet_http_client client) {
+	if (client)
+		client->testing_skip = true;
+}
+uint32_t crnet_winhttp___testing_check_count(crnet_http_client client) { return client ? (uint32_t)crnet_atomic_load32(&client->testing_checks) : 0; }
+#endif
 
 /* The backend's side of a crnet_http_transfer_t, and the callback context
  * of its request handle - so it is freed only after WinHTTP has reported
@@ -560,6 +781,10 @@ struct crnet_win_http {
 	bool          tls_refused;
 	crnet_error tls_reason;
 
+	// The client's address policy on this request, and the peer (card
+	// S101); under `lock`.
+	struct crnet_win_guard guard;
+
 	// The request body goes through here on its way to WinHTTP.
 	uint8_t *write_buffer;
 	bool     final_chunk_written; // an unsized body's closing chunk
@@ -581,6 +806,17 @@ static void crnet_win_http_notify(struct crnet_win_http *http) {
 	LeaveCriticalSection(&http->lock);
 }
 
+/* The policy closed the request (card S101), or a redirect it may not
+ * follow: the waiting call's ERROR_WINHTTP_OPERATION_CANCELLED is told
+ * apart from an abort by the guard (crnet_win_http_failed). */
+static void crnet_win_http_close_by_policy(struct crnet_win_http *http, HINTERNET handle) {
+	if (crnet_atomic_exchange32((volatile int32_t *)&http->request_closing, 1) == 0)
+		WinHttpCloseHandle(handle);
+	http->step_error = ERROR_WINHTTP_OPERATION_CANCELLED;
+	SetEvent(http->step_event);
+	crnet_win_http_notify(http);
+}
+
 static void CALLBACK crnet_win_http_callback(
     HINTERNET handle,
     DWORD_PTR context,
@@ -592,7 +828,33 @@ static void CALLBACK crnet_win_http_callback(
 		return; // the session and connect handles carry no context
 
 	switch (status) {
-	case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
+	case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
+		EnterCriticalSection(&http->lock);
+		crnet_win_guard_connecting(&http->guard, (const wchar_t *)information);
+		LeaveCriticalSection(&http->lock);
+		break;
+
+	case WINHTTP_CALLBACK_STATUS_REDIRECT: {
+		EnterCriticalSection(&http->lock);
+		const bool go_on = crnet_win_guard_redirect(&http->guard, (const wchar_t *)information, false);
+		LeaveCriticalSection(&http->lock);
+		if (!go_on) {
+		crnet_win_http_close_by_policy(http, handle);
+		}
+		break;
+	}
+
+	case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: {
+		// The address policy first (card S101): closing the handle here
+		// keeps the request from going out to a refused address, and a
+		// refusal is the result even where the certificate is wrong too.
+		EnterCriticalSection(&http->lock);
+		const bool sendable = crnet_win_guard_sending(&http->guard, handle);
+		LeaveCriticalSection(&http->lock);
+		if (!sendable) {
+		crnet_win_http_close_by_policy(http, handle);
+			break;
+		}
 		// Closing the handle here, rather than leaving it to the waiting
 		// thread, is what keeps the request from going out to a server whose
 		// certificate was turned away. A redirect comes through here again
@@ -606,13 +868,27 @@ static void CALLBACK crnet_win_http_callback(
 			crnet_win_http_notify(http);
 		}
 		break;
+	}
 
 	case WINHTTP_CALLBACK_STATUS_REQUEST_SENT:
 		SetEvent(http->sent_event);
 		crnet_win_http_notify(http);
 		break;
+	case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE: {
+		// Under a policy, a hop that went out unchecked is never passed.
+		EnterCriticalSection(&http->lock);
+		const bool checked = crnet_win_guard_headers(&http->guard);
+		LeaveCriticalSection(&http->lock);
+		if (!checked) {
+		crnet_win_http_close_by_policy(http, handle);
+			break;
+		}
+		http->step_error = ERROR_SUCCESS;
+		SetEvent(http->step_event);
+		crnet_win_http_notify(http);
+		break;
+	}
 	case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
-	case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
 	case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
 		http->step_error = ERROR_SUCCESS;
 		SetEvent(http->step_event);
@@ -653,6 +929,7 @@ void crnet_http_client_destroy(crnet_http_client client) {
 	CR_KILL(client);
 	const CR_ALLOCATOR allocator = client->head.allocator;
 	crnet_win_tls_free(&allocator, &client->tls);
+	crnet_address_policy_free(&allocator, client->policy);
 	cr_string_free(&allocator, client->head.debug_name);
 	CR_RETIRE(CR_QUARANTINE_OF(client), &allocator, struct crnet_http_client_t, client);
 }
@@ -670,13 +947,20 @@ CR_RESULT crnet_http_client_create(
 		return CR_RESULT_NET_INVALID_INSTANCE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC);
+	const crnet_address_policy_desc *policy_desc = NULL;
+	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC, &policy_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 
 	const CR_ALLOCATOR *allocator = &instance->head.allocator;
 	struct crnet_proxy  proxy;
-	CR_RESULT            result = crnet_proxy_parse(allocator, &desc->proxy, &proxy);
+	CR_RESULT            result = crnet_tls_desc_check(&desc->tls);
+	if (!CR_FAILED(result))
+		result = crnet_proxy_parse(allocator, &desc->proxy, &proxy);
+	else
+		memset(&proxy, 0, sizeof(proxy));
+	if (!CR_FAILED(result) && policy_desc)
+		result = crnet_address_policy_check(policy_desc, desc->proxy.mode);
 	if (CR_FAILED(result)) {
 		crnet_proxy_free(allocator, &proxy);
 		return result;
@@ -689,16 +973,20 @@ CR_RESULT crnet_http_client_create(
 	client->head.allocator = *allocator;
 	CR_BIRTH_IN(client, &instance->quarantine);
 	client->instance       = instance;
-	result                 = crnet_win_tls_create(allocator, &desc->tls, &client->tls);
+	// The policy's copy, then whether WinHTTP checks by its latest point
+	// (and keeps a session's connections to it).
+	result = crnet_address_policy_take(allocator, policy_desc, desc->proxy.mode, crnet_http_backend_address_check(instance), &client->policy);
+	if (!CR_FAILED(result))
+		result = crnet_win_tls_create(allocator, &desc->tls, &client->tls);
 	if (!CR_FAILED(result)) {
 		client->session = crnet_win_open_session(allocator, &proxy);
 		// Set on the session before any other handle exists, so each
-		// inherits it.
-		if (!client->session ||
-		    WinHttpSetStatusCallback(client->session, crnet_win_http_callback,
-		                             WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES | WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0) ==
-		        WINHTTP_INVALID_STATUS_CALLBACK)
+		// inherits it: the callback, and under a policy no connection
+		// shared with another session of the process.
+		if (!client->session || WinHttpSetStatusCallback(client->session, crnet_win_http_callback, CRNET_WIN_CALLBACK_FLAGS, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
 			result = CR_RESULT_GENERAL_FAILURE;
+		else if (client->policy && !crnet_win_session_private(client->session))
+			result = CR_RESULT_NET_UNSUPPORTED;
 	}
 	crnet_proxy_free(allocator, &proxy);
 	if (CR_FAILED(result)) {
@@ -730,6 +1018,12 @@ static DWORD crnet_win_remaining(ULONGLONG start, uint32_t timeout_ms) {
 static CR_RESULT crnet_win_http_failed(struct crnet_win_http *http, DWORD error, CR_RESULT otherwise) {
 	if (InterlockedCompareExchange(&http->aborted, 0, 0) != 0)
 		return CR_RESULT_NET_ABORTED;
+	// The policy's own doing, or a refused redirect: nothing recorded.
+	EnterCriticalSection(&http->lock);
+	const CR_RESULT own = crnet_win_guard_result(&http->guard, error);
+	LeaveCriticalSection(&http->lock);
+	if (CR_FAILED(own))
+		return own;
 	if (http->tls_refused) {
 		http->owner->error = http->tls_reason;
 		return CR_RESULT_NET_TLS_FAILED;
@@ -844,6 +1138,13 @@ static void crnet_win_http_close_request(struct crnet_win_http *http) {
 		WinHttpCloseHandle(http->request);
 }
 
+void crnet_http_backend_peer_record(struct crnet_http_transfer_t *transfer, struct crnet_peer_record *out_record) {
+	struct crnet_win_http *http = (struct crnet_win_http *)transfer->backend;
+	EnterCriticalSection(&http->lock);
+	*out_record = http->guard.record;
+	LeaveCriticalSection(&http->lock);
+}
+
 CR_RESULT crnet_http_backend_create(struct crnet_http_transfer_t *transfer) {
 	const CR_ALLOCATOR    *allocator = &transfer->head.allocator;
 	struct crnet_win_http *http      = CR_NEW_ZEROED(allocator, struct crnet_win_http);
@@ -852,6 +1153,10 @@ CR_RESULT crnet_http_backend_create(struct crnet_http_transfer_t *transfer) {
 	InitializeCriticalSection(&http->lock);
 	http->owner        = transfer;
 	http->client       = transfer->client;
+	http->guard.policy         = http->client->policy;
+	http->guard.testing_skip   = http->client->testing_skip;
+	http->guard.testing_checks = &http->client->testing_checks;
+	http->client->testing_skip = false;
 	http->abort_event  = CreateEventW(NULL, TRUE, FALSE, NULL);
 	http->closed_event = CreateEventW(NULL, TRUE, FALSE, NULL);
 	http->step_event   = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -1364,6 +1669,11 @@ struct crnet_websocket_t {
 	// The wait set this socket is in, or NULL. Told, with the lock held,
 	// whenever what a receive would find has changed.
 	struct crnet_wait_set_t *wait_set;
+
+	// The address policy's copy (card S101), set by connect, NULL for none,
+	// and its checks on the opening request; under the lock.
+	struct crnet_address_policy *policy;
+	struct crnet_win_guard       guard;
 };
 
 /* The opening has failed, with `error`, unless it already had an outcome:
@@ -1389,7 +1699,47 @@ static void CALLBACK crnet_win_websocket_callback(
 		return; // the session and connect handles carry no context
 
 	switch (status) {
+	case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
+		EnterCriticalSection(&socket->lock);
+		crnet_win_guard_connecting(&socket->guard, (const wchar_t *)information);
+		LeaveCriticalSection(&socket->lock);
+		break;
+
+	case WINHTTP_CALLBACK_STATUS_REDIRECT:
+		if (handle == socket->request) {
+			EnterCriticalSection(&socket->lock);
+			const bool go_on = crnet_win_guard_redirect(&socket->guard, (const wchar_t *)information, true);
+			LeaveCriticalSection(&socket->lock);
+			if (!go_on) {
+			EnterCriticalSection(&socket->lock);
+			if (!socket->request_closed) {
+				socket->request_closed = true;
+				WinHttpCloseHandle(socket->request);
+			}
+			crnet_win_websocket_open_ended(socket, ERROR_WINHTTP_OPERATION_CANCELLED);
+			LeaveCriticalSection(&socket->lock);
+			}
+		}
+		break;
+
 	case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
+		// The address policy first (card S101): the opening request goes
+		// out to no refused address.
+		if (handle == socket->request) {
+			EnterCriticalSection(&socket->lock);
+			const bool sendable = crnet_win_guard_sending(&socket->guard, handle);
+			LeaveCriticalSection(&socket->lock);
+			if (!sendable) {
+			EnterCriticalSection(&socket->lock);
+			if (!socket->request_closed) {
+				socket->request_closed = true;
+				WinHttpCloseHandle(socket->request);
+			}
+			crnet_win_websocket_open_ended(socket, ERROR_WINHTTP_OPERATION_CANCELLED);
+			LeaveCriticalSection(&socket->lock);
+				break;
+			}
+		}
 		// Closing the handle here, rather than leaving it to the waiting
 		// thread, is what keeps the opening request from going out to a
 		// server whose certificate was turned away.
@@ -1420,7 +1770,14 @@ static void CALLBACK crnet_win_websocket_callback(
 
 	case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
 		EnterCriticalSection(&socket->lock);
-		if (socket->open_stage == CRNET_WIN_OPEN_GOING) {
+		if (socket->open_stage == CRNET_WIN_OPEN_GOING && !crnet_win_guard_headers(&socket->guard)) {
+			// A hop that went out unchecked is never passed.
+			if (!socket->request_closed) {
+				socket->request_closed = true;
+				WinHttpCloseHandle(socket->request);
+			}
+			crnet_win_websocket_open_ended(socket, ERROR_WINHTTP_OPERATION_CANCELLED);
+		} else if (socket->open_stage == CRNET_WIN_OPEN_GOING) {
 			socket->open_stage = CRNET_WIN_OPEN_RESPONSE;
 			SetEvent(socket->request_event);
 			crnet_wait_set_notify(socket->wait_set);
@@ -1551,6 +1908,7 @@ void crnet_websocket_destroy(crnet_websocket socket) {
 	if (socket->send_buffer)
 		cr_free(&allocator, socket->send_buffer, (size_t)socket->send_capacity, 1);
 	crnet_win_tls_free(&allocator, &socket->tls);
+	crnet_address_policy_free(&allocator, socket->policy);
 	DeleteCriticalSection(&socket->lock);
 	cr_string_free(&allocator, socket->head.debug_name);
 	CR_RETIRE(CR_QUARANTINE_OF(socket), &allocator, struct crnet_websocket_t, socket);
@@ -1641,6 +1999,13 @@ static CR_RESULT crnet_win_websocket_await_open(struct crnet_websocket_t *socket
 	crnet_error *record = &socket->errors[CRNET_ERROR_SIDE_RECEIVING];
 	CR_RESULT    result = CR_RESULT_NET_CONNECT_FAILED;
 	if (socket->open_stage == CRNET_WIN_OPEN_FAILED) {
+		// The policy's own doing, or a refused redirect: status 0, nothing
+		// recorded.
+		const CR_RESULT own = crnet_win_guard_result(&socket->guard, socket->request_error);
+		if (CR_FAILED(own)) {
+			result = own;
+			goto failed_locked;
+		}
 		if (socket->tls_refused) {
 			// Whatever WinHTTP made of its handle closing, this is why it closed.
 			result  = CR_RESULT_NET_TLS_FAILED;
@@ -1700,13 +2065,21 @@ CR_RESULT crnet_websocket_connect(
 		return CR_RESULT_NET_INVALID_WEBSOCKET;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC);
+	const crnet_address_policy_desc *policy_desc = NULL;
+	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC, &policy_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!desc->url || desc->max_message_size == 0 || (desc->header_count > 0 && !desc->headers))
 		return CR_RESULT_DESC_INVALID_PARAMETERS;
 	if (!crnet_url_has_scheme(desc->url, "ws") && !crnet_url_has_scheme(desc->url, "wss"))
 		return CR_RESULT_NET_INVALID_URL;
+	if (crnet_tls_desc_check(&desc->tls) != CR_SUCCESS)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	if (policy_desc) {
+		const CR_RESULT policy_result = crnet_address_policy_check(policy_desc, desc->proxy.mode);
+		if (CR_FAILED(policy_result))
+			return policy_result;
+	}
 
 	const CR_ALLOCATOR  *allocator = &socket->head.allocator;
 	ULONGLONG              start     = GetTickCount64();
@@ -1732,20 +2105,28 @@ CR_RESULT crnet_websocket_connect(
 		return result;
 	}
 
-	EnterCriticalSection(&socket->lock);
-	if (socket->aborted)
-		result = CR_RESULT_NET_ABORTED;
-	else if (socket->connect_called)
-		result = CR_RESULT_NET_INVALID_WEBSOCKET;
-	else
-		socket->connect_called = true; // begun whatever the limit (crnet.h, "Steps")
-	LeaveCriticalSection(&socket->lock);
+	// The policy's copy, then whether WinHTTP checks by its latest point.
+	struct crnet_address_policy *policy = NULL;
+	result = crnet_address_policy_take(allocator, policy_desc, desc->proxy.mode, crnet_websocket_backend_address_check(socket->instance), &policy);
+	if (!CR_FAILED(result)) {
+		EnterCriticalSection(&socket->lock);
+		if (socket->aborted)
+			result = CR_RESULT_NET_ABORTED;
+		else if (socket->connect_called)
+			result = CR_RESULT_NET_INVALID_WEBSOCKET;
+		else
+			socket->connect_called = true; // begun whatever the limit (crnet.h, "Steps")
+		LeaveCriticalSection(&socket->lock);
+	}
 	if (CR_FAILED(result)) {
 		crnet_proxy_free(allocator, &proxy);
 		crnet_win_tls_free(allocator, &tls);
 		crnet_win_url_free(allocator, &url);
+		crnet_address_policy_free(allocator, policy);
 		return result;
 	}
+	socket->policy           = policy; // the socket's from here, freed by destroy
+	socket->guard.policy     = policy;
 	socket->tls              = tls; // the socket's from here
 	socket->max_message_size = desc->max_message_size;
 
@@ -1759,10 +2140,13 @@ CR_RESULT crnet_websocket_connect(
 	socket->session = crnet_win_open_session(allocator, &proxy);
 	crnet_proxy_free(allocator, &proxy);
 	// Set on the session before any other handle exists, so each inherits it.
-	if (!socket->session ||
-	    WinHttpSetStatusCallback(socket->session, crnet_win_websocket_callback, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES | WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0) ==
-	        WINHTTP_INVALID_STATUS_CALLBACK) {
+	if (!socket->session || WinHttpSetStatusCallback(socket->session, crnet_win_websocket_callback, CRNET_WIN_CALLBACK_FLAGS, 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
 		error = GetLastError();
+		goto failed_locked;
+	}
+	// Under a policy the session shares no connection (card S101).
+	if (socket->policy && !crnet_win_session_private(socket->session)) {
+		error = ERROR_NOT_SUPPORTED;
 		goto failed_locked;
 	}
 
@@ -2244,6 +2628,39 @@ CR_RESULT crnet_websocket_close(
 	}
 	LeaveCriticalSection(&socket->lock);
 	return result;
+}
+
+CR_RESULT crnet_websocket_get_peer_address(
+    crnet_websocket socket,
+    crnet_address *out_address) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (CR_STALE(socket, "crnet_websocket_get_peer_address", "socket"))
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (!out_address)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	EnterCriticalSection(&socket->lock);
+	struct crnet_peer_record record = socket->guard.record;
+	LeaveCriticalSection(&socket->lock);
+	return crnet_peer_record_get_address(&record, out_address);
+}
+
+CR_RESULT crnet_websocket_get_address_refusal(
+    crnet_websocket socket,
+    crnet_address_refusal *out_refusal) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (CR_STALE(socket, "crnet_websocket_get_address_refusal", "socket"))
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (!out_refusal)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	const CR_RESULT base_sr = cr_struct_out_check(&out_refusal->base, CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL);
+	if (base_sr != CR_SUCCESS)
+		return base_sr;
+	EnterCriticalSection(&socket->lock);
+	struct crnet_peer_record record = socket->guard.record;
+	LeaveCriticalSection(&socket->lock);
+	return crnet_peer_record_get_refusal(&record, out_refusal);
 }
 
 uint16_t crnet_websocket_get_close_code(crnet_websocket socket) {

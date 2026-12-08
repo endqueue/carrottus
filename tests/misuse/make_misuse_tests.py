@@ -45,6 +45,7 @@ HEADERS = ['craudio.h', 'crcore.h', 'crfiles.h', 'crgpu.h', 'crinput.h', 'crmemo
 # macro (a part of the library a build may leave out) and the header that
 # declares them, included under the same macro.
 GUARDED = {
+    'crnet_websocket_': ('CRNET_EXT_WEBSOCKET', 'crnet.h'),
 }
 
 # Functions zeroes are a valid call for, each with the reason.

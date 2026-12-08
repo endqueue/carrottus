@@ -119,10 +119,11 @@ static void test_atomic_store(volatile int32_t *value, int32_t to) {
 // Reporting
 // --------------------------------------------------------------------------
 
-static int g_passed = 0;
-static int g_failed = 0;
+static int  g_passed       = 0;
+static int  g_failed       = 0;
+static bool g_no_check_ran = false;
 
-static void check(bool ok, const char *format, ...) {
+static bool check(bool ok, const char *format, ...) {
 	va_list arguments;
 	va_start(arguments, format);
 	printf("  %s  ", ok ? "PASS" : "FAIL");
@@ -134,6 +135,7 @@ static void check(bool ok, const char *format, ...) {
 	else
 		g_failed++;
 	fflush(stdout);
+	return ok;
 }
 
 static void note(const char *format, ...) {
@@ -1103,16 +1105,17 @@ static long stat_value(const char *response, const char *name) {
  * and closed after, so that it is always one connection to the server. An
  * HTTP client won't do: WinHTTP shares its connections between every
  * session in the process, so a new client may ask on one already open. */
-static long server_stat(const char *name) {
+static bool server_stat_text(char *out, size_t capacity) {
 	crnet_tcp_socket socket = NULL;
+	out[0]                  = '\0';
 	if (CR_FAILED(crnet_tcp_socket_create(g_instance, &socket)))
-		return -1;
+		return false;
 	crnet_tcp_socket_connect_desc connect_desc;
 	memset(&connect_desc, 0, sizeof(connect_desc));
 	connect_desc.base.type = CR_STRUCT_TYPE_NET_TCP_SOCKET_CONNECT_DESC;
 	connect_desc.to    = tcp_text("127.0.0.1", (uint16_t)g_server.http_port);
 	connect_desc.timeout_ms = PATIENCE_MS;
-	long value              = -1;
+	bool got                = false;
 	if (!CR_FAILED(crnet_tcp_socket_connect(socket, &connect_desc))) {
 		const char request[] = "GET /stat HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
 		size_t     sent      = 0;
@@ -1123,7 +1126,7 @@ static long server_stat(const char *name) {
 			sent += (size_t)count;
 		}
 		// The server closes the connection after the response.
-		char   response[4096];
+		char   response[8192];
 		size_t size = 0;
 		while (ok && size < sizeof(response) - 1) {
 			uint64_t count = 0;
@@ -1134,28 +1137,43 @@ static long server_stat(const char *name) {
 		}
 		response[size]   = '\0';
 		const char *body = ok ? strstr(response, "\r\n\r\n") : NULL;
-		if (body)
-			value = stat_value(body, name);
+		if (body) {
+			snprintf(out, capacity, "%s", body);
+			got = true;
+		}
 	}
 	crnet_tcp_socket_destroy(socket);
-	return value;
+	return got;
+}
+
+static long server_stat(const char *name) {
+	char body[2048];
+	return server_stat_text(body, sizeof(body)) ? stat_value(body, name) : -1;
 }
 #else
-/* A number from the server's /stat, asked on a client of its own. With no
- * TCP to ask over, a stack that shares connections between clients makes
- * this one no more than a connection of its own. */
-static long server_stat(const char *name) {
+/* The server's /stat, asked on a client of its own. With no TCP to ask
+ * over, a stack that shares connections between clients makes this one no
+ * more than a connection of its own. */
+static bool server_stat_text(char *out, size_t capacity) {
 	crnet_http_client client = plain_client();
 	struct exchange     stat;
 	memset(&stat, 0, sizeof(stat));
 	stat.method = "GET";
 	stat.path   = "/stat";
-	long value  = -1;
-	if (!CR_FAILED(exchange_run(client, &stat)) && stat.response)
-		value = stat_value((const char *)stat.response, name);
+	bool got    = false;
+	out[0]      = '\0';
+	if (!CR_FAILED(exchange_run(client, &stat)) && stat.response) {
+		snprintf(out, capacity, "%s", (const char *)stat.response);
+		got = true;
+	}
 	exchange_free(&stat);
 	crnet_http_client_destroy(client);
-	return value;
+	return got;
+}
+
+static long server_stat(const char *name) {
+	char body[2048];
+	return server_stat_text(body, sizeof(body)) ? stat_value(body, name) : -1;
 }
 #endif
 
@@ -6135,9 +6153,1554 @@ static void test_struct_bases(void) {
 #endif
 }
 
+// --------------------------------------------------------------------------
+// An HTTP client's and a WebSocket's address policy and peer address (card
+// S101, crnet_http_address_policy_draft.h, "Tests" T2 to T12)
+// --------------------------------------------------------------------------
+
+/* The stack this build carries, and the earliest check it holds
+ * (crnet_instance_get_address_check()): libcurl before the connection,
+ * WinHTTP before the request, NSURLSession at the end. */
+#if defined(_WIN32)
+#define AP_STACK "WinHTTP"
+#define AP_EARLIEST CRNET_ADDRESS_CHECK_BEFORE_REQUEST
+#elif defined(__APPLE__)
+#define AP_STACK "NSURLSession"
+#define AP_EARLIEST CRNET_ADDRESS_CHECK_BEFORE_END
+#else
+#define AP_STACK "libcurl"
+#define AP_EARLIEST CRNET_ADDRESS_CHECK_BEFORE_CONNECT
+#endif
+
+static int g_ap_cases;
+
+/* The server's per-listener counts, read in one /stat. */
+struct ap_counts {
+	long accepts_v4, accepts_v6, requests_v4, requests_v6;
+	long ws_accepts_v4, ws_accepts_v6, ws_upgrades_v4, ws_upgrades_v6, ws_ended_v4, ws_ended_v6;
+	long proxy_requests;
+};
+
+static bool ap_counts_read(struct ap_counts *out) {
+	char body[2048];
+	if (!server_stat_text(body, sizeof(body)))
+		return false;
+	out->accepts_v4     = stat_value(body, "accepts_v4");
+	out->accepts_v6     = stat_value(body, "accepts_v6");
+	out->requests_v4    = stat_value(body, "requests_v4");
+	out->requests_v6    = stat_value(body, "requests_v6");
+	out->ws_accepts_v4  = stat_value(body, "ws_accepts_v4");
+	out->ws_accepts_v6  = stat_value(body, "ws_accepts_v6");
+	out->ws_upgrades_v4 = stat_value(body, "ws_upgrades_v4");
+	out->ws_upgrades_v6 = stat_value(body, "ws_upgrades_v6");
+	out->ws_ended_v4    = stat_value(body, "ws_ended_v4");
+	out->ws_ended_v6    = stat_value(body, "ws_ended_v6");
+	out->proxy_requests = stat_value(body, "proxy_requests");
+	return out->accepts_v6 >= 0 && out->ws_ended_v6 >= 0;
+}
+
+/* After minus before, the stat's own connection (on the IPv4 HTTP
+ * listener, the later read's) left out. */
+static struct ap_counts ap_delta(const struct ap_counts *before, const struct ap_counts *after) {
+	struct ap_counts d;
+	d.accepts_v4     = after->accepts_v4 - before->accepts_v4 - 1;
+	d.accepts_v6     = after->accepts_v6 - before->accepts_v6;
+	d.requests_v4    = after->requests_v4 - before->requests_v4;
+	d.requests_v6    = after->requests_v6 - before->requests_v6;
+	d.ws_accepts_v4  = after->ws_accepts_v4 - before->ws_accepts_v4;
+	d.ws_accepts_v6  = after->ws_accepts_v6 - before->ws_accepts_v6;
+	d.ws_upgrades_v4 = after->ws_upgrades_v4 - before->ws_upgrades_v4;
+	d.ws_upgrades_v6 = after->ws_upgrades_v6 - before->ws_upgrades_v6;
+	d.ws_ended_v4    = after->ws_ended_v4 - before->ws_ended_v4;
+	d.ws_ended_v6    = after->ws_ended_v6 - before->ws_ended_v6;
+	d.proxy_requests = after->proxy_requests - before->proxy_requests;
+	return d;
+}
+
+static crnet_address_prefix ap_prefix(const char *text, uint8_t length) {
+	crnet_address address;
+	memset(&address, 0, sizeof(address));
+	crnet_address_from_string(text, 0, 0, &address);
+	crnet_address_prefix prefix;
+	memset(&prefix, 0, sizeof(prefix));
+	prefix.family = address.family;
+	memcpy(prefix.bytes, address.bytes, 16);
+	prefix.length = length;
+	return prefix;
+}
+
+static crnet_address_policy_desc ap_policy(uint32_t refused, CRNET_ADDRESS_CHECK check) {
+	crnet_address_policy_desc policy;
+	memset(&policy, 0, sizeof(policy));
+	policy.base.type    = CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC;
+	policy.refused      = refused;
+	policy.latest_check = check;
+	return policy;
+}
+
+static crnet_address_policy_desc ap_policy_prefixes(crnet_address_prefix *prefixes, uint32_t count) {
+	crnet_address_policy_desc policy = ap_policy(0, AP_EARLIEST);
+	policy.refused_prefixes            = prefixes;
+	policy.refused_prefix_count        = count;
+	return policy;
+}
+
+/* An HTTP client with proxy NONE and `policy` chained on (NULL: none). */
+static CR_RESULT ap_client(crnet_address_policy_desc *policy, crnet_http_client *out_client) {
+	crnet_http_client_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type  = CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC;
+	desc.base.next  = policy ? &policy->base : NULL;
+	desc.proxy.mode = CRNET_PROXY_NONE;
+	crnet_tls_certificate root = {g_server.cert_der, g_server.cert_der_size};
+	desc.tls.trust             = CRNET_TLS_TRUST_ROOTS;
+	desc.tls.roots             = &root;
+	desc.tls.root_count        = 1;
+	*out_client                = NULL;
+	return crnet_http_client_create(g_instance, &desc, out_client);
+}
+
+static crnet_address_refusal ap_refusal_struct(void) {
+	crnet_address_refusal refusal;
+	memset(&refusal, 0xA5, sizeof(refusal));
+	refusal.base.type = CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL;
+	refusal.base.next = NULL;
+	return refusal;
+}
+
+/* One GET and what came of it. */
+struct ap_fetch {
+	CR_RESULT             result;
+	const char           *failed_in; // the call, or NULL
+	uint32_t              status;
+	char                  body[512];
+	size_t                body_size;
+	crnet_error           error;
+	CR_RESULT             peer_result;
+	crnet_address         peer;
+	CR_RESULT             refusal_result;
+	crnet_address_refusal refusal;
+};
+
+/* "%s://host:port/path" with `host` as given ("[::1]" for IPv6). */
+static void ap_url(char *out, size_t capacity, const char *scheme, const char *host, int port, const char *path) {
+	snprintf(out, capacity, "%s://%s:%d%s", scheme, host, port, path);
+}
+
+/* `url` percent-encoded into a query value. */
+static void ap_encode(char *out, size_t capacity, const char *url) {
+	size_t at = 0;
+	for (const char *c = url; *c && at + 4 < capacity; ++c) {
+		if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '.' || *c == '-' || *c == '_')
+			out[at++] = *c;
+		else
+			at += (size_t)snprintf(out + at, capacity - at, "%%%02X", (unsigned char)*c);
+	}
+	out[at] = '\0';
+}
+
+/* A GET of `url` on `client`, blocking, or with `set` driven through a wait
+ * set with CRNET_NO_WAIT only; the getters read after. */
+static void ap_get(crnet_http_client client, const char *url, bool follow, crnet_wait_set set, struct ap_fetch *out) {
+	memset(out, 0, sizeof(*out));
+	crnet_http_transfer transfer = NULL;
+	out->result                  = crnet_http_transfer_create(client, &transfer);
+	out->failed_in               = "create";
+	if (CR_FAILED(out->result))
+		return;
+	crnet_http_transfer_desc desc = http_desc("GET", url, CRNET_HTTP_BODY_NONE, 0, set ? CRNET_NO_WAIT : PATIENCE_MS);
+	desc.follow_redirects         = follow;
+	out->failed_in                = "start";
+	out->result                   = crnet_http_transfer_start(transfer, &desc);
+	if (set && out->result == CR_RESULT_NET_TIMED_OUT)
+		out->result = CR_SUCCESS;
+	if (!CR_FAILED(out->result) && set) {
+		out->failed_in = "drive";
+		if (!CR_FAILED(out->result = crnet_wait_set_add_http_transfer(set, transfer, CRNET_WAIT_FOR_INCOMING, NULL))) {
+			uint32_t named = 0;
+			out->result    = http_drive(transfer, set, (uint8_t *)out->body, sizeof(out->body) - 1, &out->body_size, &named);
+			if (out->body_size > sizeof(out->body) - 1)
+				out->body_size = sizeof(out->body) - 1;
+			crnet_wait_set_remove_http_transfer(set, transfer);
+		}
+		out->status = crnet_http_transfer_get_status(transfer);
+	} else if (!CR_FAILED(out->result)) {
+		out->failed_in = "receive_response";
+		out->result    = crnet_http_transfer_receive_response(transfer, PATIENCE_MS);
+		if (!CR_FAILED(out->result)) {
+			out->status    = crnet_http_transfer_get_status(transfer);
+			out->failed_in = "recv";
+			for (;;) {
+				uint64_t got = 0;
+				char     piece[256];
+				out->result = crnet_http_transfer_recv(transfer, piece, sizeof(piece), PATIENCE_MS, &got);
+				if (CR_FAILED(out->result) || got == 0)
+					break;
+				size_t room = sizeof(out->body) - 1 - out->body_size;
+				memcpy(out->body + out->body_size, piece, (size_t)got < room ? (size_t)got : room);
+				out->body_size += (size_t)got < room ? (size_t)got : room;
+			}
+		}
+	}
+	out->body[out->body_size] = '\0';
+	if (!CR_FAILED(out->result))
+		out->failed_in = NULL;
+	crnet_http_transfer_get_error(transfer, &out->error);
+	memset(&out->peer, 0xA5, sizeof(out->peer));
+	out->peer_result    = crnet_http_transfer_get_peer_address(transfer, &out->peer);
+	out->refusal        = ap_refusal_struct();
+	out->refusal_result = crnet_http_transfer_get_address_refusal(transfer, &out->refusal);
+	crnet_http_transfer_destroy(transfer);
+}
+
+static bool ap_same_address(const crnet_address *a, const char *text, int port) {
+	crnet_address want;
+	if (CR_FAILED(crnet_address_from_string(text, (uint16_t)port, 0, &want)))
+		return false;
+	return a->family == want.family && memcmp(a->bytes, want.bytes, 16) == 0 && a->port == want.port;
+}
+
+/* What every refusal asserts: the result, nothing recorded, the peer and
+ * the refusal both the refused address, the reason and the classes; and the
+ * target listener's counts as this stack's earliest check allows (libcurl
+ * nothing accepted, WinHTTP no request, NSURLSession the request and the
+ * refusal in place of the end, every piece before it handed over). */
+static void ap_expect_refused(const struct ap_fetch *f, const char *address, int port, CRNET_ADDRESS_REFUSAL reason, uint32_t classes, long accepts, long requests,
+                              const char *what) {
+	g_ap_cases++;
+	check(f->result == CR_RESULT_NET_ADDRESS_REFUSED, "%s: %s (in %s)", what, cr_result_str(f->result), f->failed_in ? f->failed_in : "-");
+	if (f->result != CR_RESULT_NET_ADDRESS_REFUSED)
+		note_error(what, &f->error);
+	check(error_is_empty(&f->error), "%s: the refusal recorded nothing", what);
+	check(f->peer_result == CR_SUCCESS && ap_same_address(&f->peer, address, port), "%s: the peer address is the refused %s port %d (%s)", what, address, port,
+	      cr_result_str(f->peer_result));
+	check(f->refusal_result == CR_SUCCESS && f->refusal.reason == reason && (classes == UINT32_MAX || f->refusal.classes == classes) &&
+	          ap_same_address(&f->refusal.address, address, port),
+	      "%s: the refusal's reason %d (want %d), classes 0x%x, address the refused one (%s)", what, (int)f->refusal.reason, (int)reason, f->refusal.classes,
+	      cr_result_str(f->refusal_result));
+	if (requests < 0)
+		return; // a listener the server doesn't count apart (https)
+#if defined(__APPLE__)
+	(void)accepts;
+	check(requests == 1, "%s: NSURLSession's request reached the listener (requests +%ld) and the refusal took the end's place", what, requests);
+	check(f->failed_in && strcmp(f->failed_in, "drive") == 0 ? true : (f->failed_in && strcmp(f->failed_in, "recv") == 0), "%s: refused at %s", what,
+	      f->failed_in ? f->failed_in : "-");
+#elif defined(_WIN32)
+	(void)accepts;
+	check(requests == 0, "%s: WinHTTP sent no request (requests +%ld)", what, requests);
+#else
+	check(accepts == 0 && requests == 0, "%s: libcurl opened no connection (accepts +%ld, requests +%ld)", what, accepts, requests);
+#endif
+}
+
+static void ap_expect_ok(const struct ap_fetch *f, const char *peer, int port, const char *what) {
+	g_ap_cases++;
+	check(f->result == CR_SUCCESS, "%s: %s (in %s), status %u", what, cr_result_str(f->result), f->failed_in ? f->failed_in : "-", f->status);
+	if (f->result != CR_SUCCESS)
+		note_error(what, &f->error);
+	if (peer)
+		check(f->peer_result == CR_SUCCESS && ap_same_address(&f->peer, peer, port), "%s: the peer address %s port %d (%s)", what, peer, port,
+		      cr_result_str(f->peer_result));
+	check(f->refusal_result == CR_RESULT_NET_ADDRESS_NOT_AVAILABLE, "%s: no refusal to read (%s)", what, cr_result_str(f->refusal_result));
+}
+
+/* T2: no policy, nothing refused. */
+static void ap_off_by_default(void) {
+	crnet_http_client client = NULL;
+	if (!expect(ap_client(NULL, &client), CR_SUCCESS, "T2: a client with no policy"))
+		return;
+	char url[256];
+	struct ap_fetch f;
+	ap_url(url, sizeof(url), "http", "127.0.0.1", g_server.http_port, "/hello");
+	ap_get(client, url, false, NULL, &f);
+	ap_expect_ok(&f, "127.0.0.1", g_server.http_port, "T2: http://127.0.0.1/hello with no policy");
+	ap_url(url, sizeof(url), "http", "localhost", g_server.http_port, "/hello");
+	ap_get(client, url, false, NULL, &f);
+	ap_expect_ok(&f, NULL, 0, "T2: http://localhost/hello with no policy");
+	crnet_http_client_destroy(client);
+}
+
+/* T3's creates, once on the client desc and once on the WebSocket's. */
+static CR_RESULT ap_create_with(const CR_STRUCT_BASE *chain, CRNET_PROXY proxy_mode, bool bad_tls, bool websocket) {
+	crnet_tls_certificate root = {NULL, 0};
+	if (!websocket) {
+		crnet_http_client_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type  = CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC;
+		desc.base.next  = chain;
+		desc.proxy.mode = proxy_mode;
+		if (proxy_mode == CRNET_PROXY_EXPLICIT)
+			desc.proxy.url = "http://127.0.0.1:1";
+		if (bad_tls) {
+			desc.tls.roots      = &root;
+			desc.tls.root_count = 1; // a root of no bytes contradicts itself
+		}
+		crnet_http_client client = NULL;
+		CR_RESULT         result = crnet_http_client_create(g_instance, &desc, &client);
+		crnet_http_client_destroy(client);
+		return result;
+	}
+#if CRNET_EXT_WEBSOCKET
+	char                         url[128];
+	crnet_websocket_connect_desc desc = websocket_desc(url, sizeof(url), "/echo", false, PATIENCE_MS, NULL);
+	desc.base.next                    = chain;
+	desc.proxy.mode                   = proxy_mode;
+	if (proxy_mode == CRNET_PROXY_EXPLICIT)
+		desc.proxy.url = "http://127.0.0.1:1";
+	if (bad_tls) {
+		desc.tls.roots      = &root;
+		desc.tls.root_count = 1;
+	}
+	crnet_websocket socket = NULL;
+	CR_RESULT       result = crnet_websocket_create(g_instance, &socket);
+	if (!CR_FAILED(result))
+		result = crnet_websocket_connect(socket, &desc, NULL);
+	crnet_websocket_destroy(socket);
+	return result;
+#else
+	return CR_RESULT_NET_UNSUPPORTED;
+#endif
+}
+
+/* T3. */
+static void ap_desc_checks(void) {
+	struct ap_counts before, after;
+	const bool       counted = ap_counts_read(&before);
+	for (int ws = 0; ws < 2; ++ws) {
+#if !CRNET_EXT_WEBSOCKET
+		if (ws)
+			break;
+#endif
+		const char *on = ws ? "T3 (WebSocket connect)" : "T3 (HTTP client)";
+		char        what[160];
+#define AP_CASE(policy_ptr, proxy, bad_tls, want, text)                                                 \
+	do {                                                                                                \
+		snprintf(what, sizeof(what), "%s: %s", on, text);                                               \
+		expect(ap_create_with((policy_ptr), (proxy), (bad_tls), ws != 0), (want), what);                \
+		g_ap_cases++;                                                                                   \
+	} while (0)
+		crnet_address_policy_desc p  = ap_policy(0, AP_EARLIEST);
+		crnet_address_prefix      px = ap_prefix("10.0.0.0", 8);
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "refused 0 and no prefix");
+		p = ap_policy(1u << 31, AP_EARLIEST);
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "an unknown bit (1 << 31)");
+		p = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, CRNET_ADDRESS_CHECK_NONE);
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "latest_check 0");
+		p = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, (CRNET_ADDRESS_CHECK)4);
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "latest_check 4");
+		crnet_address_prefix bad = px;
+		bad.family               = CRNET_ADDRESS_FAMILY_ANY;
+		p                        = ap_policy_prefixes(&bad, 1);
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "a prefix of family ANY");
+		bad        = px;
+		bad.length = 33;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "an IPv4 prefix of length 33");
+		bad          = px;
+		bad.bytes[3] = 1;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "a prefix with a bit set past its length");
+		bad             = px;
+		bad.reserved[2] = 1;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "a prefix with reserved set");
+		crnet_address_prefix nat = ap_prefix("64:ff9b:1::", 44);
+		p                        = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		p.nat64_prefixes         = &nat;
+		p.nat64_prefix_count     = 1;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "a NAT64 prefix of length 44");
+		nat = px;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "an IPv4 NAT64 prefix");
+		p                      = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		p.allowed_prefix_count = 1;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "an array NULL with a count");
+		p                  = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		p.allowed_prefixes = &px;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_DESC_INVALID_PARAMETERS, "an array with a count of 0");
+		p           = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		p.base.type = (CR_STRUCT_TYPE)0;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "a policy of type 0");
+		CR_STRUCT_BASE stranger = {CR_STRUCT_TYPE_NET_HTTP_TRANSFER_DESC, NULL};
+		p                       = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		p.base.next             = &stranger;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "a policy whose next is set");
+		p = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		AP_CASE(&p.base, CRNET_PROXY_SYSTEM, false, CR_RESULT_DESC_INVALID_PARAMETERS, "a policy with proxy SYSTEM (a zeroed proxy desc)");
+		AP_CASE(&p.base, CRNET_PROXY_EXPLICIT, false, CR_RESULT_DESC_INVALID_PARAMETERS, "a policy with proxy EXPLICIT");
+		crnet_address_policy_desc second = ap_policy(CRNET_ADDRESS_CLASS_PRIVATE, AP_EARLIEST);
+		p.base.next                      = &second.base;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, false, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "two policies");
+		for (int point = 1; point <= 3; ++point) {
+			p                  = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, (CRNET_ADDRESS_CHECK)point);
+			char text[96];
+			snprintf(text, sizeof(text), "latest_check %d on %s (earliest %d)", point, AP_STACK, (int)AP_EARLIEST);
+			if (ws) {
+				// A connect that takes the policy goes on to the server: a
+				// LOOPBACK policy refuses it, at its own check point.
+				snprintf(what, sizeof(what), "%s: %s", on, text);
+				CR_RESULT got = ap_create_with(&p.base, CRNET_PROXY_NONE, false, true);
+				check(point < (int)AP_EARLIEST ? got == CR_RESULT_NET_UNSUPPORTED : got != CR_RESULT_NET_UNSUPPORTED && got != CR_RESULT_DESC_INVALID_PARAMETERS,
+				      "%s: %s", what, cr_result_str(got));
+				g_ap_cases++;
+			} else {
+				AP_CASE(&p.base, CRNET_PROXY_NONE, false, point < (int)AP_EARLIEST ? CR_RESULT_NET_UNSUPPORTED : CR_SUCCESS, text);
+			}
+		}
+		// Two wrong at once: the first in the listed order.
+		p           = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		p.base.type = (CR_STRUCT_TYPE)0;
+		AP_CASE(&p.base, CRNET_PROXY_NONE, true, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "a policy of type 0 and a bad tls desc: the chain first");
+		p = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, CRNET_ADDRESS_CHECK_BEFORE_CONNECT);
+		AP_CASE(&p.base, CRNET_PROXY_SYSTEM, false, CR_RESULT_DESC_INVALID_PARAMETERS, "proxy SYSTEM and latest_check 1: the proxy rule before UNSUPPORTED");
+#undef AP_CASE
+	}
+
+	// A policy chained onto a transfer desc.
+	{
+		crnet_http_client         client = NULL;
+		crnet_http_transfer       transfer = NULL;
+		crnet_address_policy_desc p      = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		char                      url[128];
+		ap_url(url, sizeof(url), "http", "127.0.0.1", g_server.http_port, "/hello");
+		if (!CR_FAILED(ap_client(NULL, &client)) && !CR_FAILED(crnet_http_transfer_create(client, &transfer))) {
+			crnet_http_transfer_desc desc = http_desc("GET", url, CRNET_HTTP_BODY_NONE, 0, PATIENCE_MS);
+			desc.base.next                = &p.base;
+			expect(crnet_http_transfer_start(transfer, &desc), CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "T3: a policy chained onto a transfer desc");
+			g_ap_cases++;
+			// The getters, every result in order.
+			crnet_address address;
+			expect(crnet_http_transfer_get_peer_address(NULL, &address), CR_RESULT_NET_INVALID_HTTP_TRANSFER, "T3: get_peer_address, NULL transfer");
+			expect(crnet_http_transfer_get_peer_address(transfer, NULL), CR_RESULT_NULL_OUTPUT_PARAMETER, "T3: get_peer_address, NULL output");
+			memset(&address, 0xA5, sizeof(address));
+			expect(crnet_http_transfer_get_peer_address(transfer, &address), CR_RESULT_NET_ADDRESS_NOT_AVAILABLE, "T3: get_peer_address before any connection");
+			crnet_address zero;
+			memset(&zero, 0, sizeof(zero));
+			check(memcmp(&address, &zero, sizeof(zero)) == 0, "T3: get_peer_address zeroed its output on NOT_AVAILABLE");
+			crnet_address_refusal refusal = ap_refusal_struct();
+			expect(crnet_http_transfer_get_address_refusal(NULL, &refusal), CR_RESULT_NET_INVALID_HTTP_TRANSFER, "T3: get_address_refusal, NULL transfer");
+			expect(crnet_http_transfer_get_address_refusal(transfer, NULL), CR_RESULT_NULL_OUTPUT_PARAMETER, "T3: get_address_refusal, NULL output");
+			refusal.base.type = (CR_STRUCT_TYPE)0;
+			expect(crnet_http_transfer_get_address_refusal(transfer, &refusal), CR_RESULT_STRUCT_WRONG_TYPE, "T3: a refusal struct of type 0");
+			refusal                         = ap_refusal_struct();
+			CR_STRUCT_BASE_OUT stranger_out = {CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL, NULL};
+			refusal.base.next               = &stranger_out;
+			expect(crnet_http_transfer_get_address_refusal(transfer, &refusal), CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "T3: a refusal struct with next set");
+			refusal = ap_refusal_struct();
+			expect(crnet_http_transfer_get_address_refusal(transfer, &refusal), CR_RESULT_NET_ADDRESS_NOT_AVAILABLE, "T3: get_address_refusal with no refusal");
+			check(refusal.base.type == CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL && refusal.reason == 0 && refusal.classes == 0 && refusal.prefix_index == 0 &&
+			          memcmp(&refusal.address, &zero, sizeof(zero)) == 0,
+			      "T3: get_address_refusal zeroed the fields after base on NOT_AVAILABLE");
+			g_ap_cases++;
+		}
+		crnet_http_transfer_destroy(transfer);
+		crnet_http_client_destroy(client);
+	}
+#if CRNET_EXT_WEBSOCKET
+	{
+		crnet_websocket socket = NULL;
+		if (!CR_FAILED(crnet_websocket_create(g_instance, &socket))) {
+			crnet_address address;
+			memset(&address, 0xA5, sizeof(address));
+			expect(crnet_websocket_get_peer_address(NULL, &address), CR_RESULT_NET_INVALID_WEBSOCKET, "T3: ws get_peer_address, NULL socket");
+			expect(crnet_websocket_get_peer_address(socket, NULL), CR_RESULT_NULL_OUTPUT_PARAMETER, "T3: ws get_peer_address, NULL output");
+			expect(crnet_websocket_get_peer_address(socket, &address), CR_RESULT_NET_ADDRESS_NOT_AVAILABLE, "T3: ws get_peer_address before connect");
+			crnet_address zero;
+			memset(&zero, 0, sizeof(zero));
+			check(memcmp(&address, &zero, sizeof(zero)) == 0, "T3: ws get_peer_address zeroed its output");
+			crnet_address_refusal refusal = ap_refusal_struct();
+			expect(crnet_websocket_get_address_refusal(NULL, &refusal), CR_RESULT_NET_INVALID_WEBSOCKET, "T3: ws get_address_refusal, NULL socket");
+			expect(crnet_websocket_get_address_refusal(socket, NULL), CR_RESULT_NULL_OUTPUT_PARAMETER, "T3: ws get_address_refusal, NULL output");
+			refusal.base.type = (CR_STRUCT_TYPE)0;
+			expect(crnet_websocket_get_address_refusal(socket, &refusal), CR_RESULT_STRUCT_WRONG_TYPE, "T3: ws refusal struct of type 0");
+			refusal                         = ap_refusal_struct();
+			CR_STRUCT_BASE_OUT stranger_out = {CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL, NULL};
+			refusal.base.next               = &stranger_out;
+			expect(crnet_websocket_get_address_refusal(socket, &refusal), CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "T3: ws refusal struct with next set");
+			refusal = ap_refusal_struct();
+			expect(crnet_websocket_get_address_refusal(socket, &refusal), CR_RESULT_NET_ADDRESS_NOT_AVAILABLE, "T3: ws get_address_refusal with no refusal");
+			check(refusal.reason == 0 && refusal.classes == 0 && refusal.prefix_index == 0, "T3: ws get_address_refusal zeroed the fields after base");
+			g_ap_cases++;
+		}
+		crnet_websocket_destroy(socket);
+	}
+#endif
+	// The instance query.
+	{
+		CRNET_ADDRESS_CHECK http = (CRNET_ADDRESS_CHECK)77, websocket = (CRNET_ADDRESS_CHECK)77;
+		expect(crnet_instance_get_address_check(NULL, &http, &websocket), CR_RESULT_NET_INVALID_INSTANCE, "T3: get_address_check, NULL instance");
+		expect(crnet_instance_get_address_check(g_instance, NULL, &websocket), CR_RESULT_NULL_OUTPUT_PARAMETER, "T3: get_address_check, NULL http output");
+		expect(crnet_instance_get_address_check(g_instance, &http, NULL), CR_RESULT_NULL_OUTPUT_PARAMETER, "T3: get_address_check, NULL websocket output");
+		check(http == 77 && websocket == 77, "T3: get_address_check wrote neither output on a failure");
+		// T12: the query's answer matches what the creates take.
+		if (expect(crnet_instance_get_address_check(g_instance, &http, &websocket), CR_SUCCESS, "T12: get_address_check"))
+			check(http == AP_EARLIEST && websocket == AP_EARLIEST, "T12: %s holds %d for HTTP and %d for the WebSocket (expected %d)", AP_STACK, (int)http,
+			      (int)websocket, (int)AP_EARLIEST);
+		g_ap_cases++;
+	}
+	if (counted && ap_counts_read(&after)) {
+		struct ap_counts d = ap_delta(&before, &after);
+		check(d.requests_v4 == 0 && d.requests_v6 == 0, "T3: no HTTP request sent (requests +%ld/+%ld)", d.requests_v4, d.requests_v6);
+	}
+
+	// The prefix arrays are copied: overwritten after the create, the
+	// original still refuses.
+	{
+		crnet_address_prefix      prefixes[2] = {ap_prefix("127.0.0.0", 8), ap_prefix("::1", 128)};
+		crnet_address_policy_desc p           = ap_policy_prefixes(prefixes, 2);
+		crnet_http_client         client      = NULL;
+		if (expect(ap_client(&p, &client), CR_SUCCESS, "T3: a client with two refused prefixes")) {
+			memset(prefixes, 0xff, sizeof(prefixes));
+			memset(&p, 0xff, sizeof(p));
+			char            url[128];
+			struct ap_fetch f;
+			ap_url(url, sizeof(url), "http", "127.0.0.1", g_server.http_port, "/hello");
+			ap_get(client, url, false, NULL, &f);
+			g_ap_cases++;
+			check(f.result == CR_RESULT_NET_ADDRESS_REFUSED, "T3: the arrays overwritten after the create, 127.0.0.1 still refused (%s)", cr_result_str(f.result));
+		}
+		crnet_http_client_destroy(client);
+	}
+	// Through the caller's allocator, and all of it given back.
+	{
+		crtest_allocator    tracker;
+		CR_ALLOCATOR        allocator = crtest_allocator_make(&tracker);
+		crnet_instance_desc desc      = instance_desc(&allocator);
+		crnet_instance      instance  = NULL;
+		crnet_error         error;
+		if (!CR_FAILED(crnet_instance_create(&desc, &instance, &error))) {
+			crnet_address_prefix      refused[1] = {ap_prefix("127.0.0.0", 8)};
+			crnet_address_prefix      nat64[1]   = {ap_prefix("64:ff9b:1::", 48)};
+			crnet_address_prefix      allowed[2] = {ap_prefix("10.0.0.0", 8), ap_prefix("fd00::", 8)};
+			crnet_address_policy_desc p          = ap_policy(CRNET_ADDRESS_CLASS_ALL, AP_EARLIEST);
+			p.refused_prefixes                   = refused;
+			p.refused_prefix_count               = 1;
+			p.nat64_prefixes                     = nat64;
+			p.nat64_prefix_count                 = 1;
+			p.allowed_prefixes                   = allowed;
+			p.allowed_prefix_count               = 2;
+			crnet_http_client_desc client_desc;
+			memset(&client_desc, 0, sizeof(client_desc));
+			client_desc.base.type  = CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC;
+			client_desc.base.next  = &p.base;
+			client_desc.proxy.mode = CRNET_PROXY_NONE;
+			crnet_http_client client = NULL;
+			const size_t      before_client = tracker.given;
+			expect(crnet_http_client_create(instance, &client_desc, &client), CR_SUCCESS, "T3: a client with a full policy on a counted allocator");
+			check(tracker.given > before_client, "T3: the policy's copy came from the caller's allocator");
+			crnet_http_client_destroy(client);
+			crnet_instance_destroy(instance);
+			check(crtest_allocator_clean(&tracker), "T3: everything given back after destroy");
+			g_ap_cases++;
+		}
+	}
+}
+
+/* Which listener's counts a URL's host reaches. */
+enum ap_listener { AP_V4, AP_V6, AP_EITHER };
+
+static void ap_pick(const struct ap_counts *d, enum ap_listener on, long *out_accepts, long *out_requests) {
+	*out_accepts  = on == AP_V4 ? d->accepts_v4 : on == AP_V6 ? d->accepts_v6 : d->accepts_v4 + d->accepts_v6;
+	*out_requests = on == AP_V4 ? d->requests_v4 : on == AP_V6 ? d->requests_v6 : d->requests_v4 + d->requests_v6;
+}
+
+/* A GET under `policy` on a new client, which the policy refuses: the
+ * refused address `address` (NULL: either loopback, for a name), on the
+ * listener `on`. */
+static void ap_refused_get(crnet_address_policy_desc *policy, const char *url, bool follow, crnet_wait_set set, const char *address, int port, enum ap_listener on,
+                           CRNET_ADDRESS_REFUSAL reason, uint32_t classes, const char *what) {
+	crnet_http_client client = NULL;
+	if (!expect(ap_client(policy, &client), CR_SUCCESS, what))
+		return;
+	struct ap_counts before, after;
+	const bool       counted = ap_counts_read(&before);
+	struct ap_fetch  f;
+	ap_get(client, url, follow, set, &f);
+	crnet_http_client_destroy(client);
+	long accepts = -1, requests = -1;
+	if (counted && ap_counts_read(&after)) {
+		struct ap_counts d = ap_delta(&before, &after);
+		ap_pick(&d, on, &accepts, &requests);
+	}
+	if (!address) {
+		// A name: whichever loopback address the stack took.
+		char text[CRNET_MAX_ADDRESS_STRING_LEN] = "";
+		crnet_address_to_string(&f.peer, text);
+		address = strcmp(text, "::1") == 0 ? "::1" : "127.0.0.1";
+		note("%s: the stack took %s", what, address);
+	}
+	ap_expect_refused(&f, address, port, reason, classes, accepts, requests, what);
+}
+
+static void ap_ok_get(crnet_address_policy_desc *policy, const char *url, bool follow, crnet_wait_set set, const char *peer, int port, const char *what) {
+	crnet_http_client client = NULL;
+	if (!expect(ap_client(policy, &client), CR_SUCCESS, what))
+		return;
+	struct ap_fetch f;
+	ap_get(client, url, follow, set, &f);
+	crnet_http_client_destroy(client);
+	ap_expect_ok(&f, peer, port, what);
+}
+
+/* T4 (and T12's wait-set run of it, with `set`). */
+static void ap_loopback(crnet_wait_set set) {
+	const char *how  = set ? " (wait set)" : "";
+	const int   port = g_server.http_port;
+	char        url[256], what[160];
+	for (int point = (int)AP_EARLIEST; point <= 3; ++point) {
+		crnet_address_policy_desc policy = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, (CRNET_ADDRESS_CHECK)point);
+		snprintf(what, sizeof(what), "T4: {LOOPBACK} at %d, http://127.0.0.1/hello%s", point, how);
+		ap_url(url, sizeof(url), "http", "127.0.0.1", port, "/hello");
+		ap_refused_get(&policy, url, false, set, "127.0.0.1", port, AP_V4, CRNET_ADDRESS_REFUSAL_CLASS, CRNET_ADDRESS_CLASS_LOOPBACK, what);
+		snprintf(what, sizeof(what), "T4: {LOOPBACK} at %d, http://[::1]/hello%s", point, how);
+		ap_url(url, sizeof(url), "http", "[::1]", port, "/hello");
+		ap_refused_get(&policy, url, false, set, "::1", port, AP_V6, CRNET_ADDRESS_REFUSAL_CLASS, CRNET_ADDRESS_CLASS_LOOPBACK, what);
+		snprintf(what, sizeof(what), "T4: {LOOPBACK} at %d, http://localhost/hello%s", point, how);
+		ap_url(url, sizeof(url), "http", "localhost", port, "/hello");
+		ap_refused_get(&policy, url, false, set, NULL, port, AP_EITHER, CRNET_ADDRESS_REFUSAL_CLASS, CRNET_ADDRESS_CLASS_LOOPBACK, what);
+		// The unspecified addresses, which Linux and Apple take to this
+		// machine. On Apple either of its answers: no connection (macOS),
+		// or a BEFORE_END refusal (the iOS simulator; card S106, a).
+		const char *unspecified[2] = {"0.0.0.0", "[::]"};
+		for (int i = 0; i < 2; ++i) {
+			snprintf(what, sizeof(what), "T4: {LOOPBACK} at %d, http://%s/hello%s", point, unspecified[i], how);
+			ap_url(url, sizeof(url), "http", unspecified[i], port, "/hello");
+#if defined(__APPLE__) || defined(_WIN32)
+			crnet_http_client client = NULL;
+			struct ap_counts  before, after;
+			if (expect(ap_client(&policy, &client), CR_SUCCESS, what) && ap_counts_read(&before)) {
+				struct ap_fetch f;
+				ap_get(client, url, false, set, &f);
+#if defined(__APPLE__)
+				if (f.result == CR_RESULT_NET_ADDRESS_REFUSED) {
+					// Card S106 (a): the iOS simulator connects to the
+					// unspecified address and the policy refuses it at the
+					// end, observed as any other BEFORE_END refusal.
+					char text[CRNET_MAX_ADDRESS_STRING_LEN] = "";
+					crnet_address_to_string(&f.peer, text);
+					const char *taken = strcmp(text, "::1") == 0 ? "::1" : strcmp(text, "127.0.0.1") == 0 ? "127.0.0.1" : i ? "::" : "0.0.0.0";
+					note("%s: %s connected to %s and refused it at the end (card S106)", what, AP_STACK, text);
+					long accepts = -1, requests = -1;
+					if (ap_counts_read(&after)) {
+						struct ap_counts d = ap_delta(&before, &after);
+						ap_pick(&d, AP_EITHER, &accepts, &requests);
+					}
+					ap_expect_refused(&f, taken, port, CRNET_ADDRESS_REFUSAL_CLASS, UINT32_MAX, accepts, requests, what);
+					check(f.refusal_result == CR_SUCCESS && (f.refusal.classes & CRNET_ADDRESS_CLASS_LOOPBACK) != 0,
+					      "%s: the refusal's classes 0x%x name LOOPBACK", what, f.refusal.classes);
+					crnet_http_client_destroy(client);
+					continue;
+				}
+#endif
+				g_ap_cases++;
+				check(f.result != CR_SUCCESS, "%s: fails on %s (%s, in %s)", what, AP_STACK, cr_result_str(f.result), f.failed_in ? f.failed_in : "-");
+				if (ap_counts_read(&after)) {
+					struct ap_counts d = ap_delta(&before, &after);
+					check(d.accepts_v4 + d.accepts_v6 == 0, "%s: nothing accepted (+%ld)", what, d.accepts_v4 + d.accepts_v6);
+				}
+			}
+			crnet_http_client_destroy(client);
+#else
+			ap_refused_get(&policy, url, false, set, i ? "::" : "0.0.0.0", port, AP_EITHER, CRNET_ADDRESS_REFUSAL_CLASS,
+			               CRNET_ADDRESS_CLASS_LOOPBACK | CRNET_ADDRESS_CLASS_UNSPECIFIED, what);
+#endif
+		}
+	}
+	// The same by refused prefixes.
+	crnet_address_prefix      v4 = ap_prefix("127.0.0.0", 8), v6 = ap_prefix("::1", 128);
+	crnet_address_policy_desc policy = ap_policy_prefixes(&v4, 1);
+	snprintf(what, sizeof(what), "T4: refused 127.0.0.0/8, http://127.0.0.1/hello%s", how);
+	ap_url(url, sizeof(url), "http", "127.0.0.1", port, "/hello");
+	ap_refused_get(&policy, url, false, set, "127.0.0.1", port, AP_V4, CRNET_ADDRESS_REFUSAL_PREFIX, CRNET_ADDRESS_CLASS_LOOPBACK, what);
+	policy = ap_policy_prefixes(&v6, 1);
+	snprintf(what, sizeof(what), "T4: refused ::1/128, http://[::1]/hello%s", how);
+	ap_url(url, sizeof(url), "http", "[::1]", port, "/hello");
+	ap_refused_get(&policy, url, false, set, "::1", port, AP_V6, CRNET_ADDRESS_REFUSAL_PREFIX, CRNET_ADDRESS_CLASS_LOOPBACK, what);
+
+#if CRNET_EXT_TCP
+	// A closed port.
+	const uint16_t closed = closed_port();
+	ap_url(url, sizeof(url), "http", "127.0.0.1", closed, "/hello");
+	{
+		crnet_address_policy_desc loopback = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		crnet_http_client         client   = NULL;
+		snprintf(what, sizeof(what), "T4: {LOOPBACK}, a closed port at 127.0.0.1%s", how);
+		if (expect(ap_client(&loopback, &client), CR_SUCCESS, what)) {
+			struct ap_fetch f;
+			ap_get(client, url, false, set, &f);
+			g_ap_cases++;
+#if defined(__APPLE__)
+			check(f.result == CR_RESULT_NET_CONNECT_FAILED, "%s: NSURLSession keeps its connect failure (%s)", what, cr_result_str(f.result));
+#else
+			check(f.result == CR_RESULT_NET_ADDRESS_REFUSED, "%s: %s refuses before the connection fails, the port's answer hidden (%s)", what, AP_STACK,
+			      cr_result_str(f.result));
+#endif
+		}
+		crnet_http_client_destroy(client);
+		crnet_address_policy_desc only_v6 = ap_policy_prefixes(&v6, 1);
+		snprintf(what, sizeof(what), "T4: refused ::1/128, a closed port at 127.0.0.1%s", how);
+		if (expect(ap_client(&only_v6, &client), CR_SUCCESS, what)) {
+			struct ap_fetch f;
+			ap_get(client, url, false, set, &f);
+			g_ap_cases++;
+			check(f.result == CR_RESULT_NET_CONNECT_FAILED, "%s: the ordinary connect failure (%s)", what, cr_result_str(f.result));
+			check(f.peer_result == CR_RESULT_NET_ADDRESS_NOT_AVAILABLE, "%s: no peer address (%s)", what, cr_result_str(f.peer_result));
+		}
+		crnet_http_client_destroy(client);
+	}
+#endif
+}
+
+/* T5 (and T12's wait-set run). */
+static void ap_hops(crnet_wait_set set) {
+	const char *how  = set ? " (wait set)" : "";
+	const int   port = g_server.http_port;
+	char        url[512], to[256], encoded[300], what[200];
+
+	// Refused on the second hop, each way.
+	crnet_address_prefix      v6 = ap_prefix("::1", 128), v4 = ap_prefix("127.0.0.0", 8);
+	crnet_address_policy_desc policy = ap_policy_prefixes(&v6, 1);
+	ap_url(to, sizeof(to), "http", "[::1]", port, "/hello");
+	ap_encode(encoded, sizeof(encoded), to);
+	snprintf(url, sizeof(url), "http://127.0.0.1:%d/redirect-to?u=%s", port, encoded);
+	{
+		snprintf(what, sizeof(what), "T5: refused ::1/128, 127.0.0.1 redirected to [::1]%s", how);
+		crnet_http_client client = NULL;
+		if (expect(ap_client(&policy, &client), CR_SUCCESS, what)) {
+			struct ap_counts before, after;
+			const bool       counted = ap_counts_read(&before);
+			struct ap_fetch  f;
+			ap_get(client, url, true, set, &f);
+			long accepts = -1, requests = -1;
+			if (counted && ap_counts_read(&after)) {
+				struct ap_counts d = ap_delta(&before, &after);
+				check(d.requests_v4 == 1, "%s: the first listener's requests +1 (+%ld)", what, d.requests_v4);
+				ap_pick(&d, AP_V6, &accepts, &requests);
+			}
+			ap_expect_refused(&f, "::1", port, CRNET_ADDRESS_REFUSAL_PREFIX, CRNET_ADDRESS_CLASS_LOOPBACK, accepts, requests, what);
+		}
+		crnet_http_client_destroy(client);
+	}
+	policy = ap_policy_prefixes(&v4, 1);
+	ap_url(to, sizeof(to), "http", "127.0.0.1", port, "/hello");
+	ap_encode(encoded, sizeof(encoded), to);
+	snprintf(url, sizeof(url), "http://[::1]:%d/redirect-to?u=%s", port, encoded);
+	{
+		snprintf(what, sizeof(what), "T5: refused 127.0.0.0/8, [::1] redirected to 127.0.0.1%s", how);
+		crnet_http_client client = NULL;
+		if (expect(ap_client(&policy, &client), CR_SUCCESS, what)) {
+			struct ap_counts before, after;
+			const bool       counted = ap_counts_read(&before);
+			struct ap_fetch  f;
+			ap_get(client, url, true, set, &f);
+			long accepts = -1, requests = -1;
+			if (counted && ap_counts_read(&after)) {
+				struct ap_counts d = ap_delta(&before, &after);
+				check(d.requests_v6 == 1, "%s: the first listener's requests +1 (+%ld)", what, d.requests_v6);
+				ap_pick(&d, AP_V4, &accepts, &requests);
+			}
+			ap_expect_refused(&f, "127.0.0.1", port, CRNET_ADDRESS_REFUSAL_PREFIX, CRNET_ADDRESS_CLASS_LOOPBACK, accepts, requests, what);
+		}
+		crnet_http_client_destroy(client);
+	}
+
+	// Passing hops under a policy that refuses nothing here.
+	crnet_address_prefix other = ap_prefix("127.0.0.2", 32);
+	policy                     = ap_policy_prefixes(&other, 1);
+	{
+		crnet_http_client client = NULL;
+		snprintf(what, sizeof(what), "T5: two transfers on one client to 127.0.0.1 under {127.0.0.2/32}%s", how);
+		if (expect(ap_client(&policy, &client), CR_SUCCESS, what)) {
+			struct ap_fetch f;
+			ap_url(url, sizeof(url), "http", "127.0.0.1", port, "/hello");
+			ap_get(client, url, false, set, &f);
+			ap_expect_ok(&f, "127.0.0.1", port, what);
+			ap_get(client, url, false, set, &f);
+			ap_expect_ok(&f, "127.0.0.1", port, what);
+		}
+		crnet_http_client_destroy(client);
+	}
+	ap_url(url, sizeof(url), "http", "127.0.0.1", port, "/redirect");
+	snprintf(what, sizeof(what), "T5: /redirect followed under {127.0.0.2/32}%s", how);
+	ap_ok_get(&policy, url, true, set, "127.0.0.1", port, what);
+	{
+		crnet_http_client client = NULL;
+		snprintf(what, sizeof(what), "T5: /redirect not followed under {127.0.0.2/32}%s", how);
+		if (expect(ap_client(&policy, &client), CR_SUCCESS, what)) {
+			struct ap_fetch f;
+			ap_get(client, url, false, set, &f);
+			ap_expect_ok(&f, "127.0.0.1", port, what);
+			check(f.status == 302, "%s: the 302 handed over (%u)", what, f.status);
+		}
+		crnet_http_client_destroy(client);
+	}
+	ap_url(to, sizeof(to), "http", "[::1]", port, "/hello");
+	ap_encode(encoded, sizeof(encoded), to);
+	snprintf(url, sizeof(url), "http://127.0.0.1:%d/redirect-to?u=%s", port, encoded);
+	snprintf(what, sizeof(what), "T5: 127.0.0.1 redirected to [::1] under {127.0.0.2/32}, the last hop's peer%s", how);
+	ap_ok_get(&policy, url, true, set, "::1", port, what);
+
+	// A redirect to another scheme, with and without a policy.
+	ap_url(to, sizeof(to), "ftp", "127.0.0.1", port, "/");
+	ap_encode(encoded, sizeof(encoded), to);
+	snprintf(url, sizeof(url), "http://127.0.0.1:%d/redirect-to?u=%s", port, encoded);
+	for (int with = 0; with < 2; ++with) {
+		crnet_http_client client = NULL;
+		snprintf(what, sizeof(what), "T5: a redirect to ftp:// followed, %s%s", with ? "under a policy" : "no policy", how);
+		if (expect(ap_client(with ? &policy : NULL, &client), CR_SUCCESS, what)) {
+			struct ap_fetch f;
+			ap_get(client, url, true, set, &f);
+			g_ap_cases++;
+			check(f.result == CR_RESULT_NET_UNSUPPORTED, "%s: %s (in %s, status %u)", what, cr_result_str(f.result), f.failed_in ? f.failed_in : "-", f.status);
+		}
+		crnet_http_client_destroy(client);
+	}
+
+	// A connection kept by a policy-less client isn't one a policy's client
+	// reuses.
+	{
+		crnet_http_client plain = NULL, guarded = NULL;
+		crnet_address_policy_desc loopback = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		snprintf(what, sizeof(what), "T5: a policy-less keep-alive transfer, then a {LOOPBACK} client's%s", how);
+		if (expect(ap_client(NULL, &plain), CR_SUCCESS, what) && expect(ap_client(&loopback, &guarded), CR_SUCCESS, what)) {
+			struct ap_fetch f;
+			ap_url(url, sizeof(url), "http", "127.0.0.1", port, "/hello");
+			ap_get(plain, url, false, set, &f);
+			check(f.result == CR_SUCCESS, "%s: the first (%s)", what, cr_result_str(f.result));
+			struct ap_counts before, after;
+			const bool       counted = ap_counts_read(&before);
+			ap_get(guarded, url, false, set, &f);
+			long accepts = -1, requests = -1;
+			if (counted && ap_counts_read(&after)) {
+				struct ap_counts d = ap_delta(&before, &after);
+				ap_pick(&d, AP_V4, &accepts, &requests);
+			}
+			ap_expect_refused(&f, "127.0.0.1", port, CRNET_ADDRESS_REFUSAL_CLASS, CRNET_ADDRESS_CLASS_LOOPBACK, accepts, requests, what);
+		}
+		crnet_http_client_destroy(plain);
+		crnet_http_client_destroy(guarded);
+	}
+}
+
+/* T6: the proxy outcome beyond T3's creates. */
+static void ap_proxy(void) {
+	char             url[256], what[160];
+	struct ap_counts before, after;
+#if !defined(__APPLE__) && !defined(_WIN32)
+	// libcurl reads the proxy variables itself: with every one set to the
+	// server's counting proxy, a policy's client (proxy NONE) goes direct.
+	const char *names[] = {"http_proxy", "https_proxy", "HTTPS_PROXY", "ALL_PROXY"};
+	char        proxy[64];
+	snprintf(proxy, sizeof(proxy), "http://127.0.0.1:%d", g_server.proxy_port);
+	char *saved[4];
+	for (int i = 0; i < 4; ++i) {
+		const char *was = getenv(names[i]);
+		saved[i]        = was ? strdup(was) : NULL;
+		setenv(names[i], proxy, 1);
+	}
+	char *saved_no[2] = {getenv("no_proxy") ? strdup(getenv("no_proxy")) : NULL, getenv("NO_PROXY") ? strdup(getenv("NO_PROXY")) : NULL};
+	unsetenv("no_proxy");
+	unsetenv("NO_PROXY");
+	{
+		crnet_http_client_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type          = CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC;
+		desc.proxy.mode         = CRNET_PROXY_SYSTEM;
+		crnet_http_client client = NULL;
+		if (ap_counts_read(&before) && !CR_FAILED(crnet_http_client_create(g_instance, &desc, &client))) {
+			struct ap_fetch f;
+			ap_url(url, sizeof(url), "http", "127.0.0.1", g_server.http_port, "/hello");
+			ap_get(client, url, false, NULL, &f);
+			check(ap_counts_read(&after) && after.proxy_requests > before.proxy_requests, "T6: control: a policy-less SYSTEM client went through the proxy variables");
+		}
+		crnet_http_client_destroy(client);
+	}
+#endif
+	crnet_address_prefix      v6     = ap_prefix("::1", 128);
+	crnet_address_policy_desc allow  = ap_policy_prefixes(&v6, 1);
+	crnet_address_policy_desc refuse = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+	const bool                counted = ap_counts_read(&before);
+	ap_url(url, sizeof(url), "http", "127.0.0.1", g_server.http_port, "/hello");
+	ap_ok_get(&allow, url, false, NULL, "127.0.0.1", g_server.http_port, "T6: proxy NONE, {::1/128}, http://127.0.0.1");
+	ap_refused_get(&refuse, url, false, NULL, "127.0.0.1", g_server.http_port, AP_V4, CRNET_ADDRESS_REFUSAL_CLASS, CRNET_ADDRESS_CLASS_LOOPBACK,
+	               "T6: proxy NONE, {LOOPBACK}, http://127.0.0.1");
+	ap_url(url, sizeof(url), "https", "localhost", g_server.https_port, "/hello");
+	ap_ok_get(&allow, url, false, NULL, "127.0.0.1", g_server.https_port, "T6: proxy NONE, {::1/128}, https://localhost");
+	{
+		crnet_http_client client = NULL;
+		snprintf(what, sizeof(what), "T6: proxy NONE, {LOOPBACK}, https://localhost");
+		if (expect(ap_client(&refuse, &client), CR_SUCCESS, what)) {
+			struct ap_fetch f;
+			ap_get(client, url, false, NULL, &f);
+			ap_expect_refused(&f, "127.0.0.1", g_server.https_port, CRNET_ADDRESS_REFUSAL_CLASS, CRNET_ADDRESS_CLASS_LOOPBACK, -1, -1, what);
+		}
+		crnet_http_client_destroy(client);
+	}
+	if (counted && ap_counts_read(&after))
+		check(after.proxy_requests == before.proxy_requests, "T6: proxy_requests +0 under every policy (+%ld)", after.proxy_requests - before.proxy_requests);
+#if !defined(__APPLE__) && !defined(_WIN32)
+	for (int i = 0; i < 4; ++i) {
+		if (saved[i]) {
+			setenv(names[i], saved[i], 1);
+			free(saved[i]);
+		} else {
+			unsetenv(names[i]);
+		}
+	}
+	if (saved_no[0]) {
+		setenv("no_proxy", saved_no[0], 1);
+		free(saved_no[0]);
+	}
+	if (saved_no[1]) {
+		setenv("NO_PROXY", saved_no[1], 1);
+		free(saved_no[1]);
+	}
+#endif
+}
+
+#if CRNET_EXT_TCP
+/* A one-path HTTP server of the test's own on any address crnet_tcp
+ * listens on (the Python server is on 127.0.0.1 and ::1 only): every
+ * request is answered 200 "hello" and the connection closed. */
+struct ap_responder {
+	crnet_tcp_listener listener;
+	uint16_t           port;
+	volatile int32_t   stop;
+	volatile int32_t   served;
+	test_thread        thread;
+};
+
+static test_thread_result TEST_THREAD_CALL ap_responder_run(void *argument) {
+	struct ap_responder *r = (struct ap_responder *)argument;
+	while (!test_atomic_load(&r->stop)) {
+		crnet_tcp_socket socket = NULL;
+		if (CR_FAILED(crnet_tcp_listener_accept(r->listener, 200, &socket)))
+			continue;
+		char   request[4096];
+		size_t size = 0;
+		while (size < sizeof(request) - 1) {
+			uint64_t got = 0;
+			if (CR_FAILED(crnet_tcp_socket_recv(socket, request + size, sizeof(request) - 1 - size, 2000, &got)) || got == 0)
+				break;
+			size += (size_t)got;
+			request[size] = '\0';
+			if (strstr(request, "\r\n\r\n"))
+				break;
+		}
+		static const char answer[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+		size_t            sent     = 0;
+		while (sent < sizeof(answer) - 1) {
+			uint64_t count = 0;
+			if (CR_FAILED(crnet_tcp_socket_send(socket, answer + sent, sizeof(answer) - 1 - sent, 2000, &count)))
+				break;
+			sent += (size_t)count;
+		}
+		crnet_tcp_socket_finish_sending(socket);
+		crnet_tcp_socket_destroy(socket);
+		test_atomic_store(&r->served, test_atomic_load(&r->served) + 1);
+	}
+	return 0;
+}
+
+static bool ap_responder_start(struct ap_responder *r, crnet_address local) {
+	memset(r, 0, sizeof(*r));
+	crnet_tcp_listener_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type = CR_STRUCT_TYPE_NET_TCP_LISTENER_DESC;
+	desc.local     = local;
+	desc.backlog   = 8;
+	if (CR_FAILED(crnet_tcp_listener_create(g_instance, &desc, &r->listener, NULL)) || CR_FAILED(crnet_tcp_listener_get_port(r->listener, &r->port))) {
+		crnet_tcp_listener_destroy(r->listener);
+		r->listener = NULL;
+		return false;
+	}
+	r->thread = thread_start(ap_responder_run, r);
+	return true;
+}
+
+static void ap_responder_stop(struct ap_responder *r) {
+	if (!r->listener)
+		return;
+	test_atomic_store(&r->stop, 1);
+	crnet_tcp_listener_abort(r->listener);
+	thread_join(r->thread);
+	crnet_tcp_listener_destroy(r->listener);
+	r->listener = NULL;
+}
+#endif
+
+/* T7: when the peer address can be read, on a policy-less client. */
+static void ap_peer_timing(void) {
+	crnet_http_client client = NULL;
+	if (!expect(ap_client(NULL, &client), CR_SUCCESS, "T7: a client with no policy"))
+		return;
+	char url[256];
+	ap_url(url, sizeof(url), "http", "127.0.0.1", g_server.http_port, "/big?n=300000");
+	crnet_http_transfer transfer = NULL;
+	if (expect(crnet_http_transfer_create(client, &transfer), CR_SUCCESS, "T7: a transfer")) {
+		crnet_address peer;
+		const char   *points[5] = {"create", "start", "receive_response", "the first body piece", "the end"};
+		CR_RESULT     at[5];
+		at[0]                         = crnet_http_transfer_get_peer_address(transfer, &peer);
+		crnet_http_transfer_desc desc = http_desc("GET", url, CRNET_HTTP_BODY_NONE, 0, PATIENCE_MS);
+		crnet_http_transfer_start(transfer, &desc);
+		at[1] = crnet_http_transfer_get_peer_address(transfer, &peer);
+		crnet_http_transfer_receive_response(transfer, PATIENCE_MS);
+		at[2] = crnet_http_transfer_get_peer_address(transfer, &peer);
+		static uint8_t piece[16384];
+		uint64_t       got = 0;
+		crnet_http_transfer_recv(transfer, piece, sizeof(piece), PATIENCE_MS, &got);
+		at[3] = crnet_http_transfer_get_peer_address(transfer, &peer);
+		CR_RESULT end = CR_SUCCESS;
+		do {
+			end = crnet_http_transfer_recv(transfer, piece, sizeof(piece), PATIENCE_MS, &got);
+		} while (!CR_FAILED(end) && got > 0);
+		at[4] = crnet_http_transfer_get_peer_address(transfer, &peer);
+		g_ap_cases++;
+		check(at[0] == CR_RESULT_NET_ADDRESS_NOT_AVAILABLE, "T7: NOT_AVAILABLE after create (%s)", cr_result_str(at[0]));
+		int first = -1;
+		for (int i = 1; i < 5; ++i) {
+			note("T7: %s: %s", points[i], cr_result_str(at[i]));
+			if (first < 0 && at[i] == CR_SUCCESS)
+				first = i;
+		}
+		check(end == CR_SUCCESS && at[4] == CR_SUCCESS && ap_same_address(&peer, "127.0.0.1", g_server.http_port), "T7: at the end, 127.0.0.1 and the server's port");
+		bool steady = first > 0;
+		for (int i = first > 0 ? first : 5; i < 5; ++i)
+			steady = steady && at[i] == CR_SUCCESS;
+		check(steady, "T7: once readable (from %s), readable at every later point", first > 0 ? points[first] : "never");
+	}
+	crnet_http_transfer_destroy(transfer);
+
+	// Read between the caller's own calls while steps begun with
+	// CRNET_NO_WAIT go on (the stack's threads write it; run under -tsan).
+	if (expect(crnet_http_transfer_create(client, &transfer), CR_SUCCESS, "T7: a transfer driven with CRNET_NO_WAIT")) {
+		crnet_http_transfer_desc desc = http_desc("GET", url, CRNET_HTTP_BODY_NONE, 0, CRNET_NO_WAIT);
+		crnet_address            peer;
+		CR_RESULT                result = crnet_http_transfer_start(transfer, &desc);
+		uint32_t                 reads  = 0;
+		const uint64_t           until  = now_ms() + PATIENCE_MS;
+		while (result == CR_RESULT_NET_TIMED_OUT || result == CR_SUCCESS) {
+			crnet_http_transfer_get_peer_address(transfer, &peer);
+			reads++;
+			result = crnet_http_transfer_receive_response(transfer, CRNET_NO_WAIT);
+			if (result == CR_SUCCESS || now_ms() > until)
+				break;
+		}
+		static uint8_t piece[16384];
+		uint64_t       got = 1;
+		while (!CR_FAILED(result) && now_ms() < until) {
+			result = crnet_http_transfer_recv(transfer, piece, sizeof(piece), CRNET_NO_WAIT, &got);
+			crnet_http_transfer_get_peer_address(transfer, &peer);
+			reads++;
+			if (result == CR_SUCCESS && got == 0)
+				break;
+			if (result == CR_RESULT_NET_TIMED_OUT)
+				result = CR_SUCCESS;
+		}
+		g_ap_cases++;
+		check(result == CR_SUCCESS && crnet_http_transfer_get_peer_address(transfer, &peer) == CR_SUCCESS, "T7: the peer read %u times while the steps went on, then at the end",
+		      reads);
+	}
+	crnet_http_transfer_destroy(transfer);
+	crnet_http_client_destroy(client);
+
+#if defined(__APPLE__) && CRNET_EXT_TCP
+	// A link-local server: the peer's scope is the interface's.
+	{
+		const unsigned lo0 = if_nametoindex("lo0");
+		crnet_address  local;
+		struct ap_responder r;
+		g_ap_cases++;
+		if (CR_FAILED(crnet_address_from_string("fe80::1", 0, lo0, &local)) || !ap_responder_start(&r, local)) {
+			check(false, "T7: a listener on fe80::1%%lo0");
+		} else {
+			snprintf(url, sizeof(url), "http://[fe80::1%%25lo0]:%u/hello", (unsigned)r.port);
+			client = NULL;
+			struct ap_fetch f;
+			if (expect(ap_client(NULL, &client), CR_SUCCESS, "T7: fe80::1%lo0")) {
+				ap_get(client, url, false, NULL, &f);
+				check(f.result == CR_SUCCESS, "T7: http://[fe80::1%%25lo0]/hello (%s)", cr_result_str(f.result));
+				check(f.peer_result == CR_SUCCESS && ap_same_address(&f.peer, "fe80::1", r.port) && f.peer.scope_id == lo0, "T7: the peer fe80::1, scope %u (lo0 is %u)",
+				      f.peer.scope_id, lo0);
+			}
+			crnet_http_client_destroy(client);
+			ap_responder_stop(&r);
+		}
+	}
+#endif
+}
+
+#if CRNET_EXT_WEBSOCKET
+struct ap_ws {
+	CR_RESULT             result;
+	uint32_t              status;
+	CR_RESULT             peer_result;
+	crnet_address         peer;
+	CR_RESULT             refusal_result;
+	crnet_address_refusal refusal;
+	crnet_error           error;
+};
+
+/* A connect of `url` under `policy` (NULL: none), blocking or through `set`
+ * with CRNET_NO_WAIT; the getters read after; `keep` returns the socket. */
+static void ap_ws_connect(crnet_address_policy_desc *policy, const char *url, bool follow, crnet_wait_set set, struct ap_ws *out, crnet_websocket *keep) {
+	memset(out, 0, sizeof(*out));
+	char                         unused[64];
+	crnet_websocket_connect_desc desc = websocket_desc(unused, sizeof(unused), "/echo", false, set ? CRNET_NO_WAIT : PATIENCE_MS, NULL);
+	desc.url                          = url;
+	desc.follow_redirects             = follow;
+	desc.base.next                    = policy ? &policy->base : NULL;
+	crnet_websocket socket            = NULL;
+	out->result                       = crnet_websocket_create(g_instance, &socket);
+	if (CR_FAILED(out->result))
+		return;
+	out->status = 77;
+	out->result = crnet_websocket_connect(socket, &desc, &out->status);
+	if (set && out->result == CR_RESULT_NET_TIMED_OUT && !CR_FAILED(crnet_wait_set_add_websocket(set, socket, CRNET_WAIT_FOR_INCOMING, NULL))) {
+		const uint64_t until = now_ms() + PATIENCE_MS;
+		while (out->result == CR_RESULT_NET_TIMED_OUT && now_ms() < until) {
+			uint32_t ready = 0;
+			sleep_in(set, &ready);
+			out->result = crnet_websocket_connect_continue(socket, CRNET_NO_WAIT, &out->status);
+		}
+		crnet_wait_set_remove_websocket(set, socket);
+	}
+	crnet_websocket_get_error(socket, CRNET_ERROR_SIDE_RECEIVING, &out->error);
+	memset(&out->peer, 0xA5, sizeof(out->peer));
+	out->peer_result    = crnet_websocket_get_peer_address(socket, &out->peer);
+	out->refusal        = ap_refusal_struct();
+	out->refusal_result = crnet_websocket_get_address_refusal(socket, &out->refusal);
+	if (keep)
+		*keep = socket;
+	else
+		crnet_websocket_destroy(socket);
+}
+
+static void ap_ws_refused(crnet_address_policy_desc *policy, const char *url, bool follow, crnet_wait_set set, const char *address, enum ap_listener on,
+                          CRNET_ADDRESS_REFUSAL reason, const char *what) {
+	struct ap_counts before, after;
+	const bool       counted = ap_counts_read(&before);
+	struct ap_ws     w;
+	ap_ws_connect(policy, url, follow, set, &w, NULL);
+	g_ap_cases++;
+	check(w.result == CR_RESULT_NET_ADDRESS_REFUSED, "%s: %s", what, cr_result_str(w.result));
+	check(w.status == 0, "%s: out_http_status 0 (%u)", what, w.status);
+	check(error_is_empty(&w.error), "%s: the refusal recorded nothing", what);
+	if (!address) {
+		char text[CRNET_MAX_ADDRESS_STRING_LEN] = "";
+		crnet_address_to_string(&w.peer, text);
+		address = strcmp(text, "::1") == 0 ? "::1" : "127.0.0.1";
+	}
+	check(w.peer_result == CR_SUCCESS && ap_same_address(&w.peer, address, g_server.ws_port), "%s: the peer the refused %s (%s)", what, address,
+	      cr_result_str(w.peer_result));
+	check(w.refusal_result == CR_SUCCESS && w.refusal.reason == reason && w.refusal.classes == CRNET_ADDRESS_CLASS_LOOPBACK &&
+	          ap_same_address(&w.refusal.address, address, g_server.ws_port),
+	      "%s: the refusal's reason %d, classes 0x%x (%s)", what, (int)w.refusal.reason, w.refusal.classes, cr_result_str(w.refusal_result));
+	if (counted) {
+		// The server sees the close a moment after.
+		sleep_ms(200);
+		if (ap_counts_read(&after)) {
+			struct ap_counts d        = ap_delta(&before, &after);
+			const long       accepts  = on == AP_V4 ? d.ws_accepts_v4 : on == AP_V6 ? d.ws_accepts_v6 : d.ws_accepts_v4 + d.ws_accepts_v6;
+			const long       upgrades = on == AP_V4 ? d.ws_upgrades_v4 : on == AP_V6 ? d.ws_upgrades_v6 : d.ws_upgrades_v4 + d.ws_upgrades_v6;
+			const long       ended    = on == AP_V4 ? d.ws_ended_v4 : on == AP_V6 ? d.ws_ended_v6 : d.ws_ended_v4 + d.ws_ended_v6;
+#if defined(__APPLE__)
+			(void)accepts;
+			check(upgrades == 1 && ended == upgrades, "%s: NSURLSession's opening was upgraded (+%ld) and the server saw it end (+%ld)", what, upgrades, ended);
+#elif defined(_WIN32)
+			(void)accepts;
+			(void)ended;
+			check(upgrades == 0, "%s: WinHTTP sent no upgrade (+%ld)", what, upgrades);
+#else
+			(void)upgrades;
+			(void)ended;
+			check(accepts == 0, "%s: libcurl opened no connection (+%ld)", what, accepts);
+#endif
+		}
+	}
+}
+
+/* T8 (and T12's wait-set run). */
+static void ap_websocket(crnet_wait_set set) {
+	const char *how  = set ? " (wait set)" : "";
+	const int   port = g_server.ws_port;
+	char        url[512], to[256], encoded[300], what[200];
+	crnet_address_policy_desc loopback = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+	ap_url(url, sizeof(url), "ws", "127.0.0.1", port, "/echo");
+	snprintf(what, sizeof(what), "T8: {LOOPBACK}, ws://127.0.0.1/echo%s", how);
+	ap_ws_refused(&loopback, url, false, set, "127.0.0.1", AP_V4, CRNET_ADDRESS_REFUSAL_CLASS, what);
+	ap_url(url, sizeof(url), "ws", "[::1]", port, "/echo");
+	snprintf(what, sizeof(what), "T8: {LOOPBACK}, ws://[::1]/echo%s", how);
+	ap_ws_refused(&loopback, url, false, set, "::1", AP_V6, CRNET_ADDRESS_REFUSAL_CLASS, what);
+	ap_url(url, sizeof(url), "ws", "localhost", port, "/echo");
+	snprintf(what, sizeof(what), "T8: {LOOPBACK}, ws://localhost/echo%s", how);
+	ap_ws_refused(&loopback, url, false, set, NULL, AP_EITHER, CRNET_ADDRESS_REFUSAL_CLASS, what);
+	crnet_address_prefix      v4 = ap_prefix("127.0.0.0", 8), v6 = ap_prefix("::1", 128), other = ap_prefix("127.0.0.2", 32);
+	crnet_address_policy_desc by_prefix = ap_policy_prefixes(&v4, 1);
+	ap_url(url, sizeof(url), "ws", "127.0.0.1", port, "/echo");
+	snprintf(what, sizeof(what), "T8: refused 127.0.0.0/8, ws://127.0.0.1/echo%s", how);
+	ap_ws_refused(&by_prefix, url, false, set, "127.0.0.1", AP_V4, CRNET_ADDRESS_REFUSAL_PREFIX, what);
+
+	// Hops.
+	by_prefix = ap_policy_prefixes(&v6, 1);
+	ap_url(to, sizeof(to), "ws", "[::1]", port, "/echo");
+	ap_encode(encoded, sizeof(encoded), to);
+	snprintf(url, sizeof(url), "ws://127.0.0.1:%d/redirect-to?u=%s", port, encoded);
+	snprintf(what, sizeof(what), "T8: refused ::1/128, ws 127.0.0.1 redirected to [::1]%s", how);
+#if defined(__APPLE__) || defined(_WIN32)
+	ap_ws_refused(&by_prefix, url, true, set, "::1", AP_V6, CRNET_ADDRESS_REFUSAL_PREFIX, what);
+#else
+	{
+		struct ap_ws w;
+		ap_ws_connect(&by_prefix, url, true, set, &w, NULL);
+		g_ap_cases++;
+		check(w.result == CR_RESULT_NET_WS_UPGRADE_REFUSED, "%s: libcurl hands the 3xx back (%s)", what, cr_result_str(w.result));
+	}
+#endif
+	crnet_address_policy_desc passing = ap_policy_prefixes(&other, 1);
+	{
+		crnet_websocket socket = NULL;
+		struct ap_ws    w;
+		ap_url(url, sizeof(url), "ws", "127.0.0.1", port, "/echo");
+		ap_ws_connect(&passing, url, false, set, &w, &socket);
+		g_ap_cases++;
+		snprintf(what, sizeof(what), "T8: {127.0.0.2/32}, ws://127.0.0.1/echo%s", how);
+		check(w.result == CR_SUCCESS && w.status == 101, "%s: %s, %u", what, cr_result_str(w.result), w.status);
+		check(w.peer_result == CR_SUCCESS && ap_same_address(&w.peer, "127.0.0.1", port), "%s: the peer once connected (%s)", what, cr_result_str(w.peer_result));
+		check(w.refusal_result == CR_RESULT_NET_ADDRESS_NOT_AVAILABLE, "%s: no refusal (%s)", what, cr_result_str(w.refusal_result));
+		crnet_websocket_destroy(socket);
+	}
+#if defined(__APPLE__) || defined(_WIN32)
+	{
+		struct ap_ws w;
+		ap_url(to, sizeof(to), "ws", "[::1]", port, "/echo");
+		ap_encode(encoded, sizeof(encoded), to);
+		snprintf(url, sizeof(url), "ws://127.0.0.1:%d/redirect-to?u=%s", port, encoded);
+		ap_ws_connect(&passing, url, true, set, &w, NULL);
+		g_ap_cases++;
+		snprintf(what, sizeof(what), "T8: {127.0.0.2/32}, ws 127.0.0.1 redirected to [::1]%s", how);
+		check(w.result == CR_SUCCESS && w.peer_result == CR_SUCCESS && ap_same_address(&w.peer, "::1", port), "%s: %s, the last hop's peer (%s)", what,
+		      cr_result_str(w.result), cr_result_str(w.peer_result));
+	}
+#endif
+	// T7 for the WebSocket: nothing before connect.
+	{
+		crnet_websocket socket = NULL;
+		crnet_address   peer;
+		if (!CR_FAILED(crnet_websocket_create(g_instance, &socket)))
+			check(crnet_websocket_get_peer_address(socket, &peer) == CR_RESULT_NET_ADDRESS_NOT_AVAILABLE, "T8: no peer before connect");
+		crnet_websocket_destroy(socket);
+	}
+}
+#endif
+
+#if defined(__APPLE__) && _DEBUG
+/* NSURLSession's seam (crneturlsession.m; Debug only, in no public
+ * header): the next transfer's parsed metrics, edited before they are
+ * judged. */
+void crnet_urlsession___testing_edit_metrics(crnet_http_client client, uint32_t edits);
+#define AP_EDIT_DROP_ALL                1u
+#define AP_EDIT_NIL_ADDRESS_LAST        2u
+#define AP_EDIT_PROXY_LAST              4u
+#define AP_EDIT_CACHE_LAST              8u
+#define AP_EDIT_MULTIPATH_LAST          16u
+#define AP_EDIT_DROP_LAST_TRANSACTION   32u
+#define AP_EDIT_REDIRECT_COUNT_PLUS_ONE 64u
+#define AP_EDIT_HOLD_COMPLETION         128u
+#endif
+#if defined(_WIN32) && _DEBUG
+void crnet_winhttp___testing_skip_next_check(crnet_http_client client);
+#endif
+#if !defined(__APPLE__) && !defined(_WIN32) && _DEBUG
+void crnet_curl___testing_opensocket_purpose(crnet_http_client client, int purpose);
+void crnet_curl___testing_primary_ip(crnet_http_client client, const char *text);
+#endif
+
+/* T11. */
+static void ap_seams(void) {
+#if defined(__APPLE__) && _DEBUG
+	struct seam {
+		uint32_t              edits;
+		const char           *name;
+		CRNET_ADDRESS_REFUSAL reason;
+		bool                  keeps_address;
+	};
+	static const struct seam seams[] = {
+	    {AP_EDIT_DROP_ALL, "DROP_ALL", CRNET_ADDRESS_REFUSAL_HOP_UNCHECKED, false},
+	    {AP_EDIT_NIL_ADDRESS_LAST, "NIL_ADDRESS_LAST", CRNET_ADDRESS_REFUSAL_NO_ADDRESS, false},
+	    {AP_EDIT_PROXY_LAST, "PROXY_LAST", CRNET_ADDRESS_REFUSAL_THROUGH_SYSTEM_PROXY, true},
+	    {AP_EDIT_CACHE_LAST, "CACHE_LAST", CRNET_ADDRESS_REFUSAL_FROM_CACHE, true},
+	    {AP_EDIT_MULTIPATH_LAST, "MULTIPATH_LAST", CRNET_ADDRESS_REFUSAL_NO_ADDRESS, true},
+	    {AP_EDIT_DROP_LAST_TRANSACTION, "DROP_LAST_TRANSACTION", CRNET_ADDRESS_REFUSAL_HOP_UNCHECKED, false},
+	    {AP_EDIT_REDIRECT_COUNT_PLUS_ONE, "REDIRECT_COUNT_PLUS_ONE", CRNET_ADDRESS_REFUSAL_HOP_UNCHECKED, true},
+	};
+	char url[256], what[160];
+	ap_url(url, sizeof(url), "http", "127.0.0.1", g_server.http_port, "/hello");
+	crnet_address_prefix      v6    = ap_prefix("::1", 128);
+	crnet_address_policy_desc allow = ap_policy_prefixes(&v6, 1);
+	crnet_address_policy_desc deny  = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+	for (size_t i = 0; i < sizeof(seams) / sizeof(seams[0]); ++i) {
+		crnet_http_client client = NULL;
+		struct ap_fetch   f;
+		snprintf(what, sizeof(what), "T11: %s, an allowed address", seams[i].name);
+		if (expect(ap_client(&allow, &client), CR_SUCCESS, what)) {
+			crnet_urlsession___testing_edit_metrics(client, seams[i].edits);
+			ap_get(client, url, false, NULL, &f);
+			g_ap_cases++;
+			check(f.result == CR_RESULT_NET_ADDRESS_UNVERIFIED, "%s: %s", what, cr_result_str(f.result));
+			check(f.refusal_result == CR_SUCCESS && f.refusal.reason == seams[i].reason, "%s: the reason %d (want %d)", what, (int)f.refusal.reason, (int)seams[i].reason);
+			check(error_is_empty(&f.error), "%s: nothing recorded", what);
+		}
+		crnet_http_client_destroy(client);
+		if (!seams[i].keeps_address)
+			continue;
+		snprintf(what, sizeof(what), "T11: %s, a refused address", seams[i].name);
+		if (expect(ap_client(&deny, &client), CR_SUCCESS, what)) {
+			crnet_urlsession___testing_edit_metrics(client, seams[i].edits);
+			ap_get(client, url, false, NULL, &f);
+			g_ap_cases++;
+			check(f.result == CR_RESULT_NET_ADDRESS_REFUSED && f.refusal.reason == CRNET_ADDRESS_REFUSAL_CLASS, "%s: %s, reason %d", what, cr_result_str(f.result),
+			      (int)f.refusal.reason);
+		}
+		crnet_http_client_destroy(client);
+	}
+	// No policy: nothing waits on the metrics.
+	{
+		crnet_http_client client = NULL;
+		if (expect(ap_client(NULL, &client), CR_SUCCESS, "T11: DROP_ALL, no policy")) {
+			crnet_urlsession___testing_edit_metrics(client, AP_EDIT_DROP_ALL);
+			struct ap_fetch f;
+			ap_get(client, url, false, NULL, &f);
+			g_ap_cases++;
+			check(f.result == CR_SUCCESS, "T11: DROP_ALL on a policy-less client succeeds (%s)", cr_result_str(f.result));
+		}
+		crnet_http_client_destroy(client);
+	}
+	// The end held back: a 50 ms limit runs out, the object still usable.
+	{
+		crnet_http_client   client   = NULL;
+		crnet_http_transfer transfer = NULL;
+		if (expect(ap_client(&allow, &client), CR_SUCCESS, "T11: DROP_ALL with HOLD_COMPLETION") && !CR_FAILED(crnet_http_transfer_create(client, &transfer))) {
+			crnet_urlsession___testing_edit_metrics(client, AP_EDIT_DROP_ALL | AP_EDIT_HOLD_COMPLETION);
+			crnet_http_transfer_desc desc = http_desc("GET", url, CRNET_HTTP_BODY_NONE, 0, PATIENCE_MS);
+			crnet_http_transfer_start(transfer, &desc);
+			crnet_http_transfer_receive_response(transfer, PATIENCE_MS);
+			uint8_t   piece[64];
+			uint64_t  got    = 0;
+			CR_RESULT result = CR_SUCCESS;
+			do {
+				result = crnet_http_transfer_recv(transfer, piece, sizeof(piece), 50, &got);
+			} while (result == CR_SUCCESS && got > 0);
+			g_ap_cases++;
+			check(result == CR_RESULT_NET_TIMED_OUT, "T11: the end's call under a 50 ms limit with the completion held: %s", cr_result_str(result));
+			result = crnet_http_transfer_recv(transfer, piece, sizeof(piece), PATIENCE_MS, &got);
+			check(result == CR_RESULT_NET_ADDRESS_UNVERIFIED, "T11: then, the completion in, UNVERIFIED (%s)", cr_result_str(result));
+		}
+		crnet_http_transfer_destroy(transfer);
+		crnet_http_client_destroy(client);
+	}
+#elif defined(__APPLE__)
+	// The seams are Debug only: each named, never a pass.
+	static const char *const names[] = {"DROP_ALL", "NIL_ADDRESS_LAST", "PROXY_LAST", "CACHE_LAST", "MULTIPATH_LAST", "DROP_LAST_TRANSACTION", "REDIRECT_COUNT_PLUS_ONE",
+	                                    "DROP_ALL with HOLD_COMPLETION"};
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+		note("T11: %s: NOT RUN (NSURLSession's seam is Debug only)", names[i]);
+#elif defined(_WIN32) && _DEBUG
+	{
+		char url[512], to[256], encoded[300];
+		ap_url(to, sizeof(to), "http", "127.0.0.1", g_server.http_port, "/hello");
+		ap_encode(encoded, sizeof(encoded), to);
+		snprintf(url, sizeof(url), "http://127.0.0.1:%d/redirect-to?u=%s", g_server.http_port, encoded);
+		crnet_address_prefix      v6     = ap_prefix("::1", 128);
+		crnet_address_policy_desc allow  = ap_policy_prefixes(&v6, 1);
+		crnet_http_client         client = NULL;
+		if (expect(ap_client(&allow, &client), CR_SUCCESS, "T11: WinHTTP's skip")) {
+			crnet_winhttp___testing_skip_next_check(client);
+			struct ap_fetch f;
+			ap_get(client, url, true, NULL, &f);
+			g_ap_cases++;
+			check(f.result == CR_RESULT_NET_ADDRESS_UNVERIFIED && f.refusal.reason == CRNET_ADDRESS_REFUSAL_HOP_UNCHECKED, "T11: a hop sent unchecked: %s",
+			      cr_result_str(f.result));
+		}
+		crnet_http_client_destroy(client);
+	}
+#elif defined(_WIN32)
+	note("T11: WinHTTP's skip: NOT RUN (Debug only)");
+#elif _DEBUG
+	{
+		char url[256];
+		ap_url(url, sizeof(url), "http", "127.0.0.1", g_server.http_port, "/hello");
+		crnet_address_prefix      v6    = ap_prefix("::1", 128);
+		crnet_address_policy_desc allow = ap_policy_prefixes(&v6, 1);
+		for (int which = 0; which < 2; ++which) {
+			crnet_http_client client = NULL;
+			const char       *name   = which ? "T11: libcurl primary IP \"x\"" : "T11: libcurl purpose CURLSOCKTYPE_ACCEPT";
+			if (expect(ap_client(&allow, &client), CR_SUCCESS, name)) {
+				if (which)
+					crnet_curl___testing_primary_ip(client, "x");
+				else
+					crnet_curl___testing_opensocket_purpose(client, 1 /* CURLSOCKTYPE_ACCEPT */);
+				struct ap_fetch f;
+				ap_get(client, url, false, NULL, &f);
+				g_ap_cases++;
+				check(f.result == CR_RESULT_NET_ADDRESS_UNVERIFIED && f.refusal.reason == CRNET_ADDRESS_REFUSAL_NO_ADDRESS, "%s: %s", name, cr_result_str(f.result));
+			}
+			crnet_http_client_destroy(client);
+		}
+	}
+#else
+	note("T11: libcurl's opensocket purpose: NOT RUN (Debug only)");
+	note("T11: libcurl's primary IP: NOT RUN (Debug only)");
+#endif
+}
+
+/* T9: libcurl's choice among a name's addresses. */
+static void ap_curl_addresses(void) {
+#if !defined(__APPLE__) && !defined(_WIN32) && CRNET_EXT_TCP
+	crnet_address found[8];
+	uint32_t      count = 0;
+	bool          has4 = false, has6 = false;
+	if (!CR_FAILED(tcp_resolve("localhost", CRNET_ADDRESS_FAMILY_ANY, found, 8, &count)))
+		for (uint32_t i = 0; i < count; ++i) {
+			has4 = has4 || found[i].family == CRNET_ADDRESS_FAMILY_IPV4;
+			has6 = has6 || found[i].family == CRNET_ADDRESS_FAMILY_IPV6;
+		}
+	g_ap_cases++;
+	if (!check(has4 && has6, "T9: 'localhost' resolves to ::1 and 127.0.0.1 here"))
+		return;
+	char                      url[256];
+	crnet_address_prefix      v6     = ap_prefix("::1", 128);
+	crnet_address_policy_desc only6  = ap_policy_prefixes(&v6, 1);
+	struct ap_counts          before, after;
+	ap_url(url, sizeof(url), "http", "localhost", g_server.http_port, "/hello");
+	const bool counted = ap_counts_read(&before);
+	ap_ok_get(&only6, url, false, NULL, "127.0.0.1", g_server.http_port, "T9: {::1/128}, both listeners: the next address taken");
+	if (counted && ap_counts_read(&after))
+		check(after.accepts_v6 == before.accepts_v6, "T9: nothing accepted on ::1 (+%ld)", after.accepts_v6 - before.accepts_v6);
+	struct ap_responder r;
+	crnet_address       local;
+	crnet_address_from_string("::1", 0, 0, &local);
+	if (ap_responder_start(&r, local)) {
+		ap_url(url, sizeof(url), "http", "localhost", r.port, "/hello");
+		ap_refused_get(&only6, url, false, NULL, "::1", r.port, AP_V6, CRNET_ADDRESS_REFUSAL_PREFIX, CRNET_ADDRESS_CLASS_LOOPBACK,
+		               "T9: {::1/128} with the IPv4 port closed");
+		ap_responder_stop(&r);
+	}
+	crnet_address_policy_desc loopback = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+	ap_url(url, sizeof(url), "http", "localhost", g_server.http_port, "/hello");
+	ap_refused_get(&loopback, url, false, NULL, NULL, g_server.http_port, AP_EITHER, CRNET_ADDRESS_REFUSAL_CLASS, CRNET_ADDRESS_CLASS_LOOPBACK,
+	               "T9: {LOOPBACK}, localhost: nothing accepted on either");
+#else
+	note("T9: libcurl's case (a name's next address after a refused one); %s is this build's stack", AP_STACK);
+#endif
+}
+
+/* T12's own cases: TLS behind a refusal, THIS_MACHINE and ON_LINK. */
+static void ap_more(void) {
+	char url[256], what[160];
+	{
+		crnet_address_policy_desc loopback = ap_policy(CRNET_ADDRESS_CLASS_LOOPBACK, AP_EARLIEST);
+		crnet_http_client         client   = NULL;
+		ap_url(url, sizeof(url), "https", "127.0.0.1", g_server.https_port, "/hello");
+		if (expect(ap_client(&loopback, &client), CR_SUCCESS, "T12: https://127.0.0.1 with the localhost certificate under {LOOPBACK}")) {
+			struct ap_fetch f;
+			ap_get(client, url, false, NULL, &f);
+			g_ap_cases++;
+#if defined(__APPLE__)
+			note("T12: https://127.0.0.1 with the localhost certificate under {LOOPBACK}: NSURLSession gives %s (recorded)", cr_result_str(f.result));
+			check(f.result == CR_RESULT_NET_ADDRESS_REFUSED || f.result == CR_RESULT_NET_TLS_FAILED, "T12: NSURLSession: a refusal or its TLS failure (%s)",
+			      cr_result_str(f.result));
+#else
+			check(f.result == CR_RESULT_NET_ADDRESS_REFUSED, "T12: %s: ADDRESS_REFUSED, not TLS_FAILED (%s)", AP_STACK, cr_result_str(f.result));
+#endif
+		}
+		crnet_http_client_destroy(client);
+	}
+#if CRNET_EXT_TCP
+	// The machine's first address that isn't loopback.
+	crnet_interface_list list  = NULL;
+	crnet_address        first;
+	bool                 found = false;
+	crnet_error          error;
+	if (!CR_FAILED(crnet_interface_enumerate(g_instance, &list, &error))) {
+		uint32_t count = 0;
+		crnet_interface_list_get_count(list, &count);
+		for (uint32_t i = 0; i < count && !found; ++i) {
+			crnet_interface_properties properties = properties_struct();
+			if (CR_FAILED(crnet_interface_list_get_properties(list, i, &properties)) || (properties.flags & CRNET_INTERFACE_FLAG_LOOPBACK) ||
+			    !(properties.flags & CRNET_INTERFACE_FLAG_UP))
+				continue;
+			for (uint32_t k = 0; k < properties.address_count && !found; ++k) {
+				crnet_interface_address address = address_struct();
+				if (!CR_FAILED(crnet_interface_list_get_address(list, i, k, &address)) && address.address.family == CRNET_ADDRESS_FAMILY_IPV4) {
+					first = address.address;
+					found = true;
+				}
+			}
+		}
+	}
+	crnet_interface_list_destroy(list);
+	g_ap_cases++;
+	if (!found) {
+		note("T12: THIS_MACHINE and ON_LINK: NOT RUN, no IPv4 address but loopback's");
+		return;
+	}
+	struct ap_responder r;
+	if (!check(ap_responder_start(&r, first), "T12: a listener on the machine's first non-loopback address"))
+		return;
+	char text[CRNET_MAX_ADDRESS_STRING_LEN];
+	crnet_address_to_string(&first, text);
+	ap_url(url, sizeof(url), "http", text, r.port, "/hello");
+	const uint32_t classes[2] = {CRNET_ADDRESS_CLASS_THIS_MACHINE, CRNET_ADDRESS_CLASS_ON_LINK};
+	for (int i = 0; i < 2; ++i) {
+		crnet_address_policy_desc policy = ap_policy(classes[i], AP_EARLIEST);
+		crnet_http_client         client = NULL;
+		snprintf(what, sizeof(what), "T12: {%s} alone, the server on %s", i ? "ON_LINK" : "THIS_MACHINE", text);
+		if (expect(ap_client(&policy, &client), CR_SUCCESS, what)) {
+			struct ap_fetch f;
+			ap_get(client, url, false, NULL, &f);
+			g_ap_cases++;
+			check(f.result == CR_RESULT_NET_ADDRESS_REFUSED, "%s: %s", what, cr_result_str(f.result));
+			check(f.refusal_result == CR_SUCCESS && (f.refusal.classes & classes[i]) && ap_same_address(&f.refusal.address, text, r.port),
+			      "%s: the refusal's classes 0x%x name it", what, f.refusal.classes);
+		}
+		crnet_http_client_destroy(client);
+	}
+	ap_responder_stop(&r);
+#endif
+}
+
+static void test_address_policy(void) {
+	part("Address policy and peer address (" AP_STACK ")");
+	g_ap_cases       = 0;
+	const int failed = g_failed;
+	ap_off_by_default();
+	ap_desc_checks();
+	ap_loopback(NULL);
+	ap_hops(NULL);
+	ap_proxy();
+	ap_peer_timing();
+#if CRNET_EXT_WEBSOCKET
+	ap_websocket(NULL);
+#endif
+	ap_curl_addresses();
+	ap_seams();
+	ap_more();
+	// T12: T4, T5 and T8 again, through a wait set with CRNET_NO_WAIT only.
+	crnet_wait_set set = NULL;
+	if (expect(crnet_wait_set_create(g_instance, &set, NULL), CR_SUCCESS, "T12: a wait set")) {
+		ap_loopback(set);
+		ap_hops(set);
+#if CRNET_EXT_WEBSOCKET
+		ap_websocket(set);
+#endif
+	}
+	crnet_wait_set_destroy(set);
+	note("address_policy: %s, %d cases, %d failed checks", AP_STACK, g_ap_cases, g_failed - failed);
+	if (g_ap_cases == 0)
+		g_no_check_ran = true;
+}
+
 int main(int argc, char **argv) {
 	if (argc < 2) {
-		fprintf(stderr, "usage: crnet_test <info file> [instance|bases|records|tcp|wait|resolver|http|tls|proxy|websocket|resumable|interfaces|tcp_addresses|udp|discovery|internet]\n"
+		fprintf(stderr, "usage: crnet_test <info file> [instance|bases|records|tcp|wait|resolver|http|tls|proxy|websocket|resumable|address_policy|interfaces|tcp_addresses|udp|discovery|internet]\n"
 		                "       crnet_test - interfaces|tcp_addresses|udp|discovery\n");
 		return 2;
 	}
@@ -6153,6 +7716,28 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	const char *only = argc > 2 ? argv[2] : NULL;
+	// A part named that this build doesn't have runs nothing: 2, not a pass.
+	static const char *const parts[] = {"internet", "instance", "bases", "records", "http", "tls", "proxy", "resumable", "address_policy",
+#if CRNET_EXT_TCP
+	                                    "tcp", "wait", "resolver", "interfaces", "tcp_addresses",
+#endif
+#if CRNET_EXT_WEBSOCKET
+	                                    "websocket",
+#endif
+#if CRNET_EXT_UDP
+	                                    "udp",
+#endif
+#if CRNET_EXT_DISCOVERY
+	                                    "discovery",
+#endif
+	};
+	bool known = !only;
+	for (size_t i = 0; only && i < sizeof(parts) / sizeof(parts[0]); ++i)
+		known = known || strcmp(only, parts[i]) == 0;
+	if (!known) {
+		fprintf(stderr, "crnet_test: '%s' isn't a part of this build\n", only);
+		return 2;
+	}
 
 	g_system                         = cr_allocator_system();
 	const crnet_instance_desc desc = instance_desc(&g_system);
@@ -6183,6 +7768,7 @@ int main(int argc, char **argv) {
 	RUN("websocket", test_websocket);
 #endif
 	RUN("resumable", test_resumable);
+	RUN("address_policy", test_address_policy);
 #if CRNET_EXT_TCP
 	RUN("interfaces", test_interfaces);
 	RUN("tcp_addresses", test_tcp_addresses);
@@ -6196,5 +7782,8 @@ int main(int argc, char **argv) {
 
 	crnet_instance_destroy(g_instance);
 	printf("\n%d passed, %d failed\n", g_passed, g_failed);
-	return g_failed ? 1 : 0;
+	if (g_failed)
+		return 1;
+	// No check ran at all: not a pass.
+	return (g_passed == 0 || g_no_check_ran) ? 2 : 0;
 }

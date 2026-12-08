@@ -172,8 +172,8 @@ extern "C" {
  * @def CRNET_EXT_TCP
  * @brief 1 when this build has TCP sockets and listeners, the resolver that
  * finds addresses for them, the interface listing
- * (crnet_interface_enumerate()) and crnet_address, and a wait set's calls
- * for both; 0 when it has none of them.
+ * (crnet_interface_enumerate()), and a wait set's calls for them; 0 when it
+ * has none of them.
  */
 #if CARROTTUS_PLATFORM_WIN32 || CARROTTUS_PLATFORM_LINUX || (CARROTTUS_PLATFORM_APPLE && !CARROTTUS_PLATFORM_WATCHOS)
 #define CRNET_EXT_TCP 1
@@ -208,12 +208,6 @@ extern "C" {
 #define CRNET_EXT_UDP 0
 #endif
 
-/* crnet_address is declared under CRNET_EXT_TCP; UDP needs it wherever UDP
- * is. */
-#if CRNET_EXT_UDP && !CRNET_EXT_TCP
-#error "Carrottus Net: CRNET_EXT_UDP needs crnet_address, declared with CRNET_EXT_TCP."
-#endif
-
 /**
  * @def CRNET_EXT_DISCOVERY
  * @brief 1 when this build has service discovery (adverts, browsers,
@@ -229,11 +223,6 @@ extern "C" {
 #define CRNET_EXT_DISCOVERY 1
 #else
 #define CRNET_EXT_DISCOVERY 0
-#endif
-
-/* crnet_address is declared under CRNET_EXT_TCP. */
-#if CRNET_EXT_DISCOVERY && !CRNET_EXT_TCP
-#error "Carrottus Net: CRNET_EXT_DISCOVERY needs crnet_address, declared with CRNET_EXT_TCP."
 #endif
 
 /** @} */
@@ -662,13 +651,13 @@ void crnet_instance_destroy(crnet_instance instance);
  * This is how a call waiting with CRNET_WAIT_FOREVER is brought back.
  */
 
-#if CRNET_EXT_TCP
-
 /**
  * @defgroup crnet_addresses Addresses
  * @ingroup crnet
  * @brief An IP address and a port as a value: what TCP and UDP sockets, the
- * resolver, the interface listing and service discovery hand over and take.
+ * resolver, the interface listing, service discovery and the HTTP and
+ * WebSocket clients' peer addresses hand over and take. On watchOS since
+ * 0.7.0 (under CRNET_EXT_TCP before).
  *
  * Why a value and not text: a datagram's source is read on every receive
  * and compared with the peers the caller knows, and an IPv6 link-local
@@ -772,6 +761,8 @@ CR_RESULT crnet_address_to_string(
     char out_text[CRNET_MAX_ADDRESS_STRING_LEN]);
 
 /** @} */
+
+#if CRNET_EXT_TCP
 
 /**
  * @defgroup crnet_tcp TCP sockets
@@ -2930,6 +2921,10 @@ void crnet_service_resolver_destroy(crnet_service_resolver resolver);
  * used; over TLS the server's certificate has to be for that address, or
  * the crnet_tls_desc has to say how else the server is known.
  *
+ * A caller that must not reach some addresses through a name chains a
+ * crnet_address_policy_desc: the stack still looks the name up, and the
+ * address it connects to is checked.
+ *
  * @par Decoding and the stack's own headers
  * Two things are the stack's and can't be turned off evenly across
  * platforms, so they are the same everywhere instead: a compressed
@@ -2975,6 +2970,8 @@ void crnet_service_resolver_destroy(crnet_service_resolver resolver);
  * | CR_RESULT_NET_TLS_FAILED      | handshake or certificate check failed, the crnet_tls_desc's checks included   |
  * | CR_RESULT_NET_TIMED_OUT       | the caller's time limit ran out                                                 |
  * | CR_RESULT_NET_STACK_TIMED_OUT | the stack gave up waiting first (@ref crnet_time "Time limits")               |
+ * | CR_RESULT_NET_ADDRESS_REFUSED   | the object's address policy refused the address connected to |
+ * | CR_RESULT_NET_ADDRESS_UNVERIFIED | the stack didn't say the address, so the policy couldn't be held |
  *
  * or the part's own catch-all: CR_RESULT_NET_HTTP_FAILED for an HTTP
  * transfer's start and its wait for the response,
@@ -3002,6 +2999,315 @@ typedef struct crnet_header {
 	const char *name;  /**< The header's name, without the colon. */
 	const char *value; /**< The header's value. */
 } crnet_header;
+
+/**
+ * @defgroup crnet_address_policy Address policy
+ * @ingroup crnet
+ * @brief Which addresses an HTTP client's or a WebSocket's connections may
+ * not be to, checked against the address the stack connects to on every
+ * hop (crnet_address_policy_desc), and the address a transfer or a
+ * WebSocket connected to (crnet_http_transfer_get_peer_address(),
+ * crnet_websocket_get_peer_address()).
+ * @{
+ */
+
+/**
+ * @brief The classes of address a policy may refuse, one bit each,
+ * by the prefixes below and nothing else. Since 0.7.0.
+ *
+ * An address may be in none (global unicast) or in several (an embedded
+ * address's classes are added to its own). New classes are appended as new
+ * bits up to bit 30 (bit 31 is never a class), never renumbered; a bit
+ * this build doesn't know is
+ * CR_RESULT_DESC_INVALID_PARAMETERS where a policy is handed over. Every
+ * class is a range the public internet doesn't route to, or this machine
+ * and its links.
+ *
+ * An IPv4 address embedded in an IPv6 one is decoded and classed as that
+ * IPv4 address; these forms are classed by their inner addresses alone:
+ *
+ * | Form                     | Prefix                | IPv4 address at                                     | Source               |
+ * |--------------------------|-----------------------|-----------------------------------------------------|----------------------|
+ * | IPv4-mapped              | ::ffff:0:0/96         | bytes 12-15                                         | RFC 4291 2.5.5.2     |
+ * | IPv4-compatible          | ::/96 but ::/128, ::1/128 | bytes 12-15                                     | RFC 4291 2.5.5.1     |
+ * | IPv4-translated          | ::ffff:0:0:0/96       | bytes 12-15                                         | RFC 2765 2.1 (obsoleted by RFC 6145; decoded since a stack may still translate it) |
+ * | NAT64, well-known        | 64:ff9b::/96          | bytes 12-15                                         | RFC 6052 2.1         |
+ * | NAT64, local use         | 64:ff9b:1::/48        | each length of RFC 6052 2.2 that fits: /48 (bytes 6-7, 9-10), /56 (7, 9-11), /64 (9-12), /96 (12-15); every result classed | RFC 8215, RFC 6052 2.2 |
+ * | NAT64, the caller's      | a policy's nat64_prefixes (/32, /40, /48, /56, /64, /96) | RFC 6052 2.2's layout for the length | RFC 6052 2.2 |
+ * | 6to4                     | 2002::/16             | bytes 2-5                                           | RFC 3056 2           |
+ * | Teredo                   | 2001::/32             | the server, bytes 4-7, and the client, bytes 12-15 with every bit inverted; both classed | RFC 4380 4 |
+ * | ISATAP identifier        | any, bytes 8-11 00 00 5e fe or 02 00 5e fe | bytes 12-15 (added to the prefix's own) | RFC 5214 6.1 |
+ *
+ * Byte 8 of a NAT64 form below /96 is RFC 6052's "u" octet; it is ignored,
+ * each length decoded whatever it holds, since a translator need not check
+ * it.
+ */
+typedef enum CRNET_ADDRESS_CLASS {
+	/** 127.0.0.0/8 (RFC 1122 3.2.1.3), ::1/128 (RFC 4291 2.5.3); and
+	 * 0.0.0.0/32 and ::/128, which a connection on Linux and Apple takes to the
+	 * local machine (they are UNSPECIFIED as well). */
+	CRNET_ADDRESS_CLASS_LOOPBACK     = 0x001,
+	/** 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 (RFC 1918 3). IPv4 only. */
+	CRNET_ADDRESS_CLASS_PRIVATE      = 0x002,
+	/** 100.64.0.0/10, shared address space, a carrier's NAT (RFC 6598). */
+	CRNET_ADDRESS_CLASS_SHARED       = 0x004,
+	/** fc00::/7, unique local addresses (RFC 4193). */
+	CRNET_ADDRESS_CLASS_UNIQUE_LOCAL = 0x008,
+	/** 169.254.0.0/16 (RFC 3927), fe80::/10 (RFC 4291 2.5.6). */
+	CRNET_ADDRESS_CLASS_LINK_LOCAL   = 0x010,
+	/** fec0::/10, deprecated site-local (RFC 3879). */
+	CRNET_ADDRESS_CLASS_SITE_LOCAL   = 0x020,
+	/** 0.0.0.0/8, "this network" (RFC 1122 3.2.1.3, RFC 6890), all of it;
+	 * ::/128 (RFC 4291 2.5.2). 0.0.0.0/32 and ::/128 are LOOPBACK too. */
+	CRNET_ADDRESS_CLASS_UNSPECIFIED  = 0x040,
+	/** 224.0.0.0/4 (RFC 5771), ff00::/8 (RFC 4291 2.7). */
+	CRNET_ADDRESS_CLASS_MULTICAST    = 0x080,
+	/** 255.255.255.255/32, limited broadcast (RFC 919 7, RFC 8190). */
+	CRNET_ADDRESS_CLASS_BROADCAST    = 0x100,
+	/** 240.0.0.0/4 but 255.255.255.255 (RFC 1112 4, RFC 6890). */
+	CRNET_ADDRESS_CLASS_RESERVED     = 0x200,
+	/** Every other block RFC 6890's registries mark "Globally Reachable:
+	 * False": 192.0.0.0/24 (192.0.0.2 is a DS-Lite home gateway, RFC 6333),
+	 * 192.0.2.0/24, 198.18.0.0/15 (handed out locally by tunnelling
+	 * proxies), 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32, 3fff::/20,
+	 * 2001:2::/48, 2001:10::/28, 2001:20::/28, 100::/64, 3ffe::/16; and IPv6
+	 * outside 2000::/3 in no other class. The embedded forms above are
+	 * classed by their inner addresses alone. */
+	CRNET_ADDRESS_CLASS_NOT_GLOBAL   = 0x400,
+	/** An address one of this machine's interfaces holds at the moment of
+	 * the check, read from the system's interface table (getifaddrs,
+	 * GetAdaptersAddresses) at most once per connection. */
+	CRNET_ADDRESS_CLASS_THIS_MACHINE = 0x800,
+	/** Inside the prefix of an address an interface holds, where the system
+	 * gives its length, read as THIS_MACHINE is. Not a prefix off the link
+	 * (the rest of a delegated /56), nor the public address of a NAT in
+	 * front of the machine: no table holds those. */
+	CRNET_ADDRESS_CLASS_ON_LINK      = 0x1000,
+} CRNET_ADDRESS_CLASS;
+
+/** Every CRNET_ADDRESS_CLASS bit this header defines, for
+ * `refused`. It grows when a class is appended, in any minor, from 1.0 too
+ * (crcore.h, "Version": the one kind of macro allowed to). A caller
+ * compiled against an older header refuses only the classes it knew; a
+ * newer header than the library is refused at the create. Since 0.7.0. */
+#define CRNET_ADDRESS_CLASS_ALL 0x1FFFu
+
+/**
+ * @brief An IPv4 or IPv6 prefix: an address's first `length` bits.
+ * Since 0.7.0.
+ */
+/* Frozen: an array element of crnet_address_policy_desc. It never changes; a new need gets a new type. */
+typedef struct crnet_address_prefix {
+	/** CRNET_ADDRESS_FAMILY_IPV4 or CRNET_ADDRESS_FAMILY_IPV6. */
+	CRNET_ADDRESS_FAMILY family;
+	/** In network byte order, as crnet_address::bytes; the bits past
+	 * `length` are 0. */
+	uint8_t bytes[16];
+	/** 0 to 32 for IPv4, 0 to 128 for IPv6. */
+	uint8_t length;
+	/** Always 0. */
+	uint8_t reserved[3];
+} crnet_address_prefix;
+
+/**
+ * @brief The latest point at which a policy's check is accepted.
+ * See crnet_address_policy_desc. Since 0.7.0. The values are its order,
+ * earliest first: a new point is appended after BEFORE_END only.
+ */
+typedef enum CRNET_ADDRESS_CHECK {
+	/** Never valid: a desc left zeroed has not chosen, and is refused. */
+	CRNET_ADDRESS_CHECK_NONE           = 0,
+	/** No connection is opened to a refused address, on any hop. Which
+	 * points a build holds: crnet_instance_get_address_check(). */
+	CRNET_ADDRESS_CHECK_BEFORE_CONNECT = 1,
+	/** No byte of a request - its line, headers or body - reaches a refused
+	 * address, on any hop. A TCP connection to it, and over TLS a handshake
+	 * with its server name and any resumed session, may have been made; and
+	 * whether it answers on its port may show in the result and its time.
+	 * See crnet_instance_get_address_check(). */
+	CRNET_ADDRESS_CHECK_BEFORE_REQUEST = 2,
+	/** An HTTP transfer never ends in success when any of its hops'
+	 * connections was to a refused address, and a WebSocket connect never
+	 * succeeds. The request may have reached it, and the response's
+	 * status, headers and body bytes may have been handed over before the
+	 * call that would have reported the end returns
+	 * CR_RESULT_NET_ADDRESS_REFUSED instead: the caller acts on nothing of
+	 * the response until that call has returned success (holding every
+	 * piece until then, within the sizes it accepts), and a transfer
+	 * ended, aborted or destroyed before it has had no check. */
+	CRNET_ADDRESS_CHECK_BEFORE_END     = 3,
+} CRNET_ADDRESS_CHECK;
+
+/**
+ * @brief Which addresses an HTTP client's or a WebSocket's
+ * connections may not be to. Chained onto crnet_http_client_desc or
+ * crnet_websocket_connect_desc (`base.next`); left out, nothing is refused.
+ * Since 0.7.0.
+ *
+ * For a caller fetching URLs it didn't write: the stack looks a URL's
+ * name up itself, and a name can resolve to an address the caller doesn't
+ * want reached at the moment it is looked up, or a server redirect there.
+ * The check is made against the address the stack actually connects to, on
+ * every connection and every hop, so a second lookup can't answer
+ * differently from the one used. It refuses what it names, and no more: a
+ * caller keeping URLs off this machine and its networks refuses
+ * CRNET_ADDRESS_CLASS_ALL and names what it does allow in
+ * `allowed_prefixes`, never by leaving classes out. What no class can name
+ * (a network's global prefixes off the link, the public address of a NAT in
+ * front of the machine) goes in `refused_prefixes`.
+ *
+ * Where the stack's earliest check is BEFORE_END (NSURLSession), the policy
+ * keeps a response from being acted on, not a request from being sent: a
+ * hop to a local address may raise the system's local network prompt, and
+ * one the person denied is believed to fail as a connect failure (not
+ * confirmed). A caller that must not
+ * send there refuses numeric hosts itself and looks the name up first
+ * (crnet_resolver, where CRNET_EXT_TCP is 1), refusing the URL if any
+ * address would be refused; that narrows the window to a rebinding between
+ * the two lookups, which the policy catches at the end.
+ *
+ * Rules, on every stack:
+ * - `refused` has no bit that isn't a CRNET_ADDRESS_CLASS value, and it or
+ *   `refused_prefix_count` is above 0; otherwise
+ *   CR_RESULT_DESC_INVALID_PARAMETERS.
+ * - Each prefix in `refused_prefixes`, `allowed_prefixes` and
+ *   `nat64_prefixes` is a valid
+ *   crnet_address_prefix (family, a length the family takes, bits past it
+ *   and `reserved` 0); a NAT64 prefix is IPv6 of length 32, 40, 48, 56, 64
+ *   or 96; an array is NULL exactly when its count is 0; otherwise CR_RESULT_DESC_INVALID_PARAMETERS. The arrays are copied: they only
+ *   have to last until the call that takes the desc returns.
+ * - `latest_check` is a CRNET_ADDRESS_CHECK other than NONE; otherwise
+ *   CR_RESULT_DESC_INVALID_PARAMETERS. A stack that can't check by then
+ *   refuses the policy with CR_RESULT_NET_UNSUPPORTED where it is handed
+ *   over: WinHTTP BEFORE_CONNECT; NSURLSession BEFORE_CONNECT and
+ *   BEFORE_REQUEST; and WinHTTP any, where it won't keep the object's
+ *   connections to itself.
+ * - The desc it is chained onto has `proxy.mode` CRNET_PROXY_NONE;
+ *   otherwise CR_RESULT_DESC_INVALID_PARAMETERS. Through a proxy the stack
+ *   connects to the proxy, which looks the server up itself, and the
+ *   server's address is never seen.
+ * - Under a policy the object shares no connection with any other object
+ *   of the process.
+ * - An address is refused when any bit of `refused` is in its classes (the
+ *   inner address of a NAT64 prefix in `nat64_prefixes` included), or it is
+ *   inside a prefix in `refused_prefixes` (an IPv4 prefix also matching
+ *   IPv4 embedded in IPv6 as above); an address inside a prefix in
+ *   `allowed_prefixes` is never refused by `refused`'s classes, while
+ *   `refused_prefixes` still refuse it. A refusal is
+ *   CR_RESULT_NET_ADDRESS_REFUSED from the call that was waiting when the
+ *   stack connected or checked (as CR_RESULT_NET_TLS_FAILED is). Where the
+ *   stack saw a refused address before a connection failed, any failure on
+ *   it, TLS's included, is CR_RESULT_NET_ADDRESS_REFUSED; where it didn't,
+ *   the failure is its own. A transfer never succeeds over one.
+ * - A connection whose address the stack doesn't give, or gives through a
+ *   proxy the object didn't ask for (a system relay), is
+ *   CR_RESULT_NET_ADDRESS_UNVERIFIED: the policy can't be held for it.
+ * - Either leaves only destroy. A refusal is Carrottus Net's own doing and
+ *   records nothing (@ref crnet_error_detail "Error detail"); the result
+ *   says which rule, and the object's `_get_address_refusal` says why.
+ * - The policy holds for every transfer on the client: a redirect the
+ *   caller follows itself on the same client is checked, and a new client
+ *   for it takes the policy chained again. Under BEFORE_END a 3xx handed
+ *   over is a response like any other: its Location is acted on only after
+ *   recv has returned its end.
+ *
+ * A URL whose host is a numeric address is checked the same way, at the
+ * connection. Where the network allows no direct connection, a policy's
+ * transfers fail as connect failures or time-outs, which Carrottus Net
+ * can't tell from a server that doesn't answer.
+ *
+ * The caller's still: which schemes and hosts it fetches, whether and where
+ * it follows a redirect and what it sends on one, its deadlines, sizes and
+ * rate limits, and what it tells the person for each result. The policy
+ * refuses addresses at the connection and nothing else.
+ */
+typedef struct crnet_address_policy_desc {
+	/** `type` is CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC; `next` is NULL
+	 * (nothing is chained onto this struct yet). Set by the caller. See
+	 * CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** Prefixes a connection's address may not be inside: the machine's
+	 * own global addresses (as /32 and /128), its networks' global
+	 * prefixes, anything else the caller won't have reached. From a
+	 * crnet_interface_address (where CRNET_EXT_TCP is 1): its bytes with the bits past
+	 * `prefix_length` cleared (a snapshot; THIS_MACHINE and ON_LINK are
+	 * read at each check). */
+	const crnet_address_prefix *refused_prefixes;
+	/** Network-specific NAT64 prefixes (RFC 6052 2.2) whose embedded IPv4
+	 * address is decoded and classed, as the well-known one is: the
+	 * network's, found by looking up `ipv4only.arpa` (IPv6) through
+	 * crnet_resolver and locating 192.0.0.170 or .171 at each RFC 6052
+	 * length (RFC 7050 3); a snapshot. Until a caller has them, numeric
+	 * IPv4 hosts are its own to refuse before the fetch, and a name behind
+	 * such a prefix is reached unclassed. Where CRNET_EXT_TCP is 0 (watchOS)
+	 * there is no resolver to find them, and a policy there doesn't cover
+	 * such a network. */
+	const crnet_address_prefix *nat64_prefixes;
+	/** Prefixes `refused`'s classes never refuse: a local service the
+	 * person chose to reach. */
+	const crnet_address_prefix *allowed_prefixes;
+	/** The CRNET_ADDRESS_CLASS bits a connection's address may not have. */
+	uint32_t refused;
+	/** The latest point the check is accepted at. See CRNET_ADDRESS_CHECK. */
+	CRNET_ADDRESS_CHECK latest_check;
+	/** How many `refused_prefixes` holds. */
+	uint32_t refused_prefix_count;
+	/** How many `nat64_prefixes` holds. */
+	uint32_t nat64_prefix_count;
+	/** How many `allowed_prefixes` holds. */
+	uint32_t allowed_prefix_count;
+} crnet_address_policy_desc;
+
+/**
+ * @brief The earliest CRNET_ADDRESS_CHECK this build's HTTP client
+ * and WebSocket hold on this machine, CRNET_ADDRESS_CHECK_NONE where they
+ * hold no policy (and for the WebSocket where CRNET_EXT_WEBSOCKET is 0 or
+ * the stack has none, as libcurl before 8.11).
+ * Asks the stack where it must (WinHTTP: whether a session keeps its
+ * connections to itself); never blocks on the network. Since 0.7.0.
+ *
+ * @param[in]  instance      The instance.
+ * @param[out] out_http      Receives the HTTP client's.
+ * @param[out] out_websocket Receives the WebSocket's.
+ *
+ * @retval CR_SUCCESS Both were written.
+ * The failures, in the order they are checked; neither output is written
+ * on one:
+ * @retval CR_RESULT_NET_INVALID_INSTANCE `instance` is NULL.
+ * @retval CR_RESULT_NULL_OUTPUT_PARAMETER An output is NULL.
+ */
+CR_RESULT crnet_instance_get_address_check(
+    crnet_instance instance,
+    CRNET_ADDRESS_CHECK *out_http,
+    CRNET_ADDRESS_CHECK *out_websocket);
+
+/** @brief Why a policy refused, or couldn't hold. Since 0.7.0. */
+typedef enum CRNET_ADDRESS_REFUSAL {
+	CRNET_ADDRESS_REFUSAL_NONE                 = 0, /**< The object wasn't refused. */
+	CRNET_ADDRESS_REFUSAL_CLASS                = 1, /**< A class of `refused`. */
+	CRNET_ADDRESS_REFUSAL_PREFIX               = 2, /**< A prefix of `refused_prefixes`. */
+	CRNET_ADDRESS_REFUSAL_THROUGH_SYSTEM_PROXY = 3, /**< UNVERIFIED: a proxy or relay the object didn't ask for. */
+	CRNET_ADDRESS_REFUSAL_NO_ADDRESS           = 4, /**< UNVERIFIED: the stack gave no address, one that isn't one, or a multipath one. */
+	CRNET_ADDRESS_REFUSAL_FROM_CACHE           = 5, /**< UNVERIFIED: a hop answered from a cache. */
+	CRNET_ADDRESS_REFUSAL_HOP_UNCHECKED        = 6, /**< UNVERIFIED: a hop the stack reported no connection for. */
+} CRNET_ADDRESS_REFUSAL;
+
+/** @brief What a policy found. Since 0.7.0. */
+typedef struct crnet_address_refusal {
+	/** `type` is CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL, set by the caller;
+	 * `next` is NULL. See CR_STRUCT_BASE_OUT. */
+	CR_STRUCT_BASE_OUT base;
+	/** Why. */
+	CRNET_ADDRESS_REFUSAL reason;
+	/** Every CRNET_ADDRESS_CLASS bit the address has, 0 without one. */
+	uint32_t classes;
+	/** The matching index of `refused_prefixes`, or UINT32_MAX. */
+	uint32_t prefix_index;
+	/** The address, where the stack gave one; else family ANY, zeroed. */
+	crnet_address address;
+} crnet_address_refusal;
+
+/** @} */
 
 /**
  * @defgroup crnet_tls TLS
@@ -3274,8 +3580,9 @@ typedef struct crnet_proxy_desc {
  * the request is under way, and the next call in this order - send, or
  * receive_response - carries it on before its own part.
  *
- * A call made out of that order (other than abort, get_error and destroy)
- * returns CR_RESULT_NET_INVALID_HTTP_TRANSFER. A transfer is good for
+ * A call made out of that order (other than abort, get_error,
+ * get_peer_address, get_address_refusal and destroy) returns
+ * CR_RESULT_NET_INVALID_HTTP_TRANSFER. A transfer is good for
  * one request: after any call on it fails, other than with
  * CR_RESULT_NET_TIMED_OUT, only destroy is left.
  *
@@ -3304,9 +3611,8 @@ typedef struct crnet_http_client_t *crnet_http_client;
 
 /** @brief What every connection of an HTTP client is made with. */
 typedef struct crnet_http_client_desc {
-	/** `type` is CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC; `next` is NULL (nothing is
-	 * chained onto this struct yet). Set by the caller. See
-	 * CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC; `next` is NULL or a
+	 * crnet_address_policy_desc. Set by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/** For every https:// connection the client makes, a redirect's
 	 * included. See @ref crnet_tls "TLS". */
@@ -3324,21 +3630,29 @@ typedef struct crnet_http_client_desc {
  * Opens no connection by itself; the first transfer does.
  *
  * @param[in]  instance   The instance the client is made with.
- * @param[in]  desc       The TLS and proxy descs. It and everything it points
- *                        at only have to last until this returns.
+ * @param[in]  desc       The TLS and proxy descs, and an address policy
+ *                        chained on. It and everything it points at only
+ *                        have to last until this returns.
  * @param[out] out_client Receives the new client.
  *
  * @retval CR_SUCCESS The client was made.
+ * The failures, in the order they are checked:
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_client` is NULL.
  * @retval CR_RESULT_NET_INVALID_INSTANCE `instance` is NULL.
  * @retval CR_RESULT_NULL_DESC `desc` is NULL.
  * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
  *         CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC.
- * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct chained on whose type
+ *         isn't CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC, a zero type included.
+ * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN Two policies chained on.
  * @retval CR_RESULT_DESC_INVALID_PARAMETERS `desc->tls` or `desc->proxy`
- *         contradicts itself, or a root isn't a certificate.
+ *         contradicts itself, or a root isn't a certificate; then the
+ *         policy breaks one of its rules (crnet_address_policy_desc), its
+ *         proxy rule last.
  * @retval CR_RESULT_OUT_OF_MEMORY The client could not be allocated.
- * @retval CR_RESULT_NET_UNSUPPORTED libcurl: its TLS library can't do
+ * @retval CR_RESULT_NET_UNSUPPORTED The stack can't check the policy by its
+ *         `latest_check` (crnet_instance_get_address_check()); then, on
+ *         libcurl, its TLS library can't do
  *         what `desc->tls` asks; or the libcurl found at run time looks host
  *         names up synchronously (no CURL_VERSION_ASYNCHDNS), so a call with
  *         CRNET_NO_WAIT could block in the lookup. Nothing is recorded.
@@ -3435,7 +3749,10 @@ typedef struct crnet_http_transfer_desc {
 	 * body that was passed through is no longer here to send: true is
 	 * refused unless `body` is CRNET_HTTP_BODY_NONE, and a caller with a
 	 * body - an empty one included - follows the redirect itself, with a
-	 * new transfer. */
+	 * new transfer.
+	 *
+	 * A redirect is followed to http:// and https:// only; one to another
+	 * scheme is CR_RESULT_NET_UNSUPPORTED on every stack. */
 	bool follow_redirects;
 	/** The longest crnet_http_transfer_start() may take. See
 	 * @ref crnet_time "Time limits". */
@@ -3520,6 +3837,12 @@ CR_RESULT crnet_http_transfer_create(
  * @return Otherwise one of the network failures under
  *         @ref crnet_stack "HTTP and WebSocket", or
  *         CR_RESULT_NET_HTTP_FAILED.
+ * @retval CR_RESULT_NET_ADDRESS_REFUSED, CR_RESULT_NET_ADDRESS_UNVERIFIED
+ *         The client's policy refused the address of a connection the
+ *         stack made for this transfer, on any hop, or the stack didn't
+ *         say it. Under BEFORE_END, recv returns it in place of the
+ *         body's end (and receive_response may return it first, where the
+ *         stack had ended the transfer by then). Only destroy is left.
  */
 CR_RESULT crnet_http_transfer_start(
     crnet_http_transfer transfer,
@@ -3581,6 +3904,12 @@ CR_RESULT crnet_http_transfer_start(
  * @return Otherwise CR_RESULT_NET_SEND_FAILED, CR_RESULT_NET_HTTP_FAILED
  *         or one of the network failures under
  *         @ref crnet_stack "HTTP and WebSocket".
+ * @retval CR_RESULT_NET_ADDRESS_REFUSED, CR_RESULT_NET_ADDRESS_UNVERIFIED
+ *         The client's policy refused the address of a connection the
+ *         stack made for this transfer, on any hop, or the stack didn't
+ *         say it. Under BEFORE_END, recv returns it in place of the
+ *         body's end (and receive_response may return it first, where the
+ *         stack had ended the transfer by then). Only destroy is left.
  */
 CR_RESULT crnet_http_transfer_send(
     crnet_http_transfer transfer,
@@ -3619,6 +3948,12 @@ CR_RESULT crnet_http_transfer_send(
  * @return Otherwise CR_RESULT_NET_HTTP_FAILED or one of the network
  *         failures under @ref crnet_stack "HTTP and WebSocket"; there
  *         will be no response.
+ * @retval CR_RESULT_NET_ADDRESS_REFUSED, CR_RESULT_NET_ADDRESS_UNVERIFIED
+ *         The client's policy refused the address of a connection the
+ *         stack made for this transfer, on any hop, or the stack didn't
+ *         say it. Under BEFORE_END, recv returns it in place of the
+ *         body's end (and receive_response may return it first, where the
+ *         stack had ended the transfer by then). Only destroy is left.
  */
 CR_RESULT crnet_http_transfer_receive_response(
     crnet_http_transfer transfer,
@@ -3756,6 +4091,12 @@ CR_RESULT crnet_http_transfer_get_header_at(
  *         is as it was.
  * @return Otherwise CR_RESULT_NET_RECV_FAILED or one of the network
  *         failures under @ref crnet_stack "HTTP and WebSocket".
+ * @retval CR_RESULT_NET_ADDRESS_REFUSED, CR_RESULT_NET_ADDRESS_UNVERIFIED
+ *         The client's policy refused the address of a connection the
+ *         stack made for this transfer, on any hop, or the stack didn't
+ *         say it. Under BEFORE_END, recv returns it in place of the
+ *         body's end (and receive_response may return it first, where the
+ *         stack had ended the transfer by then). Only destroy is left.
  */
 CR_RESULT crnet_http_transfer_recv(
     crnet_http_transfer transfer,
@@ -3763,6 +4104,72 @@ CR_RESULT crnet_http_transfer_recv(
     uint64_t size,
     uint32_t timeout_ms,
     uint64_t *out_received);
+
+/**
+ * @brief Reads the address and port the transfer's most recent
+ * connection was to: the server's, the last hop's after a redirect. Since
+ * 0.7.0.
+ *
+ * For a log, and for a check after the fact. An after-the-fact check can't
+ * unsend a request: by the time the address can be read, the request may
+ * have reached it. A caller that needs the address refused before that
+ * chains a crnet_address_policy_desc onto the client instead.
+ *
+ * The far end of the stack's connection, its port in `port`, and for an
+ * IPv6 link-local address its interface in `scope_id` where the stack
+ * gives it (0 where it doesn't). Through a proxy it is the proxy's. After
+ * CR_RESULT_NET_ADDRESS_REFUSED it is the refused address; after
+ * CR_RESULT_NET_ADDRESS_UNVERIFIED the hop's where the stack gave one (a
+ * relay's), else NOT_AVAILABLE. Which hop isn't said: a caller that logs
+ * every hop follows redirects itself.
+ *
+ * It can be read at the latest once recv has returned the body's end, or a
+ * call has failed after a connection was made; a stack may give it earlier.
+ * Until then, and when no connection was made,
+ * CR_RESULT_NET_ADDRESS_NOT_AVAILABLE.
+ *
+ * May be called at any point of the transfer's order of use, after a
+ * failure too, under the same calling rule as its other calls.
+ *
+ * @param[in]  transfer    The transfer.
+ * @param[out] out_address Receives the address and port. Zeroed on every
+ *                         failure after its own check.
+ *
+ * @retval CR_SUCCESS `out_address` was written.
+ * The failures, in the order they are checked:
+ * @retval CR_RESULT_NET_INVALID_HTTP_TRANSFER `transfer` is NULL.
+ * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_address` is NULL.
+ * @retval CR_RESULT_NET_ADDRESS_NOT_AVAILABLE The stack hasn't said yet, or
+ *         no connection was made.
+ */
+CR_RESULT crnet_http_transfer_get_peer_address(
+    crnet_http_transfer transfer,
+    crnet_address *out_address);
+
+/**
+ * @brief Reads why the client's policy failed the transfer, for
+ * what the caller tells the person. Since 0.7.0.
+ *
+ * @param[in]  transfer    The transfer.
+ * @param[out] out_refusal Receives it. Its fields after `base` zeroed on
+ *                         every failure after the struct checks.
+ *
+ * @retval CR_SUCCESS `out_refusal` was written.
+ * The failures, in the order they are checked:
+ * @retval CR_RESULT_NET_INVALID_HTTP_TRANSFER `transfer` is NULL.
+ * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_refusal` is NULL.
+ * @retval CR_RESULT_STRUCT_WRONG_TYPE `out_refusal->base.type` is not
+ *         CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `out_refusal->base.next` is not
+ *         NULL.
+ * @retval CR_RESULT_NET_ADDRESS_NOT_AVAILABLE The transfer hasn't failed
+ *         with CR_RESULT_NET_ADDRESS_REFUSED or _UNVERIFIED.
+ */
+CR_RESULT crnet_http_transfer_get_address_refusal(
+    crnet_http_transfer transfer,
+    crnet_address_refusal *out_refusal);
+
+
 
 /**
  * @brief Ends a wait on the transfer, and every call after it.
@@ -3829,7 +4236,8 @@ void crnet_http_transfer_destroy(crnet_http_transfer transfer);
  *
  * Calls made on a socket that isn't connected (before connect has
  * succeeded, while it is under way, or after it failed), other than abort,
- * destroy, get_error and crnet_websocket_connect_continue(), return
+ * destroy, get_error, get_peer_address, get_address_refusal and
+ * crnet_websocket_connect_continue(), return
  * CR_RESULT_NET_INVALID_WEBSOCKET.
  *
  * crnet_websocket_close() is not the counterpart of destroy: it is the
@@ -3865,9 +4273,8 @@ typedef enum CRNET_WEBSOCKET_MESSAGE {
 
 /** @brief Where crnet_websocket_connect() connects to, and how. */
 typedef struct crnet_websocket_connect_desc {
-	/** `type` is CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC; `next` is NULL (nothing is
-	 * chained onto this struct yet). Set by the caller. See
-	 * CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC; `next` is NULL or
+	 * a crnet_address_policy_desc. Set by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	const char *url; /**< Absolute, already percent-encoded. */
 	/** Sent with the opening request - Authorization, Sec-WebSocket-Protocol
@@ -3897,9 +4304,14 @@ typedef struct crnet_websocket_connect_desc {
 	 * true lets the stack follow it under its own rules (how many hops,
 	 * which headers carry over, whether it will go from wss:// to ws://),
 	 * as crnet_http_transfer_desc::follow_redirects does. The socket is
-	 * then connected to wherever that led, and Carrottus Net doesn't say where:
+	 * then connected to wherever that led (crnet_websocket_get_peer_address()
+	 * says where once connect has succeeded):
 	 * the headers above, credentials among them, may have gone to a host
 	 * the caller never named, and `tls` and `proxy` apply to every hop.
+	 *
+	 * A redirect is followed to ws:// and wss:// only, where the stack
+	 * follows one; one to another scheme is CR_RESULT_NET_UNSUPPORTED on
+	 * every stack.
 	 *
 	 * Known problem: libcurl refuses any answer to the opening request
 	 * other than 101 before its redirect handling is reached, and keeps no
@@ -3975,11 +4387,14 @@ CR_RESULT crnet_websocket_create(
  * @retval CR_RESULT_NULL_DESC `desc` is NULL.
  * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
  *         CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC.
- * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct chained on whose type
+ *         isn't CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC, a zero type included.
+ * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN Two policies chained on.
  * @retval CR_RESULT_DESC_INVALID_PARAMETERS `desc->url` is NULL,
  *         `desc->max_message_size` is 0, `desc->headers` is NULL with a
  *         `header_count` above 0, a header is one the caller may not set,
- *         or `desc->tls` or `desc->proxy` contradicts itself.
+ *         or `desc->tls` or `desc->proxy` contradicts itself; then the
+ *         chained policy breaks one of its rules, its proxy rule last.
  * @retval CR_RESULT_NET_INVALID_URL `desc->url` is not a URL, or not
  *         ws:// or wss://.
  * @retval CR_RESULT_NET_ABORTED crnet_websocket_abort() was called.
@@ -3987,9 +4402,14 @@ CR_RESULT crnet_websocket_create(
  *         Carry it on with crnet_websocket_connect_continue().
  * @retval CR_RESULT_NET_WS_UPGRADE_REFUSED The server answered, but not
  *         with 101; `out_http_status` has what it answered.
- * @retval CR_RESULT_NET_UNSUPPORTED libcurl: its TLS library can't do
- *         what `desc->tls` asks. Found here, before the opening is begun,
- *         so never from crnet_websocket_connect_continue().
+ * @retval CR_RESULT_NET_UNSUPPORTED The stack can't check the chained
+ *         policy by its `latest_check`; then, libcurl: its TLS library can't
+ *         do what `desc->tls` asks. Found here, before the opening is
+ *         begun, so never from crnet_websocket_connect_continue().
+ * @retval CR_RESULT_NET_ADDRESS_REFUSED, CR_RESULT_NET_ADDRESS_UNVERIFIED
+ *         A connection the stack made for the opening, on any hop, was to
+ *         a refused address, or to one it didn't say. `out_http_status`
+ *         is 0.
  * @retval CR_RESULT_OUT_OF_MEMORY An allocation failed.
  * @return Otherwise one of the network failures under
  *         @ref crnet_stack "HTTP and WebSocket".
@@ -4034,6 +4454,10 @@ CR_RESULT crnet_websocket_connect(
  *         this may be called again.
  * @retval CR_RESULT_NET_WS_UPGRADE_REFUSED The server answered, but not
  *         with 101. Only destroy is left.
+ * @retval CR_RESULT_NET_ADDRESS_REFUSED, CR_RESULT_NET_ADDRESS_UNVERIFIED
+ *         A connection the stack made for the opening, on any hop, was to
+ *         a refused address, or to one it didn't say. `out_http_status`
+ *         is 0. Only destroy is left.
  * @retval CR_RESULT_OUT_OF_MEMORY An allocation failed. Only destroy is
  *         left.
  * @return Otherwise one of the network failures under
@@ -4359,6 +4783,51 @@ void crnet_websocket_get_error(
 void crnet_websocket_destroy(crnet_websocket socket);
 
 /** @} */
+
+/**
+ * @brief Reads the address and port the WebSocket's connection is,
+ * or was, to: the last hop's after a followed redirect. Since 0.7.0.
+ *
+ * As crnet_http_transfer_get_peer_address(), readable at the latest once
+ * connect has succeeded, or failed after a connection was made.
+ *
+ * @param[in]  socket      The socket.
+ * @param[out] out_address Receives the address and port. Zeroed on every
+ *                         failure after its own check.
+ *
+ * @retval CR_SUCCESS `out_address` was written.
+ * The failures, in the order they are checked:
+ * @retval CR_RESULT_NET_INVALID_WEBSOCKET `socket` is NULL.
+ * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_address` is NULL.
+ * @retval CR_RESULT_NET_ADDRESS_NOT_AVAILABLE The stack hasn't said yet, or
+ *         no connection was made.
+ */
+CR_RESULT crnet_websocket_get_peer_address(
+    crnet_websocket socket,
+    crnet_address *out_address);
+
+/**
+ * @brief Reads why the policy failed the opening, for what the
+ * caller tells the person. Since 0.7.0.
+ *
+ * @param[in]  socket      The socket.
+ * @param[out] out_refusal As crnet_http_transfer_get_address_refusal()'s.
+ *
+ * @retval CR_SUCCESS `out_refusal` was written.
+ * The failures, in the order they are checked:
+ * @retval CR_RESULT_NET_INVALID_WEBSOCKET `socket` is NULL.
+ * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_refusal` is NULL.
+ * @retval CR_RESULT_STRUCT_WRONG_TYPE `out_refusal->base.type` is not
+ *         CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `out_refusal->base.next` is not
+ *         NULL.
+ * @retval CR_RESULT_NET_ADDRESS_NOT_AVAILABLE The opening hasn't failed with
+ *         CR_RESULT_NET_ADDRESS_REFUSED or _UNVERIFIED.
+ */
+CR_RESULT crnet_websocket_get_address_refusal(
+    crnet_websocket socket,
+    crnet_address_refusal *out_refusal);
+
 
 #endif // CRNET_EXT_WEBSOCKET
 

@@ -36,9 +36,12 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "../../crnetshared.h"
+#include "../../crnetaddressclass.h"
 #include "crnet.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <net/if.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -229,6 +232,211 @@ static CR_RESULT crnet_apple_request(
 	}
 	*out_request = request;
 	return CR_SUCCESS;
+}
+
+// --------------------------------------------------------------------------
+// The address policy (card S101): what a task's metrics say
+// --------------------------------------------------------------------------
+
+/* No delegate call names the address before a request is sent. A task's
+ * metrics do, one transaction per request: for a data task before
+ * didCompleteWithError, for a WebSocket task before didOpenWithProtocol
+ * (both seen on macOS 27; W2, W3). So NSURLSession's earliest check is
+ * BEFORE_END: a transfer's end, and a WebSocket connect's success, are
+ * judged on the metrics. */
+
+#define CRNET_APPLE_HOP_CAPACITY 32
+
+struct crnet_apple_hop {
+	bool          has_address;
+	crnet_address address;
+	bool          proxy;     // isProxyConnection: the address is the relay's
+	bool          cache;     // resourceFetchType isn't NetworkLoad
+	bool          multipath; // isMultipath: the address is the first subflow's
+};
+
+struct crnet_apple_metrics {
+	bool                   in; // didFinishCollectingMetrics has come
+	uint32_t               count;
+	bool                   overflow;
+	NSInteger              redirect_count;
+	struct crnet_apple_hop hops[CRNET_APPLE_HOP_CAPACITY];
+};
+
+/* The Debug seam's edits (crnet_urlsession___testing_edit_metrics), applied
+ * to the parsed records: a test can't make the system relay, cache or drop
+ * a transaction on demand. The test declares the same values. */
+#define CRNET_APPLE_EDIT_DROP_ALL                1u
+#define CRNET_APPLE_EDIT_NIL_ADDRESS_LAST        2u
+#define CRNET_APPLE_EDIT_PROXY_LAST              4u
+#define CRNET_APPLE_EDIT_CACHE_LAST              8u
+#define CRNET_APPLE_EDIT_MULTIPATH_LAST          16u
+#define CRNET_APPLE_EDIT_DROP_LAST_TRANSACTION   32u
+#define CRNET_APPLE_EDIT_REDIRECT_COUNT_PLUS_ONE 64u
+#define CRNET_APPLE_EDIT_HOLD_COMPLETION         128u
+
+/* A transaction's remoteAddress ("127.0.0.1", "::1", "fe80::1%lo0") and
+ * remotePort as a crnet_address: inet_pton after any "%zone" is cut, the
+ * zone an interface's name (if_nametoindex) or its number. False for nil
+ * or anything that doesn't parse. */
+static bool crnet_apple_parse_address(NSString *text, NSNumber *port, crnet_address *out) {
+	memset(out, 0, sizeof(*out));
+	const char *utf8 = text.UTF8String;
+	if (!utf8 || !port)
+		return false;
+	char        host[128];
+	const char *zone   = strchr(utf8, '%');
+	size_t      length = zone ? (size_t)(zone - utf8) : strlen(utf8);
+	if (length == 0 || length >= sizeof(host))
+		return false;
+	memcpy(host, utf8, length);
+	host[length] = '\0';
+	if (inet_pton(AF_INET, host, out->bytes) == 1) {
+		if (zone)
+			return false;
+		out->family = CRNET_ADDRESS_FAMILY_IPV4;
+	} else if (inet_pton(AF_INET6, host, out->bytes) == 1) {
+		out->family = CRNET_ADDRESS_FAMILY_IPV6;
+		if (zone && zone[1]) {
+			unsigned index = if_nametoindex(zone + 1);
+			if (index == 0) {
+				char         *end    = NULL;
+				unsigned long number = strtoul(zone + 1, &end, 10);
+				if (!end || *end != '\0' || number == 0 || number > UINT32_MAX)
+					return false;
+				index = (unsigned)number;
+			}
+			out->scope_id = index;
+		}
+	} else {
+		return false;
+	}
+	const NSInteger number = port.integerValue;
+	if (number < 0 || number > 65535)
+		return false;
+	out->port = (uint16_t)number;
+	return true;
+}
+
+/* Every transaction of `metrics` read into `out`, `edits` applied. */
+static void crnet_apple_metrics_read(NSURLSessionTaskMetrics *metrics, uint32_t edits, struct crnet_apple_metrics *out) {
+	memset(out, 0, sizeof(*out));
+	for (NSURLSessionTaskTransactionMetrics *transaction in metrics.transactionMetrics) {
+		if (out->count == CRNET_APPLE_HOP_CAPACITY) {
+			out->overflow = true;
+			break;
+		}
+		struct crnet_apple_hop *hop = &out->hops[out->count++];
+		hop->has_address            = crnet_apple_parse_address(transaction.remoteAddress, transaction.remotePort, &hop->address);
+		hop->proxy                  = transaction.proxyConnection ? true : false;
+		hop->cache                  = transaction.resourceFetchType != NSURLSessionTaskMetricsResourceFetchTypeNetworkLoad;
+		hop->multipath              = transaction.multipath ? true : false;
+	}
+	out->redirect_count = (NSInteger)metrics.redirectCount;
+	if (out->count > 0) {
+		struct crnet_apple_hop *last = &out->hops[out->count - 1];
+		if (edits & CRNET_APPLE_EDIT_NIL_ADDRESS_LAST)
+			last->has_address = false;
+		if (edits & CRNET_APPLE_EDIT_PROXY_LAST)
+			last->proxy = true;
+		if (edits & CRNET_APPLE_EDIT_CACHE_LAST)
+			last->cache = true;
+		if (edits & CRNET_APPLE_EDIT_MULTIPATH_LAST)
+			last->multipath = true;
+		if (edits & CRNET_APPLE_EDIT_DROP_LAST_TRANSACTION)
+			out->count--;
+	}
+	if (edits & CRNET_APPLE_EDIT_REDIRECT_COUNT_PLUS_ONE)
+		out->redirect_count++;
+	out->in = (edits & CRNET_APPLE_EDIT_DROP_ALL) == 0;
+}
+
+/* The record's peer: the most recent transaction that has an address. */
+static void crnet_apple_metrics_peer(const struct crnet_apple_metrics *metrics, struct crnet_peer_record *record) {
+	if (!metrics->in)
+		return;
+	for (uint32_t i = metrics->count; i > 0; --i) {
+		if (metrics->hops[i - 1].has_address) {
+			record->peer_known = true;
+			record->peer       = metrics->hops[i - 1].address;
+			return;
+		}
+	}
+}
+
+/* Whether a transaction's address is refused: the record failed with it.
+ * A task that failed keeps its own failure unless this is so. */
+static bool crnet_apple_refused_hop(const struct crnet_address_policy *policy, const struct crnet_apple_metrics *metrics, struct crnet_peer_record *record) {
+	if (!policy || !metrics->in)
+		return false;
+	for (uint32_t i = 0; i < metrics->count; ++i) {
+		struct crnet_address_verdict verdict;
+		if (metrics->hops[i].has_address && crnet_address_policy_judge(policy, &metrics->hops[i].address, &verdict)) {
+			crnet_peer_record_fail(record, &verdict, &metrics->hops[i].address);
+			return true;
+		}
+	}
+	return false;
+}
+
+static void crnet_apple_unverified(struct crnet_peer_record *record, CRNET_ADDRESS_REFUSAL reason, const struct crnet_apple_hop *hop) {
+	struct crnet_address_verdict verdict;
+	verdict.reason       = reason;
+	verdict.prefix_index = UINT32_MAX;
+	verdict.classes      = 0;
+	crnet_peer_record_fail(record, &verdict, hop && hop->has_address ? &hop->address : NULL);
+}
+
+/* The policy's verdict on a task that ended well (crnet.h,
+ * crnet_address_policy_desc; the draft's "Each stack", NSURLSession):
+ * REFUSED for any transaction's refused address; then UNVERIFIED for
+ * metrics that didn't come, a transaction through a proxy, from a cache,
+ * without an address or multipath, fewer network transactions than the
+ * hops this backend let through, or a redirect count that differs; else
+ * CR_SUCCESS. The record says why. */
+static CR_RESULT crnet_apple_judge(const struct crnet_address_policy *policy, const struct crnet_apple_metrics *metrics, uint32_t redirects,
+                                    struct crnet_peer_record *record) {
+	if (!policy)
+		return CR_SUCCESS;
+	if (crnet_apple_refused_hop(policy, metrics, record))
+		return CR_RESULT_NET_ADDRESS_REFUSED;
+	if (!metrics->in || metrics->overflow) {
+		crnet_apple_unverified(record, CRNET_ADDRESS_REFUSAL_HOP_UNCHECKED, NULL);
+		return CR_RESULT_NET_ADDRESS_UNVERIFIED;
+	}
+	uint32_t network = 0;
+	for (uint32_t i = 0; i < metrics->count; ++i) {
+		const struct crnet_apple_hop *hop = &metrics->hops[i];
+		if (hop->proxy) {
+			crnet_apple_unverified(record, CRNET_ADDRESS_REFUSAL_THROUGH_SYSTEM_PROXY, hop);
+			return CR_RESULT_NET_ADDRESS_UNVERIFIED;
+		}
+		if (hop->cache) {
+			crnet_apple_unverified(record, CRNET_ADDRESS_REFUSAL_FROM_CACHE, hop);
+			return CR_RESULT_NET_ADDRESS_UNVERIFIED;
+		}
+		if (!hop->has_address || hop->multipath) {
+			crnet_apple_unverified(record, CRNET_ADDRESS_REFUSAL_NO_ADDRESS, hop);
+			return CR_RESULT_NET_ADDRESS_UNVERIFIED;
+		}
+		network++;
+	}
+	if (network < 1 + redirects || metrics->redirect_count != (NSInteger)redirects) {
+		crnet_apple_unverified(record, CRNET_ADDRESS_REFUSAL_HOP_UNCHECKED, NULL);
+		// The last hop's address stays the peer where the stack gave one.
+		crnet_apple_metrics_peer(metrics, record);
+		return CR_RESULT_NET_ADDRESS_UNVERIFIED;
+	}
+	return CR_SUCCESS;
+}
+
+/* A redirect's new request is followed only to these schemes (crnet.h,
+ * follow_redirects): http(s), and for a WebSocket ws(s) as well. */
+static BOOL crnet_apple_redirect_allowed(NSURL *url, BOOL websocket) {
+	NSString *scheme = url.scheme.lowercaseString;
+	if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])
+		return YES;
+	return websocket && ([scheme isEqualToString:@"ws"] || [scheme isEqualToString:@"wss"]);
 }
 
 // --------------------------------------------------------------------------
@@ -451,6 +659,17 @@ static BOOL crnet_apple_answer_challenge(
 	// The wait set the transfer is in, or NULL. Told, with the condition
 	// held, whenever what a call on the transfer would find has changed.
 	struct crnet_wait_set_t *wait_set;
+
+	// The address policy (card S101): the client's, which outlives the
+	// transfer, or NULL. Under one the body's end is judged on the
+	// metrics; without one they are only recorded, for the peer address.
+	const struct crnet_address_policy *policy;
+	uint32_t                           edits; // the Debug seam's, at start
+	BOOL                               hold_completion;
+	struct crnet_apple_metrics         metrics;
+	uint32_t                           redirects; // let through
+	BOOL                               redirect_refused;
+	struct crnet_peer_record           record;
 }
 @end
 
@@ -550,9 +769,40 @@ static BOOL crnet_apple_answer_challenge(
     willPerformHTTPRedirection:(NSHTTPURLResponse *)redirection
                     newRequest:(NSURLRequest *)request
              completionHandler:(void (^)(NSURLRequest *))completionHandler {
-	// nil ends the task with the 3xx itself as its response.
+	// nil ends the task with the 3xx itself as its response. A redirect to
+	// a scheme other than http(s) is not followed: the task is cancelled and
+	// its end is CR_RESULT_NET_UNSUPPORTED.
 	CrNetTransferState *state = [self stateForTask:task];
-	completionHandler((state && state->follow_redirects) ? request : nil);
+	if (!state || !state->follow_redirects) {
+		completionHandler(nil);
+		return;
+	}
+	if (!crnet_apple_redirect_allowed(request.URL, NO)) {
+		[state->condition lock];
+		state->redirect_refused = YES;
+		[state->condition unlock];
+		[task cancel];
+		completionHandler(nil);
+		return;
+	}
+	[state->condition lock];
+	state->redirects++;
+	[state->condition unlock];
+	completionHandler(request);
+}
+
+- (void)URLSession:(NSURLSession *)session
+                          task:(NSURLSessionTask *)task
+    didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics {
+	CrNetTransferState *state = [self stateForTask:task];
+	if (!state)
+		return;
+	[state->condition lock];
+	crnet_apple_metrics_read(metrics, state->edits, &state->metrics);
+	crnet_apple_metrics_peer(&state->metrics, &state->record);
+	[state->condition broadcast];
+	crnet_wait_set_notify(state->wait_set);
+	[state->condition unlock];
 }
 
 - (void)URLSession:(NSURLSession *)session
@@ -574,6 +824,21 @@ static BOOL crnet_apple_answer_challenge(
 	}
 	[state->condition lock];
 	if ([answer isKindOfClass:[NSHTTPURLResponse class]]) {
+		// A redirect NSURLSession didn't offer to follow because its scheme
+		// isn't one it carries: not followed, as one it offered isn't.
+		NSHTTPURLResponse *http     = (NSHTTPURLResponse *)answer;
+		NSString          *location = [http valueForHTTPHeaderField:@"Location"];
+		if (state->follow_redirects && http.statusCode >= 300 && http.statusCode < 400 && location) {
+			NSURL *to = [NSURL URLWithString:location relativeToURL:http.URL];
+			if (to && !crnet_apple_redirect_allowed(to, NO)) {
+				state->redirect_refused = YES;
+				[state->condition broadcast];
+				crnet_wait_set_notify(state->wait_set);
+				[state->condition unlock];
+				completionHandler(NSURLSessionResponseCancel);
+				return;
+			}
+		}
 		[state->response release];
 		state->response = (NSHTTPURLResponse *)[answer retain];
 	}
@@ -629,7 +894,34 @@ struct crnet_http_client_t {
 	crnet_instance     instance; // for a wait set, to tell its members' instances apart
 	NSURLSession        *session;
 	CrNetHTTPDelegate *delegate;
+	// The address policy's copy (card S101), NULL for none.
+	struct crnet_address_policy *policy;
+	// The Debug seam's edits for the next transfer's metrics.
+	uint32_t testing_edits;
 };
+
+CRNET_ADDRESS_CHECK crnet_http_backend_address_check(crnet_instance instance) {
+	(void)instance;
+	return CRNET_ADDRESS_CHECK_BEFORE_END;
+}
+
+#if CRNET_EXT_WEBSOCKET
+CRNET_ADDRESS_CHECK crnet_websocket_backend_address_check(crnet_instance instance) {
+	(void)instance;
+	return CRNET_ADDRESS_CHECK_BEFORE_END;
+}
+#endif
+
+#if _DEBUG
+/* The test seam (Debug only, in no public header; the test declares it):
+ * the client's next transfer's parsed metrics are edited before they are
+ * judged (CRNET_APPLE_EDIT_*). */
+void crnet_urlsession___testing_edit_metrics(crnet_http_client client, uint32_t edits);
+void crnet_urlsession___testing_edit_metrics(crnet_http_client client, uint32_t edits) {
+	if (client)
+		client->testing_edits = edits;
+}
+#endif
 
 crnet_instance crnet_http_client_instance(crnet_http_client client) { return client ? client->instance : NULL; }
 
@@ -652,7 +944,8 @@ CR_RESULT crnet_http_client_create(
 		return CR_RESULT_NET_INVALID_INSTANCE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC);
+	const crnet_address_policy_desc *policy_desc = NULL;
+	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC, &policy_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 
@@ -663,6 +956,8 @@ CR_RESULT crnet_http_client_create(
 	const CR_ALLOCATOR *allocator = &instance->head.allocator;
 	struct crnet_proxy  proxy;
 	result = crnet_proxy_parse(allocator, &desc->proxy, &proxy);
+	if (!CR_FAILED(result) && policy_desc)
+		result = crnet_address_policy_check(policy_desc, desc->proxy.mode);
 	if (CR_FAILED(result)) {
 		crnet_proxy_free(allocator, &proxy);
 		[tls release];
@@ -674,6 +969,15 @@ CR_RESULT crnet_http_client_create(
 		crnet_proxy_free(allocator, &proxy);
 		[tls release];
 		return CR_RESULT_OUT_OF_MEMORY;
+	}
+	// The policy's copy, then whether this stack can check by its latest
+	// point: NSURLSession's earliest is the end.
+	result = crnet_address_policy_take(allocator, policy_desc, desc->proxy.mode, crnet_http_backend_address_check(instance), &client->policy);
+	if (CR_FAILED(result)) {
+		crnet_proxy_free(allocator, &proxy);
+		[tls release];
+		CR_DELETE(allocator, struct crnet_http_client_t, client);
+		return result;
 	}
 	client->head.allocator = *allocator;
 	CR_BIRTH_IN(client, &instance->quarantine);
@@ -696,6 +1000,7 @@ CR_RESULT crnet_http_client_create(
 		[client->session invalidateAndCancel];
 		[client->session release];
 		[client->delegate release];
+		crnet_address_policy_free(allocator, client->policy);
 		CR_DELETE(allocator, struct crnet_http_client_t, client);
 		return CR_RESULT_GENERAL_FAILURE;
 	}
@@ -715,6 +1020,7 @@ void crnet_http_client_destroy(crnet_http_client client) {
 	[client->delegate release];
 	CR_KILL(client);
 	const CR_ALLOCATOR allocator = client->head.allocator;
+	crnet_address_policy_free(&allocator, client->policy);
 	cr_string_free(&allocator, client->head.debug_name);
 	CR_RETIRE(CR_QUARANTINE_OF(client), &allocator, struct crnet_http_client_t, client);
 }
@@ -724,6 +1030,12 @@ void crnet_http_client_destroy(crnet_http_client client) {
  * cancelled, which says nothing of why, so that is told apart by what was
  * done. Called with the state's condition held. */
 static CR_RESULT crnet_apple_http_failed(struct crnet_http_transfer_t *transfer, CrNetTransferState *state, NSError *error, CR_RESULT otherwise) {
+	// Carrottus Net's own doings record nothing: a redirect to another
+	// scheme, and a policy's refusal of an address the task reached.
+	if (state->redirect_refused)
+		return CR_RESULT_NET_UNSUPPORTED;
+	if (crnet_apple_refused_hop(state->policy, &state->metrics, &state->record))
+		return CR_RESULT_NET_ADDRESS_REFUSED;
 	if (state->tls_refused) {
 		transfer->error = state->tls_reason;
 		return CR_RESULT_NET_TLS_FAILED;
@@ -870,8 +1182,12 @@ CR_RESULT crnet_http_backend_start(
 		// Under both locks, so that an abort lands either before the task
 		// exists (and the first wait sees it) or on a task it can cancel.
 		[state->condition lock];
-		state->follow_redirects = desc->follow_redirects ? YES : NO;
-		state->task             = [[http->client->session dataTaskWithRequest:request] retain];
+		state->follow_redirects     = desc->follow_redirects ? YES : NO;
+		state->policy               = http->client->policy;
+		state->edits                = http->client->testing_edits;
+		state->hold_completion      = (state->edits & CRNET_APPLE_EDIT_HOLD_COMPLETION) != 0;
+		http->client->testing_edits = 0;
+		state->task                 = [[http->client->session dataTaskWithRequest:request] retain];
 		BOOL made               = state->task != nil;
 		BOOL aborted            = state->aborted;
 		if (made)
@@ -967,6 +1283,8 @@ CR_RESULT crnet_http_backend_receive_response(
 		CR_RESULT result = CR_SUCCESS;
 		if (state->aborted) {
 			result = CR_RESULT_NET_ABORTED;
+		} else if (state->redirect_refused) {
+			result = CR_RESULT_NET_UNSUPPORTED;
 		} else if (state->response) {
 			// NSURLSession gives the headers with a repeated name already
 			// joined into one value, which is the form crnet.h promises.
@@ -996,6 +1314,13 @@ CR_RESULT crnet_http_backend_receive_response(
 		[state->condition unlock];
 		return result;
 	}
+}
+
+void crnet_http_backend_peer_record(struct crnet_http_transfer_t *transfer, struct crnet_peer_record *out_record) {
+	CrNetTransferState *state = ((struct crnet_apple_http *)transfer->backend)->state;
+	[state->condition lock];
+	*out_record = state->record;
+	[state->condition unlock];
 }
 
 // For a wait set (see the end of crnetshared.h). NSURLSession reports
@@ -1067,8 +1392,10 @@ CR_RESULT crnet_http_backend_recv(
 
 		[state->condition lock];
 		// With CRNET_NO_WAIT the limit has already passed and this only
-		// looks at what is there.
-		while (!state->aborted && !state->completed && !state->piece) {
+		// looks at what is there. The Debug seam may hold the completion
+		// back from one wait, to show a time-out there leaves the transfer
+		// usable.
+		while (!state->aborted && !(state->completed && !state->hold_completion) && !state->piece) {
 			if (![state->condition waitUntilDate:limit])
 				break;
 		}
@@ -1076,6 +1403,11 @@ CR_RESULT crnet_http_backend_recv(
 		CR_RESULT result = CR_SUCCESS;
 		if (state->aborted) {
 			result = CR_RESULT_NET_ABORTED;
+		} else if (state->redirect_refused) {
+			result = CR_RESULT_NET_UNSUPPORTED;
+		} else if (!state->piece && state->completed && state->hold_completion) {
+			state->hold_completion = NO;
+			result                 = CR_RESULT_NET_TIMED_OUT;
 		} else if (state->piece) {
 			NSUInteger left  = state->piece.length - state->piece_offset;
 			NSUInteger bytes = size < (size_t)left ? (NSUInteger)size : left;
@@ -1091,10 +1423,14 @@ CR_RESULT crnet_http_backend_recv(
 				[state->condition broadcast];
 			}
 		} else if (state->completed) {
+			// The body's end, or under a policy the verdict on the metrics
+			// in its place (they come before the completion).
 			if (state->failure)
 				result = crnet_apple_http_failed(transfer, state, state->failure, CR_RESULT_NET_RECV_FAILED);
 			else
-				*out_received = 0; // the body's end
+				result = crnet_apple_judge(state->policy, &state->metrics, state->redirects, &state->record);
+			if (!CR_FAILED(result))
+				*out_received = 0;
 		} else {
 			result = CR_RESULT_NET_TIMED_OUT;
 		}
@@ -1164,6 +1500,15 @@ CR_RESULT crnet_http_backend_recv(
 	NSUInteger                message_offset;
 	CRNET_WEBSOCKET_MESSAGE message_type;
 
+	// The address policy (card S101): the socket's copy, set by connect, or
+	// NULL. The opening's success is judged on the metrics, which come
+	// before didOpenWithProtocol (W2).
+	struct crnet_address_policy *policy;
+	struct crnet_apple_metrics   metrics;
+	uint32_t                     redirects; // let through
+	BOOL                         redirect_refused;
+	struct crnet_peer_record     record;
+
 	// Nothing more will arrive: a receive failed, or this side closed.
 	BOOL finished;
 	BOOL too_big;
@@ -1224,8 +1569,38 @@ CR_RESULT crnet_http_backend_recv(
              completionHandler:(void (^)(NSURLRequest *))completionHandler {
 	// Answered either way, so that it is the desc and not NSURLSession's
 	// default that decides. nil ends the task with the 3xx as its
-	// response, which connect then reports as the server's refusal.
+	// response, which connect then reports as the server's refusal. A
+	// redirect to a scheme other than ws(s) or http(s) is not followed:
+	// connect returns CR_RESULT_NET_UNSUPPORTED.
+	if (follow_redirects && !crnet_apple_redirect_allowed(request.URL, YES)) {
+		[condition lock];
+		redirect_refused = YES;
+		[condition unlock];
+		[task cancel];
+		completionHandler(nil);
+		return;
+	}
+	if (follow_redirects) {
+		[condition lock];
+		redirects++;
+		[condition unlock];
+	}
 	completionHandler(follow_redirects ? request : nil);
+}
+
+- (void)URLSession:(NSURLSession *)session
+                          task:(NSURLSessionTask *)task
+    didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)collected {
+	[condition lock];
+	// Read once: a WebSocket task's metrics come before its open and not
+	// again at its end (W2).
+	if (!metrics.in) {
+		crnet_apple_metrics_read(collected, 0, &metrics);
+		crnet_apple_metrics_peer(&metrics, &record);
+	}
+	[condition broadcast];
+	crnet_wait_set_notify(wait_set);
+	[condition unlock];
 }
 
 - (void)URLSession:(NSURLSession *)session
@@ -1314,9 +1689,16 @@ void crnet_websocket_destroy(crnet_websocket socket) {
 	[socket->session invalidateAndCancel];
 	[socket->task release];
 	[socket->session release];
+	// The policy is read under the condition by the state's callbacks; none
+	// reads it once the session is invalidated and the state let go of it.
+	[socket->state->condition lock];
+	struct crnet_address_policy *policy = socket->state->policy;
+	socket->state->policy               = NULL;
+	[socket->state->condition unlock];
 	[socket->state release];
 	CR_KILL(socket);
 	const CR_ALLOCATOR allocator = socket->head.allocator;
+	crnet_address_policy_free(&allocator, policy);
 	cr_string_free(&allocator, socket->head.debug_name);
 	CR_RETIRE(CR_QUARANTINE_OF(socket), &allocator, struct crnet_websocket_t, socket);
 }
@@ -1369,6 +1751,20 @@ static CR_RESULT crnet_apple_websocket_await_open(struct crnet_websocket_t *sock
 	NSError      *error      = [[state->open_error retain] autorelease];
 	BOOL          refused    = state->tls_refused;
 	crnet_error reason     = state->tls_reason;
+	// The policy's verdict on the opening (card S101): on a success, the
+	// metrics judged in its place; on a failure, any transaction's refused
+	// address. Either one fails the opening with status 0.
+	CR_RESULT verdict = CR_SUCCESS;
+	if (!aborted && open_state != 0 && state->redirect_refused)
+		verdict = CR_RESULT_NET_UNSUPPORTED;
+	else if (!aborted && open_state == 1)
+		verdict = crnet_apple_judge(state->policy, &state->metrics, state->redirects, &state->record);
+	else if (!aborted && open_state == 2 && crnet_apple_refused_hop(state->policy, &state->metrics, &state->record))
+		verdict = CR_RESULT_NET_ADDRESS_REFUSED;
+	if (CR_FAILED(verdict)) {
+		open_state        = 2;
+		state->open_state = 2; // spent: no send or receive takes it
+	}
 	if (!aborted && open_state != 0) {
 		state->outcome_taken = YES;
 		if (open_state != 1) {
@@ -1383,6 +1779,9 @@ static CR_RESULT crnet_apple_websocket_await_open(struct crnet_websocket_t *sock
 		return CR_RESULT_NET_ABORTED;
 	if (open_state == 0)
 		return CR_RESULT_NET_TIMED_OUT; // the opening goes on; status stays 0
+	// Carrottus Net's own doings record nothing and leave the status 0.
+	if (CR_FAILED(verdict))
+		return verdict;
 	if (out_http_status)
 		*out_http_status = status;
 	if (open_state == 1)
@@ -1409,7 +1808,8 @@ CR_RESULT crnet_websocket_connect(
 		return CR_RESULT_NET_INVALID_WEBSOCKET;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC);
+	const crnet_address_policy_desc *policy_desc = NULL;
+	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC, &policy_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!desc->url || desc->max_message_size == 0 || (desc->header_count > 0 && !desc->headers))
@@ -1437,22 +1837,29 @@ CR_RESULT crnet_websocket_connect(
 			[tls release];
 			return CR_FAILED(proxy_result) ? proxy_result : CR_RESULT_DESC_INVALID_PARAMETERS;
 		}
+		// The policy's rules, its copy, and whether this stack checks by its
+		// latest point (card S101).
+		struct crnet_address_policy *policy        = NULL;
+		const CR_RESULT              policy_result = crnet_address_policy_take(&socket->head.allocator, policy_desc, desc->proxy.mode,
+		                                                                       crnet_websocket_backend_address_check(socket->instance), &policy);
+		if (CR_FAILED(policy_result)) {
+			[tls release];
+			return policy_result;
+		}
 
 		CrNetWebSocketState *state = socket->state;
 		[state->condition lock];
-		if (state->aborted) {
+		if (state->aborted || state->connect_called) {
+			const bool aborted = state->aborted;
 			[state->condition unlock];
 			[tls release];
-			return CR_RESULT_NET_ABORTED;
-		}
-		if (state->connect_called) {
-			[state->condition unlock];
-			[tls release];
-			return CR_RESULT_NET_INVALID_WEBSOCKET;
+			crnet_address_policy_free(&socket->head.allocator, policy);
+			return aborted ? CR_RESULT_NET_ABORTED : CR_RESULT_NET_INVALID_WEBSOCKET;
 		}
 		// Begun whatever the limit, CRNET_NO_WAIT included (crnet.h, "Steps").
 		state->connect_called   = YES;
-		state->tls              = tls; // the state's from here
+		state->tls              = tls;    // the state's from here
+		state->policy           = policy; // the socket's: freed by destroy
 		state->follow_redirects = desc->follow_redirects ? YES : NO;
 
 		// Made under the condition, so an abort lands either before this
@@ -1691,6 +2098,39 @@ static void crnet_apple_websocket_start_receive(struct crnet_websocket_t *socket
 // For a wait set (see the end of crnetshared.h). NSURLSession reports
 // through callbacks, so there is no socket to poll: the socket keeps its
 // set, tells it above whenever a receive has an answer, and is asked here.
+
+CR_RESULT crnet_websocket_get_peer_address(
+    crnet_websocket socket,
+    crnet_address *out_address) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (CR_STALE(socket, "crnet_websocket_get_peer_address", "socket"))
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (!out_address)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	[socket->state->condition lock];
+	struct crnet_peer_record record = socket->state->record;
+	[socket->state->condition unlock];
+	return crnet_peer_record_get_address(&record, out_address);
+}
+
+CR_RESULT crnet_websocket_get_address_refusal(
+    crnet_websocket socket,
+    crnet_address_refusal *out_refusal) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (CR_STALE(socket, "crnet_websocket_get_address_refusal", "socket"))
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (!out_refusal)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	const CR_RESULT base_sr = cr_struct_out_check(&out_refusal->base, CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL);
+	if (base_sr != CR_SUCCESS)
+		return base_sr;
+	[socket->state->condition lock];
+	struct crnet_peer_record record = socket->state->record;
+	[socket->state->condition unlock];
+	return crnet_peer_record_get_refusal(&record, out_refusal);
+}
 
 CR_RESULT crnet_websocket_wait_attach(crnet_websocket socket, struct crnet_wait_set_t *set) {
 	CrNetWebSocketState *state = socket->state;

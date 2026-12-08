@@ -2117,3 +2117,86 @@ has the probes on macOS 27 and every finding).
   (`CR_RESULT_NET_UNSUPPORTED`; libcurl followed ftp://).
 - **Proposed with it, cards of their own:** a system-proxy query per URL
   (S104) and a NAT64 prefix query, RFC 7050 (S105).
+- **Decided 2026-12-08 with you** (card S106, a): T4 takes either of
+  Apple's answers for `http://0.0.0.0` and `http://[::]`, no connection
+  (macOS) or a BEFORE_END refusal (the iOS simulator). The draft's T4
+  line gains it (version 8, amended 2026-12-08); its SHA-256 now
+  `288b3e689c4af9f972345c378ce0a00afda0eb22f5bec68f2e9da6bc0e24b4ce`;
+  the test changed and the simulator run again by the build's next session:
+  done 2026-12-08, 435 of 435 there (`http://0.0.0.0` refused at the end,
+  `http://[::]` no connection).
+
+Built on the Mac: 2026-12-08, version 8 (`5812598b1f2fad3242a1f8d20da286c60d09918a2ae4f822d8a6a994b29b98ec`; as amended by S106, `288b3e689c4af9f972345c378ce0a00afda0eb22f5bec68f2e9da6bc0e24b4ce`), 0.7.0 (untagged, so every "Since 0.7.0" stands); NSURLSession run on macOS 27 and in the iOS 27.0 simulator; libcurl written and syntax-checked against curl 8.18.0's headers; WinHTTP written and checked with mingw-w64 14.0.0; Linux and Windows not verified yet, watchOS owed (W4: the touched files syntax-checked for arm64_32, no build).
+The record is eqdev's `prompts/crnet_http_address_policy_build_record.md`.
+
+- **How it is built.** `src/net/crnetaddressclass.c` and `.h`: the
+  classifier (a table of prefixes, the embedded forms decoded by their
+  RFCs' layouts, THIS_MACHINE and ON_LINK against a table the caller of
+  it hands in), the policy's rules, the object's copy (through its
+  allocator, which the machine's table is read through on Windows), the
+  verdict, and the getters' record (`struct crnet_peer_record`). The
+  machine's table: `crnet_address_local_read()` in `crnetifaddrs.c`
+  (getifaddrs, outside CRNET_EXT_TCP so watchOS has it; Apple's short
+  netmask sockaddrs read by sa_len) and `crnetwinifaces.c`
+  (GetAdaptersAddresses). The front end (`crnethttp.c`) the instance query
+  and the transfer's getters; each backend the earliest point
+  (`crnet_http_backend_address_check`, `crnet_websocket_backend_address_check`)
+  and its record. `crnet_address_from_string()` and `_to_string()` moved
+  out of CRNET_EXT_TCP with their declarations.
+  - NSURLSession: `didFinishCollectingMetrics` parsed into hop records
+    (remoteAddress cut at '%', the zone by if_nametoindex), judged at the
+    body's end in place of it and at the WebSocket's open; a failed task
+    keeps its own failure unless a hop's address is refused; a redirect to
+    another scheme refused in `willPerformHTTPRedirection` and, for one
+    NSURLSession doesn't offer to follow (ftp://), in
+    `didReceiveResponse`. Debug seam `crnet_urlsession___testing_edit_metrics`.
+  - libcurl: OPENSOCKETFUNCTION under a policy (a refused attempt
+    remembered until the hop's PREREQ, so a failure after it is
+    ADDRESS_REFUSED), PREREQFUNCTION's check and peer (a link-local
+    primary IP's scope from the opensocket records kept on the client),
+    `CURLOPT_REDIR_PROTOCOLS_STR "http,https"` on every handle; the
+    async-lookup refusal moved after the policy's rules. Debug seams
+    `crnet_curl___testing_opensocket_purpose`, `_primary_ip`.
+  - WinHTTP: CONNECTING_TO_SERVER's address recorded, SENDING_REQUEST's
+    check over WINHTTP_OPTION_CONNECTION_INFO (before the TLS check, so a
+    refusal wins), the per-hop flag cleared at REDIRECT and asked at
+    REDIRECT and HEADERS_AVAILABLE, a redirect's scheme checked at
+    REDIRECT, `WINHTTP_OPTION_DISABLE_GLOBAL_POOLING` on a policy's
+    session (its refusal UNSUPPORTED); `winsock2.h` before `winhttp.h`
+    for WINHTTP_CONNECTION_INFO. Debug seams
+    `crnet_winhttp___testing_skip_next_check`, `_check_count`.
+- **Figures (macOS 27, Apple M5 Pro).** `macos-metal` Debug: every ctest
+  (29), `crnet_test` 1528 of 1528, `address_policy` 425 of 425 (128 cases,
+  T4, T5 and T8 a second time through a wait set). Release: every ctest,
+  `address_policy` 384 of 384 (T11's eight seams printed NOT RUN), 20
+  runs of it and of T1 and the fuzz replay, none failing; no `___testing_`
+  symbol in the Release library. `-asan` and `-tsan`: every ctest,
+  `crnet_test` 1527 of 1527, `address_policy` 5 runs each, no report.
+  `crnet_fuzz_address_class` 30 minutes (330,483,324 runs against its
+  plainer second reading), nothing found. `cr_misuse_tests`: the five new calls with zeroes and
+  destroyed handles, no failure. eqc's offline suite on this carrottus,
+  13 of 13.
+- **The tests' table** (the draft's "Tests", one row a bullet):
+
+  | Bullet | Where | Result on the Mac |
+  |---|---|---|
+  | The server (::1 listeners, per-listener counts, /redirect-to) | `tests/crnet_test_server.py` | in use by every row below; ws_ended added for T8's close |
+  | T1 classes and the check | `crnet_address_class_test` (ctest, 120 s); `crnet_fuzz_address_class` + replay | 1285 of 1285; seen failing 756 against a stub. Teredo's `2001:0:7f00:1::` is LOOPBACK and BROADCAST (its client field 0, inverted, is 255.255.255.255; the table classes both) |
+  | T2 off by default | `address_policy` | pass |
+  | T3 desc checks, getters, copies, allocator | `address_policy` | pass, HTTP and WebSocket |
+  | T4 loopback refused | `address_policy` | pass on macOS; the iOS simulator passes since card S106 (a): `http://0.0.0.0` connects there and is refused at the end (BEFORE_END, request +1, classes LOOPBACK and UNSPECIFIED), `http://[::]` fails with no connection; Linux's rows owed to Fedora |
+  | T5 hops | `address_policy` | pass, macOS and the simulator (W3) |
+  | T6 the proxy outcome | `address_policy` | pass; libcurl's environment half owed to Fedora |
+  | T7 the peer's timing | `address_policy` | pass, fe80::1%lo0's scope lo0's; NSURLSession gives the peer at the end only |
+  | T8 WebSocket | `address_policy` | pass, macOS and the simulator (W2, a followed redirect included) |
+  | T9 libcurl's next address | `address_policy` | written; owed to Fedora |
+  | T10 misuse | `cr_misuse_tests` | pass |
+  | T11 seams | `address_policy` | NSURLSession's eight pass in Debug, NOT RUN in Release; WinHTTP's and libcurl's written, owed |
+  | T12 the reasons, wait sets, TLS, the instance query, THIS_MACHINE, ON_LINK | `address_policy` | pass; `https://127.0.0.1` with the localhost certificate is TLS_FAILED on NSURLSession (recorded; ADDRESS_REFUSED is libcurl's and WinHTTP's row) |
+
+- **Owed.** W1 (Windows: the WinHTTP half compiled and run, its items in
+  the draft's "Owed"); Fedora (libcurl's half compiled and run, T4's
+  unspecified hosts, T6's environment, T9, T11's libcurl seams); W4
+  (watchOS: a first build); the device rows (Private Relay, an IPv6-only
+  NAT64 network, a denied Local Network prompt, a watch relayed through
+  its iPhone).

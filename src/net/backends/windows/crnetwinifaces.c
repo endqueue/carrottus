@@ -1,6 +1,7 @@
 #if CARROTTUS_PLATFORM_WIN32
 
 #include "../../crnetshared.h"
+#include "../../crnetaddressclass.h"
 #include "crnet.h"
 
 #if CRNET_EXT_TCP
@@ -276,6 +277,32 @@ CR_RESULT crnet_interface_backend_enumerate(
 		cr_free(allocator, adapters, size, CRNET_WIN_ADAPTERS_ALIGNMENT);
 	*out_list = list;
 	return CR_SUCCESS;
+}
+
+/* The machine's addresses for an address policy's THIS_MACHINE and ON_LINK
+ * (card S101, crnetaddressclass.h): the adapters read again, at the check,
+ * through the policy's object's allocator. */
+uint32_t crnet_address_local_read(const CR_ALLOCATOR *allocator, struct crnet_local_address *out, uint32_t capacity) {
+	IP_ADAPTER_ADDRESSES *adapters = NULL;
+	ULONG                 size     = 0;
+	if (crnet_win_read_adapters(allocator, &adapters, &size) != NO_ERROR)
+		return 0;
+	uint32_t count = 0;
+	for (const IP_ADAPTER_ADDRESSES *adapter = adapters; adapter && count < capacity; adapter = adapter->Next) {
+		for (const IP_ADAPTER_UNICAST_ADDRESS *unicast = adapter->FirstUnicastAddress; unicast && count < capacity; unicast = unicast->Next) {
+			crnet_address address;
+			bool          embedded = false;
+			if (!crnet_win_is_address(unicast) ||
+			    !crnet_address_from_sockaddr(unicast->Address.lpSockaddr, (size_t)unicast->Address.iSockaddrLength, adapter->Ipv6IfIndex, &address, &embedded))
+				continue;
+			out[count].family = address.family;
+			memcpy(out[count].bytes, address.bytes, 16);
+			out[count].prefix_length = unicast->OnLinkPrefixLength == 255 ? CRNET_ADDRESS_PREFIX_LENGTH_UNKNOWN : unicast->OnLinkPrefixLength;
+			count++;
+		}
+	}
+	cr_free(allocator, adapters, size, CRNET_WIN_ADAPTERS_ALIGNMENT);
+	return count;
 }
 
 #if __cplusplus

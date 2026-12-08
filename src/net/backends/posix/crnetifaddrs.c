@@ -222,4 +222,80 @@ CR_RESULT crnet_interface_backend_enumerate(crnet_instance instance, struct crne
 
 #endif // CRNET_EXT_TCP
 
+/*
+ * The machine's addresses for an address policy's THIS_MACHINE and ON_LINK
+ * (card S101, crnetaddressclass.h): getifaddrs again, on every platform this
+ * file serves, watchOS among them (where the public listing isn't), read
+ * at the check and freed before it returns.
+ */
+
+#include "../../crnetaddressclass.h"
+
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <string.h>
+#include <sys/socket.h>
+
+uint32_t crnet_address_local_read(const CR_ALLOCATOR *allocator, struct crnet_local_address *out, uint32_t capacity) {
+	(void)allocator; // getifaddrs's list is the system's, freed its way
+	struct ifaddrs *all = NULL;
+	if (getifaddrs(&all) != 0)
+		return 0;
+	uint32_t count = 0;
+	for (const struct ifaddrs *entry = all; entry && count < capacity; entry = entry->ifa_next) {
+		const struct sockaddr *address = entry->ifa_addr;
+		if (!address || (address->sa_family != AF_INET && address->sa_family != AF_INET6))
+			continue;
+		struct crnet_local_address *local = &out[count];
+		memset(local, 0, sizeof(*local));
+		const uint8_t *mask       = NULL;
+		size_t         mask_bytes = 0;
+		if (address->sa_family == AF_INET) {
+			struct sockaddr_in in;
+			memcpy(&in, address, sizeof(in));
+			local->family = CRNET_ADDRESS_FAMILY_IPV4;
+			memcpy(local->bytes, &in.sin_addr, 4);
+			mask_bytes = 4;
+		} else {
+			struct sockaddr_in6 in6;
+			memcpy(&in6, address, sizeof(in6));
+			local->family = CRNET_ADDRESS_FAMILY_IPV6;
+			memcpy(local->bytes, &in6.sin6_addr, 16);
+			// A KAME stack's link-local address carries its interface in
+			// bytes 2 and 3; the address itself has 0 there.
+			if (local->bytes[0] == 0xfe && (local->bytes[1] & 0xc0) == 0x80) {
+				local->bytes[2] = 0;
+				local->bytes[3] = 0;
+			}
+			mask_bytes = 16;
+		}
+		// The prefix's length, counted from the netmask where it is there
+		// and of the address's family.
+		local->prefix_length = CRNET_ADDRESS_PREFIX_LENGTH_UNKNOWN;
+		// Apple's netmask sockaddrs may be shorter than their struct (sa_len
+		// counts only up to the last byte that isn't 0) and may say no
+		// family: read by the address's family, as far as sa_len goes.
+		if (entry->ifa_netmask) {
+			size_t length = address->sa_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+#if CARROTTUS_PLATFORM_APPLE
+			if (entry->ifa_netmask->sa_len < length)
+				length = entry->ifa_netmask->sa_len;
+#endif
+			struct sockaddr_storage storage;
+			memset(&storage, 0, sizeof(storage));
+			memcpy(&storage, entry->ifa_netmask, length);
+			mask = address->sa_family == AF_INET ? (const uint8_t *)&((const struct sockaddr_in *)&storage)->sin_addr
+			                                     : (const uint8_t *)&((const struct sockaddr_in6 *)&storage)->sin6_addr;
+			uint32_t bits = 0;
+			for (size_t i = 0; i < mask_bytes; ++i)
+				for (uint8_t byte = mask[i]; byte; byte = (uint8_t)(byte << 1))
+					bits += (byte & 0x80u) ? 1u : 0u;
+			local->prefix_length = bits;
+		}
+		count++;
+	}
+	freeifaddrs(all);
+	return count;
+}
+
 #endif // CARROTTUS_PLATFORM_LINUX || CARROTTUS_PLATFORM_APPLE

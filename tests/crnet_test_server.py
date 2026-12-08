@@ -30,6 +30,8 @@ HTTP paths:
   /stat         "name=value" lines: connections accepted, bytes of the last
                 /big written so far, requests the proxy has carried
   /redirect     302 to /hello
+  /redirect-to?u=URL
+                302 to URL
   /gzip         a gzip-compressed body, unless the request said
                 Accept-Encoding: identity; X-Got-Accept-Encoding says what it said
   /slow?ms=N    waits N milliseconds, then 200 "slow"
@@ -53,11 +55,21 @@ messages that are commands:
                 the same, with a ping sent to the client meanwhile
 
 and the path /redirect answers the opening request with a 302 to /echo,
+/redirect-to?u=URL with a 302 to URL,
 /refuse with a 401, and /slow-upgrade?ms=N with the 101 after N
 milliseconds. /sink echoes nothing: it checks each binary message against
 the pattern (the bytes of /big from 0) and counts it, and answers the text
 message "report" with "messages=M bytes=B bad=K" - a burst that would
 otherwise be held up by its own echoes.
+
+The plain HTTP and the ws servers listen on ::1 as well, at the same ports
+as on 127.0.0.1 (http_port, ws_port), and /stat counts each listener's
+connections and requests apart: accepts_v4, accepts_v6, requests_v4,
+requests_v6 (HTTP requests other than /stat's own), ws_accepts_v4,
+ws_accepts_v6, ws_upgrades_v4 and ws_upgrades_v6 (openings answered 101),
+ws_ended_v4 and ws_ended_v6 (upgraded connections since ended: closed by
+either side, or dropped).
+Binding ::1 failing ends the server: the test fails by name.
 
 Usage: crnet_test_server.py <info file> <work dir>
 """
@@ -78,7 +90,21 @@ import threading
 import time
 import urllib.parse
 
-STATE = {"connections": 0, "big_written": 0, "proxy_requests": 0}
+STATE = {
+    "connections": 0,
+    "big_written": 0,
+    "proxy_requests": 0,
+    "accepts_v4": 0,
+    "accepts_v6": 0,
+    "requests_v4": 0,
+    "requests_v6": 0,
+    "ws_accepts_v4": 0,
+    "ws_accepts_v6": 0,
+    "ws_upgrades_v4": 0,
+    "ws_upgrades_v6": 0,
+    "ws_ended_v4": 0,
+    "ws_ended_v6": 0,
+}
 STATE_LOCK = threading.Lock()
 
 
@@ -157,6 +183,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         query = urllib.parse.parse_qs(parsed.query)
         path = parsed.path
+        family = getattr(self.server, "family_name", None)
+        if family and path != "/stat":
+            bump("requests_" + family)
 
         if path == "/early":
             # Answered without the body being read, and the connection ended.
@@ -197,6 +226,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(200, lines.encode("utf-8"))
         elif path == "/redirect":
             self.reply(302, b"", [("Location", "/hello")])
+        elif path == "/redirect-to":
+            self.reply(302, b"", [("Location", query.get("u", ["/hello"])[0])])
         elif path == "/gzip":
             asked = self.headers.get("Accept-Encoding", "")
             plain = pattern(20000)
@@ -224,8 +255,12 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    family_name = None  # "v4" or "v6" for the counted plain listeners
+
     def get_request(self):
         bump("connections")
+        if self.family_name:
+            bump("accepts_" + self.family_name)
         return super().get_request()
 
     def handle_error(self, request, client_address):
@@ -278,7 +313,8 @@ def ws_read(sock):
     return bool(first & 0x80), first & 0x0F, payload
 
 
-def ws_connection(sock):
+def ws_connection(sock, family=None):
+    upgraded = False
     try:
         request = b""
         while b"\r\n\r\n" not in request:
@@ -299,6 +335,10 @@ def ws_connection(sock):
         if path == "/redirect":
             sock.sendall(b"HTTP/1.1 302 Found\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
+        if path == "/redirect-to":
+            to = query.get("u", ["/echo"])[0].encode("ascii")
+            sock.sendall(b"HTTP/1.1 302 Found\r\nLocation: " + to + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
         if path == "/refuse":
             sock.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
@@ -310,6 +350,9 @@ def ws_connection(sock):
 
         accept = base64.b64encode(hashlib.sha1(headers[b"sec-websocket-key"] + WS_GUID).digest())
         sock.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        if family:
+            bump("ws_upgrades_" + family)
+            upgraded = True
 
         message = b""
         message_opcode = 0
@@ -368,18 +411,22 @@ def ws_connection(sock):
             sock.close()
         except Exception:
             pass
+        if upgraded:
+            bump("ws_ended_" + family)
 
 
-def ws_serve(listener, context):
+def ws_serve(listener, context, family=None):
     while True:
         sock, _ = listener.accept()
+        if family:
+            bump("ws_accepts_" + family)
         if context:
             try:
                 sock = context.wrap_socket(sock, server_side=True)
             except Exception:
                 sock.close()
                 continue
-        threading.Thread(target=ws_connection, args=(sock,), daemon=True).start()
+        threading.Thread(target=ws_connection, args=(sock, family), daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -484,16 +531,57 @@ def make_certificate(work):
     return cert, key, der, hashlib.sha256(info).hexdigest()
 
 
+class Server6(Server):
+    address_family = socket.AF_INET6
+
+
+def listen_both_http():
+    """The plain HTTP server on 127.0.0.1 and on ::1 at the same port, bound
+    again until both take one."""
+    for _ in range(200):
+        v4 = Server(("127.0.0.1", 0), Handler)
+        try:
+            v6 = Server6(("::1", v4.server_address[1]), Handler)
+        except OSError:
+            v4.server_close()
+            continue
+        v4.family_name, v6.family_name = "v4", "v6"
+        return v4, v6
+    raise SystemExit("crnet_test_server: couldn't bind ::1 beside 127.0.0.1 for http")
+
+
+def listen_both_raw():
+    """Two listening sockets, 127.0.0.1 and ::1, at one port."""
+    for _ in range(200):
+        v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        v4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        v4.bind(("127.0.0.1", 0))
+        v6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        v6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        try:
+            v6.bind(("::1", v4.getsockname()[1]))
+        except OSError:
+            v4.close()
+            v6.close()
+            continue
+        v4.listen(32)
+        v6.listen(32)
+        return v4, v6
+    raise SystemExit("crnet_test_server: couldn't bind ::1 beside 127.0.0.1 for ws")
+
+
 def main():
     info_path, work = sys.argv[1], sys.argv[2]
     cert, key, der, pin = make_certificate(work)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
 
-    plain = Server(("127.0.0.1", 0), Handler)
+    plain, plain6 = listen_both_http()
     secure = Server(("127.0.0.1", 0), Handler)
     secure.socket = context.wrap_socket(secure.socket, server_side=True)
     threading.Thread(target=plain.serve_forever, daemon=True).start()
+    threading.Thread(target=plain6.serve_forever, daemon=True).start()
     threading.Thread(target=secure.serve_forever, daemon=True).start()
 
     def listen():
@@ -503,10 +591,11 @@ def main():
         listener.listen(32)
         return listener
 
-    ws = listen()
+    ws, ws6 = listen_both_raw()
     wss = listen()
     proxy = listen()
-    threading.Thread(target=ws_serve, args=(ws, None), daemon=True).start()
+    threading.Thread(target=ws_serve, args=(ws, None, "v4"), daemon=True).start()
+    threading.Thread(target=ws_serve, args=(ws6, None, "v6"), daemon=True).start()
     threading.Thread(target=ws_serve, args=(wss, context), daemon=True).start()
     threading.Thread(target=proxy_serve, args=(proxy,), daemon=True).start()
 

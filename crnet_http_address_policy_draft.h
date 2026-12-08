@@ -7,6 +7,7 @@
  * APPROVED by the user 2026-12-05, version 8 (SHA-256 in CRNET_TODO.md,
  * S101's section); Q1 to Q10 each answered a, as recommended (DECISIONS.md,
  * S103). Not built, not in any target.
+ * Built on the Mac 2026-12-08 (lines beginning "Built on" are left out of the approved hash).
  * No version raise while carrottus' 0.7.0 is untagged (card X2): every
  * "Since 0.7.0" below is what CARROTTUS_VERSION reads when it is built,
  * 0.8.0 if v0.7.0 is tagged first; the build writes it.
@@ -1047,7 +1048,8 @@ CR_RESULT crnet_websocket_get_address_refusal(
  *     takes, GET of http://127.0.0.1:<port>/, http://[::1]:<port>/,
  *     http://localhost:<port>/, and on Linux http://0.0.0.0:<port>/ and
  *     http://[::]:<port>/ (on Apple those two fail as a bad URL, accepts
- *     +0): CR_RESULT_NET_ADDRESS_REFUSED, observed as above. The same with
+ *     +0, or, in the iOS simulator, a BEFORE_END refusal, card S106):
+ *     CR_RESULT_NET_ADDRESS_REFUSED, observed as above. The same with
  *     refused prefixes 127.0.0.0/8 and ::1/128. A closed port at 127.0.0.1
  *     under {LOOPBACK}: libcurl and WinHTTP ADDRESS_REFUSED (seen failing:
  *     the connect failure, the port oracle open), NSURLSession its connect

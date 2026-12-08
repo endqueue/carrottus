@@ -18,6 +18,9 @@
 #include "crnet.h"
 #include "crperf.h"
 #include "crrandom.h"
+#if CRNET_EXT_WEBSOCKET
+#include "crnet.h"
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 
@@ -3825,6 +3828,15 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crnet_http_transfer dead = dead_crnet_http_transfer();
 		if (dead) {
+			expect_refused("crnet_http_transfer_get_address_refusal", crnet_http_transfer_get_address_refusal(dead, (crnet_address_refusal *){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crnet_http_transfer dead = dead_crnet_http_transfer();
+		if (dead) {
 			crnet_http_transfer_get_error(dead, (crnet_error *){0});
 			unchecked++;
 			calls++;
@@ -3845,6 +3857,15 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 		crnet_http_transfer dead = dead_crnet_http_transfer();
 		if (dead) {
 			expect_fallback("crnet_http_transfer_get_header_count", crnet_http_transfer_get_header_count(dead) == crnet_http_transfer_get_header_count((crnet_http_transfer){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crnet_http_transfer dead = dead_crnet_http_transfer();
+		if (dead) {
+			expect_refused("crnet_http_transfer_get_peer_address", crnet_http_transfer_get_peer_address(dead, (crnet_address *){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -3900,6 +3921,15 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 		if (dead) {
 			crnet_instance_destroy(dead);
 			unchecked++;
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crnet_instance dead = dead_crnet_instance();
+		if (dead) {
+			expect_refused("crnet_instance_get_address_check", crnet_instance_get_address_check(dead, (CRNET_ADDRESS_CHECK *){0}, (CRNET_ADDRESS_CHECK *){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -4587,6 +4617,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
@@ -4597,6 +4628,8 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
@@ -4606,6 +4639,8 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
@@ -4615,6 +4650,8 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
@@ -4624,6 +4661,8 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_instance dead = dead_crnet_instance();
 		if (dead) {
@@ -4633,6 +4672,8 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
@@ -4643,6 +4684,8 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
@@ -4652,6 +4695,19 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
+#if CRNET_EXT_WEBSOCKET
+	{
+		crnet_websocket dead = dead_crnet_websocket();
+		if (dead) {
+			expect_refused("crnet_websocket_get_address_refusal", crnet_websocket_get_address_refusal(dead, (crnet_address_refusal *){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+#endif
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
@@ -4661,6 +4717,8 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
@@ -4671,6 +4729,19 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
+#if CRNET_EXT_WEBSOCKET
+	{
+		crnet_websocket dead = dead_crnet_websocket();
+		if (dead) {
+			expect_refused("crnet_websocket_get_peer_address", crnet_websocket_get_peer_address(dead, (crnet_address *){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+#endif
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
@@ -4680,6 +4751,8 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
+#if CRNET_EXT_WEBSOCKET
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
@@ -4689,6 +4762,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 			skipped++;
 		}
 	}
+#endif
 	freed_teardown();
 	*out_calls     = calls;
 	*out_unchecked = unchecked;
@@ -5259,12 +5333,16 @@ int main(void)
 	crnet_http_transfer_destroy((crnet_http_transfer){0});
 	unchecked++;
 	calls++;
+	expect_error("crnet_http_transfer_get_address_refusal", crnet_http_transfer_get_address_refusal((crnet_http_transfer){0}, (crnet_address_refusal *){0}));
+	calls++;
 	crnet_http_transfer_get_error((crnet_http_transfer){0}, (crnet_error *){0});
 	unchecked++;
 	calls++;
 	expect_error("crnet_http_transfer_get_header_at", crnet_http_transfer_get_header_at((crnet_http_transfer){0}, (uint32_t){0}, (const char **){0}, (const char **){0}));
 	calls++;
 	(void)crnet_http_transfer_get_header_count((crnet_http_transfer){0});
+	calls++;
+	expect_error("crnet_http_transfer_get_peer_address", crnet_http_transfer_get_peer_address((crnet_http_transfer){0}, (crnet_address *){0}));
 	calls++;
 	(void)crnet_http_transfer_get_status((crnet_http_transfer){0});
 	calls++;
@@ -5280,6 +5358,8 @@ int main(void)
 	calls++;
 	crnet_instance_destroy((crnet_instance){0});
 	unchecked++;
+	calls++;
+	expect_error("crnet_instance_get_address_check", crnet_instance_get_address_check((crnet_instance){0}, (CRNET_ADDRESS_CHECK *){0}, (CRNET_ADDRESS_CHECK *){0}));
 	calls++;
 	expect_error("crnet_interface_enumerate", crnet_interface_enumerate((crnet_instance){0}, (crnet_interface_list *){0}, (crnet_error *){0}));
 	calls++;
@@ -5461,31 +5541,61 @@ int main(void)
 	crnet_wait_set_wake((crnet_wait_set){0});
 	unchecked++;
 	calls++;
+#if CRNET_EXT_WEBSOCKET
 	crnet_websocket_abort((crnet_websocket){0});
 	unchecked++;
 	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
 	expect_error("crnet_websocket_close", crnet_websocket_close((crnet_websocket){0}, (uint16_t){0}, (const char *){0}));
 	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
 	expect_error("crnet_websocket_connect", crnet_websocket_connect((crnet_websocket){0}, (const crnet_websocket_connect_desc *){0}, (uint32_t *){0}));
 	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
 	expect_error("crnet_websocket_connect_continue", crnet_websocket_connect_continue((crnet_websocket){0}, (uint32_t){0}, (uint32_t *){0}));
 	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
 	expect_error("crnet_websocket_create", crnet_websocket_create((crnet_instance){0}, (crnet_websocket *){0}));
 	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
 	crnet_websocket_destroy((crnet_websocket){0});
 	unchecked++;
 	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
 	expect_error("crnet_websocket_flush", crnet_websocket_flush((crnet_websocket){0}, (uint32_t){0}));
 	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
+	expect_error("crnet_websocket_get_address_refusal", crnet_websocket_get_address_refusal((crnet_websocket){0}, (crnet_address_refusal *){0}));
+	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
 	(void)crnet_websocket_get_close_code((crnet_websocket){0});
 	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
 	crnet_websocket_get_error((crnet_websocket){0}, (CRNET_ERROR_SIDE){0}, (crnet_error *){0});
 	unchecked++;
 	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
+	expect_error("crnet_websocket_get_peer_address", crnet_websocket_get_peer_address((crnet_websocket){0}, (crnet_address *){0}));
+	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
 	expect_error("crnet_websocket_recv", crnet_websocket_recv((crnet_websocket){0}, (void *){0}, (uint64_t){0}, (uint32_t){0}, (uint64_t *){0}, (CRNET_WEBSOCKET_MESSAGE *){0}, (_Bool *){0}));
 	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
 	expect_error("crnet_websocket_send", crnet_websocket_send((crnet_websocket){0}, (CRNET_WEBSOCKET_MESSAGE){0}, (const void *){0}, (uint64_t){0}, (uint32_t){0}));
 	calls++;
+#endif
 	(void)crperf_catch_current_clock_cycle();
 	calls++;
 	(void)crperf_get_current_time_milliseconds();
