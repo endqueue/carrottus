@@ -2194,6 +2194,11 @@ card X25: Windows and Linux owed), from the approved draft as written:
   synchronization and GPU-assisted validation, no message (GPU-AV's notices
   of its own settings aside). ANV and NVK owed to the ThinkPad.
 
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`, its Progress): D3D12's half compiled as written
+  and run; Vulkan's run. Each adapter's dual-source line: yes on all
+  five; Vulkan's `dualSrcBlend` 1 and `maxFragmentDualSrcAttachments` 1 on
+  the Iris Xe and the A2000 (S50).
+
 ## Per-format capabilities (card S51, decided 2026-11-17: a)
 
 Found 2026-11-17 by A55's third critique round: Carrottus GPU reports no
@@ -2384,6 +2389,168 @@ different things; Metal's FloatRG11B10 and BGRA8 vertex formats mapped.
   Instance creation's time not measured here (owed to a quiet Release
   run); ANV and NVK owed to the ThinkPad.
 
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`, its Progress). Two fixes:
+  - **Vulkan's COPY** needed only the two transfer features, which the
+    packed 4:2:2 formats (`G8B8G8R8_422`, `B8G8R8G8_422`) have on the Iris
+    Xe and the A2000, though `vkGetPhysicalDeviceImageFormatProperties`
+    refuses an image of them; an image made anyway had no memory to bind
+    (the access violation in `igvk64.dll` under `vkBindImageMemory`,
+    2026-11-24). COPY now also needs that answer (an optimal 2D image,
+    both transfer usages; `crgpuvulkancontext.c`).
+  - `crgpu_objects_test`: views only of images a view serves (Vulkan's
+    04441), integer loads `[format("unknown")]`, the storage stage
+    forgetting a drawn depth (NVIDIA's Vulkan driver gives D16 and D32
+    STORAGE).
+  The table, every slot with a bit on any adapter (bits as in the header:
+  SAMPLED 0x1, FILTERED 0x2, STORAGE 0x4, COLOR_ATTACHMENT 0x8, BLEND 0x10,
+  DEPTH_STENCIL_ATTACHMENT 0x20, VERTEX 0x40, COPY 0x80, STORAGE_READ
+  0x100):
+
+| # | format | Iris Xe D3D12 | A2000 D3D12 | WARP D3D12 | Iris Xe Vulkan | A2000 Vulkan |
+|---|---|---|---|---|---|---|
+| 1 | R32G32B32A32_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 2 | R32G32B32A32_FLOAT | 1df | 1df | 1df | 1df | 1df |
+| 3 | R32G32B32A32_UINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 4 | R32G32B32A32_SINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 5 | R32G32B32_TYPELESS | 080 | 080 | 080 | 080 | 000 |
+| 6 | R32G32B32_FLOAT | 0c3 | 0c1 | 0db | 0c1 | 040 |
+| 7 | R32G32B32_UINT | 0c1 | 0c1 | 0c9 | 0c1 | 040 |
+| 8 | R32G32B32_SINT | 0c1 | 0c1 | 0c9 | 0c1 | 040 |
+| 9 | R16G16B16A16_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 10 | R16G16B16A16_FLOAT | 1df | 1df | 1df | 1df | 1df |
+| 11 | R16G16B16A16_UNORM | 1df | 1df | 1df | 1df | 1df |
+| 12 | R16G16B16A16_UINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 13 | R16G16B16A16_SNORM | 1df | 1df | 1df | 1df | 1df |
+| 14 | R16G16B16A16_SINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 15 | R32G32_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 16 | R32G32_FLOAT | 1df | 1df | 1df | 1df | 1df |
+| 17 | R32G32_UINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 18 | R32G32_SINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 20 | D32_FLOAT_S8X24_UINT | 023 | 023 | 023 | 023 | 023 |
+| 23 | R10G10B10A2_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 24 | R10G10B10A2_UNORM | 0df | 1df | 1df | 1df | 1df |
+| 25 | R10G10B10A2_UINT | 0cd | 1cd | 1cd | 1cd | 1cd |
+| 26 | R11G11B10_FLOAT | 0df | 1df | 1df | 19f | 1df |
+| 27 | R8G8B8A8_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 28 | R8G8B8A8_UNORM | 1df | 1df | 1df | 1df | 1df |
+| 29 | R8G8B8A8_UNORM_SRGB | 09b | 09b | 09b | 09b | 09b |
+| 30 | R8G8B8A8_UINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 31 | R8G8B8A8_SNORM | 1df | 1df | 1df | 1df | 1df |
+| 32 | R8G8B8A8_SINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 33 | R16G16_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 34 | R16G16_FLOAT | 1df | 1df | 1df | 1df | 1df |
+| 35 | R16G16_UNORM | 1df | 1df | 1df | 1df | 1df |
+| 36 | R16G16_UINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 37 | R16G16_SNORM | 1df | 1df | 1df | 1df | 1df |
+| 38 | R16G16_SINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 39 | R32_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 40 | D32_FLOAT | 0a3 | 0a3 | 0a3 | 0a3 | 1a7 |
+| 41 | R32_FLOAT | 1df | 1df | 1df | 1df | 1df |
+| 42 | R32_UINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 43 | R32_SINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 45 | D24_UNORM_S8_UINT | 023 | 023 | 023 | 023 | 023 |
+| 48 | R8G8_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 49 | R8G8_UNORM | 1df | 1df | 1df | 1df | 1df |
+| 50 | R8G8_UINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 51 | R8G8_SNORM | 1df | 1df | 1df | 1df | 1df |
+| 52 | R8G8_SINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 53 | R16_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 54 | R16_FLOAT | 1df | 1df | 1df | 1df | 1df |
+| 55 | D16_UNORM | 0a3 | 0a3 | 0a3 | 0a3 | 1a7 |
+| 56 | R16_UNORM | 1df | 1df | 1df | 1df | 1df |
+| 57 | R16_UINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 58 | R16_SNORM | 1df | 1df | 1df | 1df | 1df |
+| 59 | R16_SINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 60 | R8_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 61 | R8_UNORM | 1df | 1df | 1df | 1df | 1df |
+| 62 | R8_UINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 63 | R8_SNORM | 1df | 1df | 1df | 1df | 1df |
+| 64 | R8_SINT | 1cd | 1cd | 1cd | 1cd | 1cd |
+| 65 | A8_UNORM | 080 | 080 | 080 | 080 | 080 |
+| 67 | R9G9B9E5_SHAREDEXP | 083 | 083 | 19f | 083 | 083 |
+| 68 | R8G8_B8G8_UNORM | 080 | 080 | 080 | 000 | 000 |
+| 69 | G8R8_G8B8_UNORM | 080 | 080 | 080 | 000 | 000 |
+| 70 | BC1_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 71 | BC1_UNORM | 083 | 083 | 083 | 083 | 083 |
+| 72 | BC1_UNORM_SRGB | 083 | 083 | 083 | 083 | 083 |
+| 73 | BC2_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 74 | BC2_UNORM | 083 | 083 | 083 | 083 | 083 |
+| 75 | BC2_UNORM_SRGB | 083 | 083 | 083 | 083 | 083 |
+| 76 | BC3_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 77 | BC3_UNORM | 083 | 083 | 083 | 083 | 083 |
+| 78 | BC3_UNORM_SRGB | 083 | 083 | 083 | 083 | 083 |
+| 79 | BC4_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 80 | BC4_UNORM | 083 | 083 | 083 | 083 | 083 |
+| 81 | BC4_SNORM | 083 | 083 | 083 | 083 | 083 |
+| 82 | BC5_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 83 | BC5_UNORM | 083 | 083 | 083 | 083 | 083 |
+| 84 | BC5_SNORM | 083 | 083 | 083 | 083 | 083 |
+| 85 | B5G6R5_UNORM | 09b | 09b | 1df | 09b | 09b |
+| 86 | B5G5R5A1_UNORM | 09b | 09b | 1df | 09b | 09b |
+| 87 | B8G8R8A8_UNORM | 1df | 1df | 1df | 1df | 1df |
+| 88 | B8G8R8X8_UNORM | 080 | 080 | 080 | 080 | 080 |
+| 89 | R10G10B10_XR_BIAS_A2_UNORM | 080 | 080 | 080 | 000 | 000 |
+| 90 | B8G8R8A8_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 91 | B8G8R8A8_UNORM_SRGB | 09b | 09b | 09b | 09b | 09b |
+| 92 | B8G8R8X8_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 93 | B8G8R8X8_UNORM_SRGB | 080 | 080 | 080 | 080 | 080 |
+| 94 | BC6H_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 95 | BC6H_UF16 | 083 | 083 | 083 | 083 | 083 |
+| 96 | BC6H_SF16 | 083 | 083 | 083 | 083 | 083 |
+| 97 | BC7_TYPELESS | 080 | 080 | 080 | 080 | 080 |
+| 98 | BC7_UNORM | 083 | 083 | 083 | 083 | 083 |
+| 99 | BC7_UNORM_SRGB | 083 | 083 | 083 | 083 | 083 |
+| 100 | AYUV | 080 | 080 | 080 | 000 | 000 |
+| 101 | Y410 | 080 | 080 | 080 | 000 | 000 |
+| 102 | Y416 | 080 | 080 | 080 | 000 | 000 |
+| 107 | YUY2 | 080 | 080 | 080 | 000 | 000 |
+| 108 | Y210 | 080 | 080 | 080 | 000 | 000 |
+| 109 | Y216 | 080 | 080 | 080 | 000 | 000 |
+| 111 | AI44 | 000 | 080 | 000 | 000 | 000 |
+| 112 | IA44 | 000 | 080 | 000 | 000 | 000 |
+| 113 | P8 | 000 | 080 | 080 | 000 | 000 |
+| 114 | A8P8 | 000 | 080 | 080 | 000 | 000 |
+| 115 | B4G4R4A4_UNORM | 09b | 083 | 1df | 09b | 083 |
+| 1000 | ASTC_4X4_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1001 | ASTC_4X4_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1002 | ASTC_5X4_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1003 | ASTC_5X4_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1004 | ASTC_5X5_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1005 | ASTC_5X5_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1006 | ASTC_6X5_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1007 | ASTC_6X5_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1008 | ASTC_6X6_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1009 | ASTC_6X6_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1010 | ASTC_8X5_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1011 | ASTC_8X5_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1012 | ASTC_8X6_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1013 | ASTC_8X6_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1014 | ASTC_8X8_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1015 | ASTC_8X8_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1016 | ASTC_10X5_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1017 | ASTC_10X5_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1018 | ASTC_10X6_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1019 | ASTC_10X6_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1020 | ASTC_10X8_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1021 | ASTC_10X8_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1022 | ASTC_10X10_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1023 | ASTC_10X10_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1024 | ASTC_12X10_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1025 | ASTC_12X10_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+| 1026 | ASTC_12X12_UNORM | 000 | 000 | 000 | 083 | 000 |
+| 1027 | ASTC_12X12_UNORM_SRGB | 000 | 000 | 000 | 083 | 000 |
+
+  Read from it: R32G32B32_FLOAT is a vertex format alone over Vulkan on
+  the A2000 (0x040); the packed 4:2:2 formats COPY over D3D12 and nothing
+  over Vulkan; the Iris Xe has every ASTC format over Vulkan (0x083),
+  against what was expected; WARP's B5G6R5 reports VERTEX (0x1df) and its
+  vertex fetch reads 0 (`crgpu_objects_test`'s 3 failures on WARP, a
+  driver fact). B5G6R5's word 0xf800 on every adapter that renders it.
+  D3D12's COPY of D16_UNORM and D32_FLOAT: the whole 4 x 4 image round
+  trips byte for byte on all three adapters; a partial region wasn't
+  tried (the copy stage copies whole images), still owed. Instance
+  creation's time: see the measurement line below.
+
 ## A copy's buffer rows shorter than the image's (card S52, decided 2026-11-17: a)
 
 Found 2026-11-17 by S48's build: a copy's `buffer_row_length` or
@@ -2465,6 +2632,18 @@ changed, and Vulkan's and D3D12's files are untouched.
   passing under every validation mode. RADV can't make a G8R8_G8B8_UNORM
   image (`CR_RESULT_API_SPECIFIC_FAILURE`, table bits 0), so the packed
   2 x 1 case skipped there.
+
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`, its Progress): the D3D12 half compiled as
+  written. D3D12's 12-byte texels (R32G32B32): `crgpu_image_get_buffer_copy_size()`
+  gave GetCopyableFootprints' 256-byte pitch, 21.3 texels, which no copy
+  desc can name, so every such copy was refused against the header's
+  promise; the pitch is now a multiple of 256 and of the block's bytes
+  (768; every other size unchanged), `crgpu.h`'s sentence with it. S52's
+  refusals and round trips pass on every adapter. Under synchronization
+  validation S52's test writes one image region twice and one buffer twice
+  in a list with nothing between (10 writes after writes, 4 reads after
+  writes, both GPUs): no barrier of Carrottus GPU's orders two transfer
+  writes, card S109 (the meta repo's `DECISIONS.md`).
 
 ## Indirect dispatch (card A15, decided 2026-10-28; draft approved 2026-11-18)
 
@@ -2617,6 +2796,16 @@ public change.
   `MeshletInstancing`, which split their dispatches at the rule's limit.
   ANV and NVK owed to the ThinkPad.
 
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`, its Progress): the D3D12 half compiled as
+  written, Vulkan's run. `test_dispatch_indirect` passes on every adapter,
+  D3D12 and Vulkan, the BUNDLE refusal included. **Card S57 seen** on the
+  A2000 over Vulkan, which has a family of compute, transfer and sparse
+  binding: `VUID-vkCmdPipelineBarrier-srcStageMask-06461` and
+  `dstStageMask-06462`, 8 a run (`VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT` in
+  a compute list's barrier). Not fixed: the card is undecided. The Iris Xe
+  has no compute-only family, so its lists ran on the graphics family and
+  show none.
+
 ## A recording dropped without a submit (card S53, decided 2026-11-18: a)
 
 Found 2026-11-17 and 18 by a caller's GPU tests: on Metal, a command list
@@ -2716,6 +2905,12 @@ two-thread test cut to 3 rounds of 20); a second caller's 173 ctests (171
 run in Release). `check.sh abi` shows no change. **Owed:** Windows 11 and
 Fedora run the new test over D3D12 and Vulkan (no backend file changed
 there; the test is backend-neutral and holds every list's contract).
+
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`, its Progress): `begun_again_without_submit()`
+  passes on every adapter over D3D12 and Vulkan, no hang. D3D12's debug
+  layer reports four [527]/[538] a run on every adapter: its image barriers
+  take the state before from what was last *recorded*, and the dropped
+  recordings leave it wrong. Card S108 (the meta repo's `DECISIONS.md`).
 
 ## Compute that overlaps on Metal (card S60, decided 2026-11-20: a)
 

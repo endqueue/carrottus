@@ -8205,8 +8205,10 @@ CR_RESULT crgpu_command_list_copy_buffer_to_image(
  * A row is a row of blocks (crgpu_format_get_texel_block()), so the row
  * pitch is at least ceil(level width / block width) times the block's
  * bytes, and the total covers ceil(level height / block height) rows a
- * layer of depth 1. D3D12's row pitch is that rounded up to 256 bytes;
- * Vulkan's and Metal's is that, tight. Either is a multiple of
+ * layer of depth 1. D3D12's row pitch is that rounded up to a multiple of
+ * 256 bytes that is also whole blocks (a multiple of 256 for a block of 1,
+ * 2, 4, 8 or 16 bytes; of 768 for a 12-byte texel, R32G32B32); Vulkan's and Metal's is that,
+ * tight. Either is a multiple of
  * crgpu_image_get_buffer_copy_row_pitch_alignment(), so the caller can
  * allocate a correctly sized staging buffer without hardcoding backend
  * rules. The row length a copy then takes, in texels, is

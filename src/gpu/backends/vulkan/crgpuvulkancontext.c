@@ -457,8 +457,17 @@ static CRGPU_FORMAT_CAPABILITIES crgpuvulkan___format_capabilities(VkPhysicalDev
             !crgpu___internal_format_is_integer(format))
             caps |= CRGPU_FORMAT_CAPABILITY_RESOLVE;
     }
-    if ((tiling & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) && (tiling & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT))
-        caps |= CRGPU_FORMAT_CAPABILITY_COPY;
+    // A copy needs an image of the format to copy: the transfer features
+    // and an optimal 2D image made with both transfer usages. A format can
+    // have the features and no such image (the packed 4:2:2 ones on the
+    // Iris Xe, 2026-11-29: vkCreateImage refused them and the image then
+    // made had no memory to bind).
+    if ((tiling & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) && (tiling & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT)) {
+        VkImageFormatProperties image = {0};
+        if (vkGetPhysicalDeviceImageFormatProperties(physicalDevice, vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &image) == VK_SUCCESS)
+            caps |= CRGPU_FORMAT_CAPABILITY_COPY;
+    }
     return caps;
 }
 

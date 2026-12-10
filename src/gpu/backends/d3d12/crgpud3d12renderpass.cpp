@@ -448,9 +448,22 @@ CR_RESULT crgpu_command_list_copy_image_to_buffer(
 	return CR_SUCCESS;
 }
 
-// GetCopyableFootprints reports D3D12's actual required (already-aligned)
-// row pitch and total buffer size for the given mip level — unlike the raw
-// copy commands above, this always returns a portably-correct value.
+// A row of blocks rounded up to a multiple of both D3D12's 256-byte pitch
+// and the block's bytes, so the copy desc's row length in texels
+// (row_pitch / block bytes * block width, crgpu.h) is whole and gives this
+// pitch back. For a block of 1, 2, 4, 8 or 16 bytes that is GetCopyableFootprints'
+// RowPitch; for a 12-byte texel (R32G32B32) GetCopyableFootprints' 256 is
+// 21.3 texels, which no copy desc can name, and this is 768. The total is
+// D3D12's shape: every row of every slice at the pitch, the last row tight.
+static uint64_t crgpu_d3d12_gcd(uint64_t a, uint64_t b) {
+	while (b) {
+		const uint64_t t = a % b;
+		a                = b;
+		b                = t;
+	}
+	return a;
+}
+
 void crgpu_image_get_buffer_copy_size(
     crgpu_image image,
     uint32_t mip_level,
@@ -462,7 +475,8 @@ void crgpu_image_get_buffer_copy_size(
 		return;
 	// A planar format has no one texel block: no copy takes it, and the
 	// layout is 0, as on Vulkan and Metal.
-	if (crgpu___internal_texel_block(image->_desc.format).bytes == 0) {
+	const crgpu___texel_block block = crgpu___internal_texel_block(image->_desc.format);
+	if (block.bytes == 0) {
 		if (out_row_pitch)
 			*out_row_pitch = 0;
 		if (out_total_size)
@@ -470,17 +484,16 @@ void crgpu_image_get_buffer_copy_size(
 		return;
 	}
 
-	D3D12_RESOURCE_DESC resDesc = image->_d3d_resource_desc;
-	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
-	UINT64 totalBytes = 0;
-
-	image->_device->_d3d_device->GetCopyableFootprints(
-	    &resDesc, mip_level, 1, 0, &footprint, nullptr, nullptr, &totalBytes);
+	uint64_t tight_row = 0, tight_total = 0;
+	crgpu___internal_tight_copy_size(&image->_desc, mip_level, &tight_row, &tight_total);
+	const uint64_t multiple = (uint64_t)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT / crgpu_d3d12_gcd(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, block.bytes) * block.bytes;
+	const uint64_t row_pitch = (tight_row + multiple - 1) / multiple * multiple;
+	const uint64_t rows      = tight_total / tight_row; // rows of blocks times slices
 
 	if (out_row_pitch)
-		*out_row_pitch = footprint.Footprint.RowPitch;
+		*out_row_pitch = row_pitch;
 	if (out_total_size)
-		*out_total_size = totalBytes;
+		*out_total_size = row_pitch * (rows - 1) + tight_row;
 }
 
 CR_RESULT crgpu_image_get_buffer_copy_offset_alignment(

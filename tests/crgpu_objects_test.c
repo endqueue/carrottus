@@ -6016,13 +6016,16 @@ static void caps_check_load(caps_run *r, caps_image *image, caps_class c, const 
 	caps_layout layout;
 	if (content->depth_known) {
 		uint32_t wrong = 0;
+		float first = 0.0f;
 		for (uint32_t t = 0; t < 16; ++t) {
 			float d;
 			memcpy(&d, out + t * 16, sizeof(d));
+			if (t == 0)
+				first = d;
 			wrong += fabsf(d - ((t % 4) < 2 ? content->depth_left : content->depth_right)) > 1e-3f;
 		}
 		if (wrong)
-			fprintf(stderr, "  %s: %u depths loaded wrong\n", name, wrong);
+			fprintf(stderr, "  %s: %u depths loaded wrong (texel 0 %g, expected %g)\n", name, wrong, (double)first, (double)content->depth_left);
 		CHECK(wrong == 0);
 		++r->compared;
 		return;
@@ -6618,6 +6621,9 @@ static void caps_b5g6r5(caps_run *r, CRGPU_FORMAT_CAPABILITIES caps) {
 		caps_to(r->cmd, &image, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
 		crgpu_image_buffer_copy_desc copy;
 		memset(&copy, 0, sizeof(copy));
+		// The row length from the size query's pitch (crgpu.h): a tight
+		// 2-byte row (0) is refused where the pitch is 256-aligned (D3D12).
+		copy.buffer_row_length = (uint32_t)(row_pitch / 2);
 		copy.array_layer_count = 1;
 		copy.width = copy.height = copy.depth = 1;
 		CHECK(crgpu_command_list_copy_image_to_buffer(r->cmd, image.image, readback, &copy) == CR_SUCCESS);
@@ -8378,15 +8384,22 @@ static void test_copy_rows(crgpu_adapter adapter, CRGPU_FEATURES supported) {
 		printf("crgpu_objects_test: copy rows: no BC on the adapter, the BC7 cases skipped\n");
 	}
 	{
-		// A packed 2 x 1 block, where the image can be made.
+		// A packed 2 x 1 block, where the adapter copies the format (card
+		// S51's COPY): making an image a device can't make is the caller's
+		// fault, which Vulkan's validation reports and a driver may answer
+		// with an image it can't bind (the Iris Xe's, 2026-11-29).
 		rows_image pair;
-		CR_RESULT made = CR_SUCCESS;
-		if (rows_image_make(&r, &pair, CRGPU_FORMAT_G8R8_G8B8_UNORM, CRGPU_IMAGE_TYPE_2D, 4, 4, 1, 1, 1,
+		CR_RESULT made = CR_RESULT_GPU_INVALID_FORMAT;
+		CRGPU_FORMAT_CAPABILITIES packed = 0;
+		CHECK(crgpu_adapter_get_format_capabilities(adapter, CRGPU_FORMAT_G8R8_G8B8_UNORM, &packed) == CR_SUCCESS);
+		if ((packed & CRGPU_FORMAT_CAPABILITY_COPY) &&
+		    rows_image_make(&r, &pair, CRGPU_FORMAT_G8R8_G8B8_UNORM, CRGPU_IMAGE_TYPE_2D, 4, 4, 1, 1, 1,
 		                    CRGPU_IMAGE_USAGE_TRANSFER_SRC | CRGPU_IMAGE_USAGE_TRANSFER_DST, &made)) {
 			rows_case(&r, &pair, rows_region(0, 0, 0, 4, 4, 1, 1, 0, 2, 0), CR_RESULT_GPU_COPY_ROW_LENGTH_TOO_SHORT, "G8R8_G8B8, row length 2 of 4");
 			crgpu_image_destroy(pair.image);
 		} else {
-			printf("crgpu_objects_test: copy rows: no G8R8_G8B8_UNORM image here (%s), the packed 2 x 1 case skipped\n", cr_result_str(made));
+			printf("crgpu_objects_test: copy rows: no G8R8_G8B8_UNORM image here (COPY 0x%03x, %s), the packed 2 x 1 case skipped\n", (unsigned)packed,
+			       cr_result_str(made));
 		}
 	}
 	{

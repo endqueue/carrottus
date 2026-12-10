@@ -69,10 +69,13 @@ static void crgpu_d3d12_fill_uav(
 		uav.Texture1DArray.ArraySize       = (UINT)sr.array_layer_count;
 		break;
 	case CRGPU_IMAGE_VIEW_TYPE_3D:
+		// A 3D view is the whole image (crgpu.h): every slice of the level, as
+		// Vulkan's and Metal's 3D views are. A 3D image has one layer, so the
+		// range's layers name nothing here; -1 is all slices from the first.
 		uav.ViewDimension         = D3D12_UAV_DIMENSION_TEXTURE3D;
 		uav.Texture3D.MipSlice    = (UINT)sr.base_mip_level;
-		uav.Texture3D.FirstWSlice = (UINT)sr.base_array_layer;
-		uav.Texture3D.WSize       = (UINT)sr.array_layer_count;
+		uav.Texture3D.FirstWSlice = 0;
+		uav.Texture3D.WSize       = (UINT)-1;
 		break;
 	case CRGPU_IMAGE_VIEW_TYPE_2D_ARRAY:
 		uav.ViewDimension                  = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
@@ -471,10 +474,11 @@ CR_RESULT crgpu_image_view_create(
 			rtv.Texture1DArray.ArraySize       = (UINT)sr.array_layer_count;
 			break;
 		case CRGPU_IMAGE_VIEW_TYPE_3D:
+			// The whole image, every slice of the level, as the UAV's.
 			rtv.ViewDimension         = D3D12_RTV_DIMENSION_TEXTURE3D;
 			rtv.Texture3D.MipSlice    = (UINT)sr.base_mip_level;
-			rtv.Texture3D.FirstWSlice = (UINT)sr.base_array_layer;
-			rtv.Texture3D.WSize       = (UINT)sr.array_layer_count;
+			rtv.Texture3D.FirstWSlice = 0;
+			rtv.Texture3D.WSize       = (UINT)-1;
 			break;
 		case CRGPU_IMAGE_VIEW_TYPE_2D_ARRAY:
 			rtv.ViewDimension                  = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
