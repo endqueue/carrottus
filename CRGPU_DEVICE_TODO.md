@@ -1257,7 +1257,8 @@ refused where the surface can't take it, with a query to choose by:
   requires and the most dynamic bindings a layout may have (D3D12's root
   signature is small), and refuses a misaligned offset or one too many,
   reported through S2's callback, never rounding. **Built on Linux
-  2026-11-30; not verified yet on Windows and Metal** (crgpusamples 01,
+  2026-11-30, on Windows 2026-12-10 (below, A4); not verified yet on
+  Metal** (crgpusamples 01,
   Part 4: `CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC`,
   `CRGPU_ADAPTER_PROPERTIES::max_dynamic_uniform_buffers`,
   `crgpu_command_list_bind_graphics_descriptor_sets_dynamic()` and
@@ -1269,7 +1270,7 @@ refused where the surface can't take it, with a query to choose by:
   built, decided 2026-12-01 with you, a).
 - **MSAA and resolve. Decided 2026-10-28 with the user (card A4):** a
   translation of what all three APIs have. **Built on Linux 2026-12-01;
-  not verified yet on Windows and Metal** (0.7.0, Vulkan on RADV;
+  not verified yet on Metal** (0.7.0, Vulkan on RADV;
   `../prompts/crgpusamples_01_record.md`, Part 5): chained structs
   (`crgpu_image_multisample_desc`, `crgpu_graphics_pipeline_multisample_desc`
   with alpha to coverage, `crgpu_rendering_resolve_desc`,
@@ -1319,6 +1320,20 @@ refused where the surface can't take it, with a query to choose by:
   modes, Metal's depth resolve filter), each reported per device. Names
   are illustrative; the field placement follows the headers when built.
   A sample per backend, its readback checked.
+  **Built on Windows 2026-12-10** (0.7.0's D3D12 half and Vulkan there,
+  the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0;
+  `../prompts/windows_sync_followups_record.md`): a pass whose depth view
+  is read-only names it in `BeginRenderPass`'s flags (`BIND_READ_ONLY_DEPTH`,
+  `_STENCIL`; the debug layer's [1377]); `crgpu_objects_test`'s cases kept
+  `crgpu_image_create()`'s first-use rule and binding order (attachment
+  and resolve images cleared first, the compute pipeline bound before its
+  sets, readbacks mapped by the copy size's total), which Vulkan had let
+  pass; then every check passing on the Iris Xe and the A2000 over D3D12
+  (the debug layer's only messages card S108's) and Vulkan (validation
+  silent). WARP reports MIN and MAX depth resolve (OPTIONS2's tier 2) and
+  removes its device at the first one (DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+  no debug layer message, with or without D3D12 render passes): open, a
+  WARP fact or a backend rule not yet found.
 - **Stencil test state. Decided 2026-10-28 with the user (card A5):**
   `crgpu_graphics_pipeline_desc` takes a stencil state - enable, compare
   function, pass, fail and depth-fail operations for front and back faces,
@@ -1334,8 +1349,8 @@ refused where the surface can't take it, with a query to choose by:
   `CR_RESULT_GPU_INVALID_STENCIL_OP`, `crgpu_command_list_set_stencil_reference()`
   (one reference, `uint8_t`); `crgpu_objects_test`'s faces, references and
   masks read back and every refusal in order; the sample is
-  `crgpusamples`' StencilOutline. **Not verified yet on Windows and
-  Metal** (written, not compiled); the shapes as built kept, card S86, decided 2026-11-30 with
+  `crgpusamples`' StencilOutline. Built on Windows 2026-12-10 (A4's
+  line). **Not verified yet on Metal** (written, not compiled); the shapes as built kept, card S86, decided 2026-11-30 with
   you (a: all eleven).
 - **Read-only depth layouts. Decided 2026-10-28 with the user (card
   A11):** `CRGPU_IMAGE_LAYOUT` gains read-only depth and depth-stencil
@@ -1354,8 +1369,8 @@ refused where the surface can't take it, with a query to choose by:
   `crgpu_read_only_depth_misuse` under `tests/run_validated.sh`; D3D12's
   image states tracked per plane for the mixed layouts; four cases read
   back by `crgpu_objects_test`; the sample is `crgpusamples`'
-  SoftParticles. **Not verified yet on Windows and Metal** (written, not
-  compiled); the shapes as built kept, card S86, decided 2026-11-30 with
+  SoftParticles. Built on Windows 2026-12-10 (A4's line). **Not verified
+  yet on Metal** (written, not compiled); the shapes as built kept, card S86, decided 2026-11-30 with
   you (a: all eleven).
 - **What a format supports. Decided 2026-10-28 with the user (card
   A13):** one query per device and format, taking in A4's sample counts.
@@ -3109,10 +3124,17 @@ caller's own tests and captures passing on it, and the caller's
 no-allocation test that raised card A84 passing in Release and Debug,
 alone and under `ctest -j 8`, 0 of ours in every steady state.
 
+**Built on Windows 2026-12-10** (the ThinkPad P1 Gen 5, Windows 11, MSVC
+19.51, Vulkan SDK 1.4.363.0; `../prompts/windows_sync_followups_record.md`):
+D3D12's half compiled once `crgpu_d3d12___flush_vertex_buffers` and
+`crgpu_d3d12___vertex_strides_bound` were declared with the C linkage
+their definitions have (MSVC's C2732); `windows-d3d12` and
+`windows-vulkan`, Debug and Release, with no warning; 35 of 36 ctests
+each (`cr_noalloc_tests`' traced connect, card N26);
+`crgpu_objects_test` on the Iris Xe and the A2000 over both backends,
+every check passing; callers' tests (rabbittustests, Linxer) over it.
+
 **Not verified yet:**
-- Windows: D3D12 (the slots on the list, their dirty mask flushed at
-  each draw, the index view at the bind; never compiled), and the
-  Vulkan build there; every adapter.
 - The Mac: Metal (never compiled); Q4's vertex offset alignment; and
   Metal sets vertex buffers only on an open render encoder, so a bind
   made before `begin_rendering`, or carried across passes, is lost there

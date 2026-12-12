@@ -695,6 +695,9 @@ void crgpu_command_list_begin_rendering(
 	// descriptor, so it's created once on first use and reused thereafter.
 	D3D12_RENDER_PASS_DEPTH_STENCIL_DESC dsDesc = {};
 	bool hasDepth = (desc->depth_attachment.image_view != nullptr);
+	// The pass's flags name each read-only aspect the view has: D3D12
+	// refuses a read-only view in a pass that doesn't say so ([1377]).
+	D3D12_RENDER_PASS_FLAGS passFlags = D3D12_RENDER_PASS_FLAG_NONE;
 
 	if (hasDepth) {
 		crgpu_image_view_d3d12 *depthView =
@@ -715,11 +718,15 @@ void crgpu_command_list_begin_rendering(
 		// states; its contents are preserved (the load and store ops were
 		// checked to be LOAD and STORE).
 		D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = depthView->_d3d_view_desc._dsv;
-		if (crgpu___internal_layout_depth_read_only(depthLayout))
+		if (crgpu___internal_layout_depth_read_only(depthLayout)) {
 			dsvDesc.Flags |= D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+			passFlags |= D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_DEPTH;
+		}
 		if (crgpu___internal_layout_stencil_read_only(depthLayout) &&
-		    crgpu_d3d12_format_plane_count(depthView->_d3d_view_desc._dsv.Format) == 2)
+		    crgpu_d3d12_format_plane_count(depthView->_d3d_view_desc._dsv.Format) == 2) {
 			dsvDesc.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+			passFlags |= D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_STENCIL;
+		}
 		D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle =
 		    cmd->_dsv_heap->GetCPUDescriptorHandleForHeapStart();
 		device->CreateDepthStencilView(
@@ -855,7 +862,7 @@ void crgpu_command_list_begin_rendering(
 	cmdList->BeginRenderPass(
 	    colorCount, colorCount > 0 ? rtDescs : nullptr,
 	    hasDepth ? &dsDesc : nullptr,
-	    D3D12_RENDER_PASS_FLAG_NONE);
+	    passFlags);
 	cmd->_using_render_pass = true;
 	cmd->_rendering_active  = true;
 }

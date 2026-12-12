@@ -554,9 +554,10 @@ GameInput and evdev builds were not run.
   to S88). **Built on Linux 2026-11-30 and 12-01** (Vulkan on the RX 7800
   XT, RADV: `crgpu_objects_test`, `crgpu_device_test`, `cr_misuse_tests`
   and `cr_noalloc_tests` under validation and synchronization validation
-  through `tests/run_validated.sh`, ASan and Release); **not verified yet
-  on Windows and Metal** (D3D12 and Metal written, not compiled; the list
-  is `../prompts/crgpusamples_01_not_verified.md`).
+  through `tests/run_validated.sh`, ASan and Release); **built on Windows
+  2026-12-10** (D3D12 and Vulkan, `CRGPU_DEVICE_TODO.md`'s A4 line);
+  **not verified yet on Metal** (written, not compiled; the list is
+  `../prompts/crgpusamples_01_not_verified.md`).
   - A11: `CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY` and the two mixed
     layouts, `CRGPU_RESOURCE_STATE_DEPTH_READ`, and
     `crgpu_rendering_depth_read_only_desc` chained onto the begin desc.
@@ -593,8 +594,9 @@ GameInput and evdev builds were not run.
   on the RX 7800 XT, RADV: every ctest in Debug, Release, ASan and TSan,
   under validation and synchronization validation, the GPU tests under
   GPU-AV; every caller moved and run on it, a caller's no-allocation
-  test passing); **not verified yet on Windows and Metal** (D3D12 and Metal
-  written, not compiled; Metal's vertex offset alignment, Q4, and its
+  test passing); **built on Windows 2026-12-10** (`CRGPU_DEVICE_TODO.md`,
+  A84); **not verified yet on Metal** (written, not compiled; Metal's
+  vertex offset alignment, Q4, and its
   vertex binds kept across render encoders, to confirm at the Mac's port
   pass). The record is `../prompts/crgpu_vertex_index_bind_record.md`.
 - **Native escape hatches are interop-only.** `crgpu_vulkan_natives.h` /

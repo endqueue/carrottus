@@ -463,6 +463,9 @@ typedef struct crgpu_command_list_t {
 	eq::array<D3D12_GPU_VIRTUAL_ADDRESS> _scratch_addresses;
 } crgpu_command_list_d3d12;
 
+// Defined in crgpud3d12command.cpp, inside its extern "C" block, so C
+// linkage here as there (crgpud3d12shader.cpp calls the second).
+extern "C" {
 // Sets the dirty vertex buffer slots' views (crgpu_command_list_d3d12::_vb_dirty)
 // with the bound pipeline's strides, by one IASetVertexBuffers over the
 // slots from the lowest dirty one to the highest; called by every draw
@@ -472,6 +475,7 @@ void crgpu_d3d12___flush_vertex_buffers(crgpu_command_list_d3d12 *cmd);
 // Takes [strides], the graphics pipeline just bound's per slot, marking
 // dirty each bound slot whose view was set with another stride.
 void crgpu_d3d12___vertex_strides_bound(crgpu_command_list_d3d12 *cmd, const UINT *strides);
+}
 
 // [state] as a barrier recorded on [cmd] may name it. A compute list takes
 // no state only the pixel shader reads (D3D12's table of the states each
