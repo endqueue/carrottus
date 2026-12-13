@@ -257,6 +257,14 @@ Long-lived C APIs have these and carrottus does not:
   build's checks do; an enum checked where the caller can be refused) or
   refused with a code; the print goes. A change to public calls: a draft
   first. Not started.
+  Seen 2026-12-13 by a caller's out-of-memory sweep (every allocation of a
+  frame failed in turn through the caller's allocator; the workspace's
+  run records of that day): the arrays a recording
+  call converts the caller's into and keeps on the list (scissors,
+  viewports, vertex buffers, barriers) fail the same silent way, on Vulkan
+  and D3D12. On D3D12 a scissor not recorded drew with an empty one (debug
+  layer warning [695]) and barriers not recorded gave [527] at the next
+  submit, while every layer above reported the frame recorded.
 - **Before any shared build of carrottus** (not needed while it is static
   only): an export macro, default-hidden symbols, a `SOVERSION`, and symbol
   versioning or a `.def` file.
