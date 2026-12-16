@@ -7,7 +7,8 @@
  * and the task_module crgpu_graphics_pipeline_desc already declares given
  * a contract every backend keeps (card S93).
  *
- * DRAFT, 2026-12-01, for the user's approval (card S93). Not built.
+ * DRAFT, 2026-12-01. APPROVED 2026-12-16 by the user (card S93), every
+ * question as recommended. Not built.
  *
  * No version raise while carrottus' 0.7.0 is untagged (card X2): every
  * change below is listed against the ABI snapshot (./check.sh --update-abi

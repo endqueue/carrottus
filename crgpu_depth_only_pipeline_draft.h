@@ -4,7 +4,8 @@
  * maps, depth pre-passes), and each colour attachment's channels may be
  * masked from writing (the colour write mask). Card S89.
  *
- * DRAFT, 2026-12-01, for the user's approval (card S89). Not built.
+ * DRAFT, 2026-12-01. APPROVED 2026-12-16 by the user (card S89), Q1 to Q4
+ * each (a), as recommended. Not built.
  *
  * Found 2026-12-01 by a caller porting D3D12 samples to Carrottus GPU: a
  * shadow-map pass and a depth-bounds pass, both depth-only in their

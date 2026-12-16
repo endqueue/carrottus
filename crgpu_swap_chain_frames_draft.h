@@ -4,7 +4,8 @@
  * taken exactly or refused, with a query of the modes a surface offers
  * (card S95).
  *
- * DRAFT, 2026-12-01, for the user's approval (card S95). Not built.
+ * DRAFT, 2026-12-01. APPROVED 2026-12-16 by the user (card S95), every
+ * question as recommended. Not built.
  *
  * Found by a caller porting work onto Carrottus GPU (2026-11-30 and
  * 12-01): its frames in flight never overlapped on the GPU over Vulkan,

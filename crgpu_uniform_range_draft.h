@@ -4,7 +4,8 @@
  * descriptor is written, and Carrottus GPU's input arrays taken `const`
  * (card S96).
  *
- * DRAFT, 2026-12-01, for the user's approval (card S96). Not built.
+ * DRAFT, 2026-12-01. APPROVED 2026-12-16 by the user (card S96), every
+ * question as recommended. Not built.
  * Not compilable: it names types crgpu.h and crcore.h declare. Every
  * declaration below is marked [ADDED], [CHANGED] or [REMOVED]; nothing
  * unmarked changes. Once approved it is the contract; where building finds

@@ -4,7 +4,8 @@
  * arguments, as many as a 32-bit count in a buffer says when the list runs
  * (card S91; the "draw count from the GPU" card A15 deferred).
  *
- * DRAFT, 2026-12-01, for the user's approval (card S91). Not built.
+ * DRAFT, 2026-12-01. APPROVED 2026-12-16 by the user (card S91), every
+ * question as recommended. Not built.
  *
  * Deferred by card A15 (crgpu_dispatch_indirect_draft.h, pass 1, item 2:
  * "several from one buffer, and a count the GPU writes, are the deferred

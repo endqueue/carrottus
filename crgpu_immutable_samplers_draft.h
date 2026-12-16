@@ -3,7 +3,8 @@
  * the set-layout binding, as card S7 decided them, and the border colour a
  * sampler reads outside its texture, which no desc chooses today.
  *
- * DRAFT, 2026-12-01, for the user's approval (card S90). Not built.
+ * DRAFT, 2026-12-01. APPROVED 2026-12-16 by the user (card S90), every
+ * question as recommended. Not built.
  * Card S7 decided 2026-10-28 with the user: "immutable samplers go on the
  * set-layout binding, in the core API (not an EXT: every backend meets the
  * contract): native on Vulkan, folded into the root signature D3D12 builds

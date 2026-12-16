@@ -3,7 +3,8 @@
  * more than one kind of queue: which kinds will use a resource is declared
  * when it is created, and the backends make it usable there (card S94).
  *
- * DRAFT, 2026-12-01, for the user's approval (card S94). Not built.
+ * DRAFT, 2026-12-01. APPROVED 2026-12-16 by the user (card S94), every
+ * question as recommended. Not built.
  *
  * Found 2026-12-01 by a caller porting work: a buffer written by compute
  * dispatches on a COMPUTE queue and read as vertices on a DIRECT queue, the

@@ -4,7 +4,8 @@
  * using, so that a caller can size what it streams and caches before the
  * system starts paging or refusing allocations (card S92).
  *
- * DRAFT, 2026-12-01, for the user's approval (card S92). Not built.
+ * DRAFT, 2026-12-01. APPROVED 2026-12-16 by the user (card S92), every
+ * question as recommended. Not built.
  *
  * Found by a caller porting work to Carrottus GPU (2026-12-01): every
  * streaming design (textures by mip, geometry by distance, a cache of baked

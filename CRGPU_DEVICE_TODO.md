@@ -2218,7 +2218,7 @@ card X25: Windows and Linux owed), from the approved draft as written:
   synchronization and GPU-assisted validation, no message (GPU-AV's notices
   of its own settings aside). ANV and NVK owed to the ThinkPad.
 
-- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`, its Progress): D3D12's half compiled as written
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; the meta repo's Windows port pass of 2026-11-29 (its record named in `DECISIONS.md`'s S108 and S109 entries)): D3D12's half compiled as written
   and run; Vulkan's run. Each adapter's dual-source line: yes on all
   five; Vulkan's `dualSrcBlend` 1 and `maxFragmentDualSrcAttachments` 1 on
   the Iris Xe and the A2000 (S50).
@@ -2413,7 +2413,7 @@ different things; Metal's FloatRG11B10 and BGRA8 vertex formats mapped.
   Instance creation's time not measured here (owed to a quiet Release
   run); ANV and NVK owed to the ThinkPad.
 
-- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`, its Progress). Two fixes:
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; the meta repo's Windows port pass of 2026-11-29 (its record named in `DECISIONS.md`'s S108 and S109 entries)). Two fixes:
   - **Vulkan's COPY** needed only the two transfer features, which the
     packed 4:2:2 formats (`G8B8G8R8_422`, `B8G8R8G8_422`) have on the Iris
     Xe and the A2000, though `vkGetPhysicalDeviceImageFormatProperties`
@@ -2657,7 +2657,7 @@ changed, and Vulkan's and D3D12's files are untouched.
   image (`CR_RESULT_API_SPECIFIC_FAILURE`, table bits 0), so the packed
   2 x 1 case skipped there.
 
-- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`, its Progress): the D3D12 half compiled as
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; the meta repo's Windows port pass of 2026-11-29 (its record named in `DECISIONS.md`'s S108 and S109 entries)): the D3D12 half compiled as
   written. D3D12's 12-byte texels (R32G32B32): `crgpu_image_get_buffer_copy_size()`
   gave GetCopyableFootprints' 256-byte pitch, 21.3 texels, which no copy
   desc can name, so every such copy was refused against the header's
@@ -2820,7 +2820,7 @@ public change.
   `MeshletInstancing`, which split their dispatches at the rule's limit.
   ANV and NVK owed to the ThinkPad.
 
-- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`, its Progress): the D3D12 half compiled as
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; the meta repo's Windows port pass of 2026-11-29 (its record named in `DECISIONS.md`'s S108 and S109 entries)): the D3D12 half compiled as
   written, Vulkan's run. `test_dispatch_indirect` passes on every adapter,
   D3D12 and Vulkan, the BUNDLE refusal included. **Card S57 seen** on the
   A2000 over Vulkan, which has a family of compute, transfer and sparse
@@ -2930,7 +2930,7 @@ run in Release). `check.sh abi` shows no change. **Owed:** Windows 11 and
 Fedora run the new test over D3D12 and Vulkan (no backend file changed
 there; the test is backend-neutral and holds every list's contract).
 
-- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`, its Progress): `begun_again_without_submit()`
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, Windows 11, MSVC 19.51, Vulkan SDK 1.4.363.0; the meta repo's Windows port pass of 2026-11-29 (its record named in `DECISIONS.md`'s S108 and S109 entries)): `begun_again_without_submit()`
   passes on every adapter over D3D12 and Vulkan, no hang. D3D12's debug
   layer reports four [527]/[538] a run on every adapter: its image barriers
   take the state before from what was last *recorded*, and the dropped
@@ -3141,7 +3141,7 @@ their definitions have (MSVC's C2732); `windows-d3d12` and
 `windows-vulkan`, Debug and Release, with no warning; 35 of 36 ctests
 each (`cr_noalloc_tests`' traced connect, card N26);
 `crgpu_objects_test` on the Iris Xe and the A2000 over both backends,
-every check passing; callers' tests (rabbittustests, Linxer) over it.
+every check passing; callers' tests over it.
 
 **Not verified yet:**
 - The Mac: Metal compiled and run 2026-12-04 (`cf8cf11`;
@@ -3170,3 +3170,91 @@ Metal's seam. Approved as a draft before it is built.
 The device's shader-module and pipeline creation callable from more than
 one thread at once: words in the header's threading notes and the locks
 behind them, no ABI break, tested under TSan.
+
+## A pass's viewport and scissor (card S110, decided 2026-12-16 with the user: a)
+
+Found by a caller 2026-12-13 (the meta repo's `DECISIONS.md`, S110):
+a draw with no viewport or scissor set since the pass began is undefined on
+Vulkan (VUID-vkCmdDraw-None-07831/07832, then a driver crash), draws nothing
+on D3D12 and draws over the attachments on Metal. Owed: a draft (tier 1)
+of one rule on `crgpu_command_list_set_viewports()`,
+`crgpu_command_list_set_scissor_rects()`, the begin-rendering call and the
+draws: a draw reads the viewport and scissor set since its pass began; with
+either unset, what it draws is undefined. Carrottus sets neither at begin.
+Text only, no ABI change; a caller's own refusal of the breach is its own.
+
+## D3D12's image barriers from the caller's old layout (card S108, decided 2026-12-16 with the user: a)
+
+D3D12's backend takes a barrier's state before from its own tracking
+(`_current_state`, `_subresource_states`, `crgpud3d12renderpass.cpp`), moved
+as each barrier is recorded, so a recording dropped without a submit (S53) or
+lists submitted out of recording order leave it wrong: the debug layer's
+[527] and [538] on every adapter (the meta repo's `DECISIONS.md`, S108).
+Owed:
+- a draft (tier 1: no signature changes, the backend's barrier model) moving
+  image barriers to enhanced barriers (`ID3D12GraphicsCommandList7::Barrier`):
+  `LayoutBefore` from `old_layout`, UNDEFINED as
+  `D3D12_BARRIER_LAYOUT_UNDEFINED` with `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`,
+  the tracking removed; written on the build machine, "written, not compiled";
+- at a Windows pass (at the user's call, X65): `OPTIONS12`'s
+  `EnhancedBarriersSupported` read on the Iris Xe, RTX A2000 and WARP. If one
+  lacks it, states resolved at submit (the card's c) for such a device,
+  drafted then;
+- the build, with `crgpu_objects_test`'s `begun_again_without_submit()` and
+  Rend's `test_fog_records` silent under the debug layer.
+
+## Equal transfer states order transfers (card S109, decided 2026-12-16 with the user: a)
+
+Two copies writing the same bytes in one list (a buffer in COPY_DEST, an
+image in TRANSFER_DST) have nothing a caller can put between them: an entry
+with equal states does nothing but UNORDERED_ACCESS's,
+ACCELERATION_STRUCTURE_SCRATCH's and an image's GENERAL. Vulkan's
+synchronization validation reports a write after a write (10 a run in
+`crgpu_objects_test`, 4 reads after writes). Owed:
+- a draft (tier 1, an existing barrier's meaning): equal COPY_DEST, and
+  TRANSFER_DST, states order transfers: every earlier transfer write
+  complete before any later transfer access. Vulkan records a transfer
+  write to transfer read/write barrier; Metal nothing; D3D12 an enhanced
+  barrier's `D3D12_BARRIER_SYNC_COPY` to `COPY` (with S108's move,
+  "D3D12's image barriers from the caller's old layout"), otherwise what its
+  documentation shows;
+- `crgpu_objects_test` and S52's round trips given the barrier, clean under
+  synchronization validation on the build machine (RADV); D3D12's half at a
+  Windows pass (X65).
+
+## A render target's clear value (card A100, decided 2026-12-16 with the user: c)
+
+`crgpu_image_desc::clear_value` is D3D12's optimized clear value for every
+colour or depth attachment, so a zeroed desc means "optimised for (0, 0, 0,
+0)" though the caller chose nothing, and every other clear is D3D12's slow
+clear with the debug layer's [820]. Owed: a draft (tier 1) saying a
+`clear_value.format` of UNKNOWN names none (D3D12 creates the resource with
+no optimized clear value, its ordinary clear rate, no warning), the field's
+comment changed to say so; built with a test, checked at a Windows pass
+(X65).
+
+## Carrottus GPU's drafts S89 to S96 (crgpusamples 01's Part 7; reviewed 2026-12-16 with the user)
+
+Drafted 2026-12-01 beside `crgpu.h` 0.7.0; `crgpu.h` has changed since
+(A84's binds 12-04, the Windows fixes 12-10), so each build merges its
+draft onto the header as it stands, not as the draft quotes it. Each
+approved draft moves to `drafts/built/` once built.
+- **S89, approved 2026-12-16** (Q1 to Q4 each a): `crgpu_depth_only_pipeline_draft.h`,
+  SHA-256 `8e93af00e3d6a39e77950bc9c3357e7368b5b3e530be452e62e15071b1789dd3`. Owed: its build (a NULL fragment module with no colour
+  attachment and no alpha to coverage; the chained write mask on all three
+  backends; the new code), tests seen failing first, the crgpusamples'
+  empty fragment shaders removed.
+- **S90, approved 2026-12-16** (every question as recommended): `crgpu_immutable_samplers_draft.h`,
+  SHA-256 `11ebc07d94631c471e8ee36ffa404409ceec169129177dde6b2325b9423f8a2d`. Owed: its build on all three backends (D3D12's static-sampler limit, Vulkan's sampler lifetime behind a layout and Metal's border colour on iOS confirmed there), HelloTexture given its border colour in the same change.
+- **S91, approved 2026-12-16** (every question as recommended): `crgpu_draw_indirect_count_draft.h`,
+  SHA-256 `699c66eb46b46739befdd7a72629fece07fca2b880a050a700736591af3b12a7`. Owed: its build with or after S55/S56's approved draft (`crgpu_draw_dispatch_checks_draft.h` version 3, not built), Vulkan's VUIDs and D3D12's and Metal's details confirmed there.
+- **S92, approved 2026-12-16** (every question as recommended): `crgpu_memory_budget_draft.h`,
+  SHA-256 `176840d4de82462c5eaa18c5418aa5f7f0c9e28fa635fa0a5de66552cbc26181`. Owed: its build on all three backends with a two-thread test (Q6) run under -tsan; crgpusamples' Residency sample (M3/M4 in `crgpusamples/SAMPLES_TODO.md`) on it.
+- **S93, approved 2026-12-16** (every question as recommended): `crgpu_task_shaders_draft.h`,
+  SHA-256 `cf3f6b4f7adf3197390fe1af6baa183309c29602d95be55fa833faa670ce7432`. Owed: its build on all three backends (whether the shader tools make a `TaskEXT` entry point a Metal object function confirmed there; Metal reports no bit until then); then crgpusamples' MeshletCull and DynamicLOD.
+- **S94, approved 2026-12-16** (every question as recommended): `crgpu_queue_sharing_draft.h`,
+  SHA-256 `3fe9f3497d415c907b35c6a3b42bfddddd81d208aea35cd229cbf5171f5f99f3`. Owed: its build on all three backends (D3D12's cross-queue state rules, Metal's tracking across queues and RADV's compression on CONCURRENT images confirmed there); crgpusamples' Part 6b case given the struct.
+- **S95, approved 2026-12-16** (every question as recommended): `crgpu_swap_chain_frames_draft.h`,
+  SHA-256 `576079762b6d798a269cd1fb00c48c95ad6dcf557814a6c8206803425468dc98`. Owed: its build after the room-before-1.0 draft's (c), (d) and (f) (`crgpu_room_before_1_0_draft.h`, approved, not built), with every caller in the workspace rebuilt in the same change (each named in the build's prompt); `./check.sh --update-abi` naming the breaks.
+- **S96, approved 2026-12-16** (every question as recommended): `crgpu_uniform_range_draft.h`,
+  SHA-256 `2eea7ee0aa078367a8a6e9ff0741765ae077d736534f7fa6987d36fa08f10776`. Owed: its build (eight arrays made const, A84's vertex binds already so), the over-limit refusals "Not verified yet" on RADV, whose limits are 4 GiB.

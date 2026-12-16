@@ -768,6 +768,21 @@ Carrottus's rule is that it never decides on the caller's behalf. These do:
 
 - **WebSocket:** negotiated subprotocol, the opening response's headers, the close
   reason (only the code is kept), sending a ping.
+  **Decided 2026-12-16 with you** (card N61, 2 a): the negotiated subprotocol
+  first, as a read-only query, `crnet_websocket_get_protocol()` (card S111:
+  the subprotocol the server chose, empty for none; no refusal of Carrottus's
+  own). A draft beside `crnet.h` owed (tier 1), each stack's source named
+  (WinHTTP's `WINHTTP_QUERY_CUSTOM` of `Sec-WebSocket-Protocol`, libcurl's
+  header read, NSURLSession's `URLSessionWebSocketTask`'s answer), then built
+  and tested on each; `crnet.h:4356`'s known problem goes with it.
+- **TLS floor** (card S107, decided 2026-12-16 with you, a′): a struct chained
+  onto the HTTP client and WebSocket connect descs (`crnet_tls_desc` is
+  frozen) naming TLS 1.2 or 1.3, refused below it on every stack (WinHTTP's
+  `WINHTTP_OPTION_SECURE_PROTOCOLS`, libcurl's `CURLOPT_SSLVERSION`,
+  NSURLSession's `tlsMinimumSupportedProtocolVersion`). A draft beside
+  `crnet.h` (tier 1) owed, its tests against the test server's TLS listener
+  pinned to 1.1 and 1.2. No TLS server in Carrottus Net: the test server's
+  is Python's, and a product's test server is its own.
 - **TCP:** keep-alive option, a local address for outgoing connections, a
   local-address query, UDP.
 - **TCP abortive close** (noted 2026-11-24 with the user, from the account
@@ -2117,6 +2132,17 @@ has the probes on macOS 27 and every finding).
   (`CR_RESULT_NET_UNSUPPORTED`; libcurl followed ftp://).
 - **Proposed with it, cards of their own:** a system-proxy query per URL
   (S104) and a NAT64 prefix query, RFC 7050 (S105).
+- **Decided 2026-12-16 with you** (card S104, a): the system-proxy query per
+  URL is drafted (tier 1) when a caller needs it with the policy (one does,
+  before its beta: the meta repo's `DECISIONS.md`, S104). Owed then: a draft beside `crnet.h`,
+  each backend's answer (WinHTTP's `WinHttpGetProxyForUrl`, CFNetwork's
+  `CFNetworkCopyProxiesForURL` with PAC run asynchronously, Linux's libproxy
+  or none), tried against a real proxied network.
+- **Decided 2026-12-16 with you** (card S105, a): the NAT64 prefix query
+  (the network's own prefix: RFC 7050's `ipv4only.arpa`, Apple's
+  `nw_nat64_copy_prefixes`, whatever Linux and Windows offer) is drafted
+  (tier 1) after the device pass on an IPv6-only NAT64 network above shows
+  a need; watchOS's Q10 waits with it.
 - **Decided 2026-12-08 with you** (card S106, a): T4 takes either of
   Apple's answers for `http://0.0.0.0` and `http://[::]`, no connection
   (macOS) or a BEFORE_END refusal (the iOS simulator). The draft's T4
