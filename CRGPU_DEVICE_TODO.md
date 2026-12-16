@@ -1084,7 +1084,10 @@ the workspace's `prompts/`, has every finding):
       layers 2048; llvmpipe (LLVM 22.1.8) 1D 16384, 2D 16384, 3D 4096,
       cube 32768, layers 2048 (its cube past its 2D, which Vulkan
       allows). Every one at or above Vulkan 1.3's floors.
-    - Owed: RADV on the Fedora desktop, not reachable from the ThinkPad.
+    - Fedora 43 (the Fedora desktop, RADV on the RX 7800 XT), 2026-11-30,
+      Debug and Release, under validation and synchronization validation:
+      1D 16384, 2D 16384, 3D 2048, cube 16384, layers 2048
+      (`../prompts/fedora_nightly_triage_2026-11-29_record.md`, section 8).
   - **Built on Windows 2026-11-16 and 17** (the ThinkPad P1 Gen 5; MSVC
     14.51, Vulkan SDK 1.4.363.0; `../prompts/crgpu_image_size_windows.md`,
     its Progress). Each step of the plan: 1 to 5 built on Windows. The
@@ -1257,8 +1260,8 @@ refused where the surface can't take it, with a query to choose by:
   requires and the most dynamic bindings a layout may have (D3D12's root
   signature is small), and refuses a misaligned offset or one too many,
   reported through S2's callback, never rounding. **Built on Linux
-  2026-11-30, on Windows 2026-12-10 (below, A4); not verified yet on
-  Metal** (crgpusamples 01,
+  2026-11-30, on Windows 2026-12-10 (below, A4), on the Mac 2026-12-04
+  (A4's line)** (crgpusamples 01,
   Part 4: `CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC`,
   `CRGPU_ADAPTER_PROPERTIES::max_dynamic_uniform_buffers`,
   `crgpu_command_list_bind_graphics_descriptor_sets_dynamic()` and
@@ -1270,7 +1273,12 @@ refused where the surface can't take it, with a query to choose by:
   built, decided 2026-12-01 with you, a).
 - **MSAA and resolve. Decided 2026-10-28 with the user (card A4):** a
   translation of what all three APIs have. **Built on Linux 2026-12-01;
-  not verified yet on Metal** (0.7.0, Vulkan on RADV;
+  on the Mac 2026-12-04** (`cf8cf11`, Apple M5 Pro;
+  `../prompts/*_m2_sync_record.md`, section 3: five Metal fixes, two
+  of them A4's, the load and store actions reset at each begin and no view
+  made of a memoryless texture; every ctest Debug, Release, `-asan` and
+  `-tsan`, the objects and device tests clean under `MTL_DEBUG_LAYER`;
+  Multisample and StencilOutline checked by eye) (0.7.0, Vulkan on RADV;
   `../prompts/crgpusamples_01_record.md`, Part 5): chained structs
   (`crgpu_image_multisample_desc`, `crgpu_graphics_pipeline_multisample_desc`
   with alpha to coverage, `crgpu_rendering_resolve_desc`,
@@ -1350,8 +1358,8 @@ refused where the surface can't take it, with a query to choose by:
   (one reference, `uint8_t`); `crgpu_objects_test`'s faces, references and
   masks read back and every refusal in order; the sample is
   `crgpusamples`' StencilOutline. Built on Windows 2026-12-10 (A4's
-  line). **Not verified yet on Metal** (written, not compiled); the shapes as built kept, card S86, decided 2026-11-30 with
-  you (a: all eleven).
+  line). Built on the Mac 2026-12-04 (A4's line); the shapes as built
+  kept, card S86, decided 2026-11-30 with you (a: all eleven).
 - **Read-only depth layouts. Decided 2026-10-28 with the user (card
   A11):** `CRGPU_IMAGE_LAYOUT` gains read-only depth and depth-stencil
   layouts (and the mixed ones: depth read-only with stencil written, and
@@ -1369,9 +1377,10 @@ refused where the surface can't take it, with a query to choose by:
   `crgpu_read_only_depth_misuse` under `tests/run_validated.sh`; D3D12's
   image states tracked per plane for the mixed layouts; four cases read
   back by `crgpu_objects_test`; the sample is `crgpusamples`'
-  SoftParticles. Built on Windows 2026-12-10 (A4's line). **Not verified
-  yet on Metal** (written, not compiled); the shapes as built kept, card S86, decided 2026-11-30 with
-  you (a: all eleven).
+  SoftParticles. Built on Windows 2026-12-10 (A4's line), and on the Mac
+  2026-12-04 (A4's line; the barriers taught the read-only layouts); the
+  shapes as built kept, card S86, decided 2026-11-30 with you (a: all
+  eleven).
 - **What a format supports. Decided 2026-10-28 with the user (card
   A13):** one query per device and format, taking in A4's sample counts.
   Built as card S51's `crgpu_adapter_get_format_capabilities()` (below);
@@ -2155,7 +2164,7 @@ Metal blend dual-source into render target 0 only), a pipeline with more
 refused; and how the shader's second output is declared (Slang's, read on
 Metal, D3D12 and Vulkan). Asked for by A55's third critique round.
 
-**Drafted 2026-11-17:** the draft is `carrottus/crgpu_dual_source_blend_draft.h` (2026-11-17, version 1, seven critique passes, not approved): bit 19 and the four SRC1 factors (10 to 13), one colour attachment, and fixes for three faults found in the code as built: an unknown blend factor silently becomes ZERO (an unknown op three different ways), now refused; D3D12 handed a `*_COLOR` factor in an alpha slot; D3D12 writing a disabled target's factors. Slang's second output confirmed on SPIR-V, DXIL and Metal's default route (`[[vk::location(0)]] SV_Target0` and `[[vk::location(0), vk::index(1)]] SV_Target1`), not `METAL_ROUTE SLANG` (which emits a second attachment); questions Q1 to Q4, each recommended (a). Nothing is built.
+**Drafted 2026-11-17:** the draft is `carrottus/drafts/built/crgpu_dual_source_blend_draft.h` (2026-11-17, version 1, seven critique passes, not approved): bit 19 and the four SRC1 factors (10 to 13), one colour attachment, and fixes for three faults found in the code as built: an unknown blend factor silently becomes ZERO (an unknown op three different ways), now refused; D3D12 handed a `*_COLOR` factor in an alpha slot; D3D12 writing a disabled target's factors. Slang's second output confirmed on SPIR-V, DXIL and Metal's default route (`[[vk::location(0)]] SV_Target0` and `[[vk::location(0), vk::index(1)]] SV_Target1`), not `METAL_ROUTE SLANG` (which emits a second attachment); questions Q1 to Q4, each recommended (a). Nothing is built.
 
 **Draft approved 2026-11-17 with the user** (`crgpu_dual_source_blend_draft.h`
 v1, every question as recommended). Not built (the meta repo's
@@ -2228,7 +2237,7 @@ pixel-format tables by GPU family); a pipeline blending into a format
 without the blend bit refused. A Carrottus draft first (seven critique
 passes), read with S48, S49 and S50.
 
-Drafted 2026-11-18: `carrottus/crgpu_format_capabilities_draft.h` (version 1, seven critique passes), not approved; nothing built.
+Drafted 2026-11-18: `carrottus/drafts/built/crgpu_format_capabilities_draft.h` (version 1, seven critique passes), not approved; nothing built.
 **Approved 2026-11-18 with the user**, every question as recommended.
 
 **Built on the Mac, 2026-11-18 (Apple M5 Pro, macOS 27; the `macos-metal`
@@ -2578,7 +2587,7 @@ blocks); D3D12's taller 3D slice pitch refused until a backend can lay it
 out as the others. A listed break: a Carrottus draft first (seven
 critique passes).
 
-Drafted 2026-11-18: `carrottus/crgpu_copy_rows_draft.h` (version 1, seven critique passes), not approved; nothing built.
+Drafted 2026-11-18: `carrottus/drafts/built/crgpu_copy_rows_draft.h` (version 1, seven critique passes), not approved; nothing built.
 **Approved 2026-11-18 with the user**, every question as recommended.
 
 **Built on the Mac, 2026-11-18 (Apple M5 Pro, macOS 27; the `macos-metal`
@@ -3135,8 +3144,9 @@ each (`cr_noalloc_tests`' traced connect, card N26);
 every check passing; callers' tests (rabbittustests, Linxer) over it.
 
 **Not verified yet:**
-- The Mac: Metal (never compiled); Q4's vertex offset alignment; and
-  Metal sets vertex buffers only on an open render encoder, so a bind
+- The Mac: Metal compiled and run 2026-12-04 (`cf8cf11`;
+  `test_bind_ranges` in the objects test, clean under `MTL_DEBUG_LAYER`),
+  but Q4's vertex offset alignment not confirmed; and Metal sets vertex buffers only on an open render encoder, so a bind
   made before `begin_rendering`, or carried across passes, is lost there
   while the contract says it stays bound: keep the slots on the list and
   set them on each new render encoder, as the index buffer is kept.

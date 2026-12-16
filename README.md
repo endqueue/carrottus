@@ -1,24 +1,41 @@
 # Carrottus
 
-One C interface over the GPU (Vulkan, D3D12, Metal), files, memory, network,
-audio and input on Windows, Linux, macOS and iOS.
+Carrottus is the bottom layer of the stack: one C interface to the
+parts of a computer a program needs (the graphics card, files, memory, the
+network, sound and game controllers) that works the same on Windows, Linux,
+macOS and iOS.
 
-Carrottus is **pure mechanism, zero policy**. It translates each platform API into
-one consistent C interface and stops there. It never makes a decision on the
-caller's behalf, has no default that hides a choice, and holds no global state.
-It lists what the platform offers (`crgpu_adapter_enumerate`, not
-`crgpu_select_best_device`) and the caller decides. That includes where
-memory comes from: every instance takes the caller's `CR_ALLOCATOR`.
+It translates and does nothing more. Every platform does things its own way;
+Carrottus gives them one shape and leaves every choice to the program using
+it. It lists the graphics cards, and the program picks one. It never guesses,
+never fills in a setting it wasn't given, and keeps no hidden state.
 
 ```
-The caller                    ← every decision
-        ↓ C-ABI
-Carrottus                       ← you are here
-        ↓
-Native platform               ← Vulkan / D3D12 / Metal, Win32 / Linux / macOS / iOS
+Your program            ← makes every decision
+     ↓
+Carrottus               ← one C interface
+     ↓
+The platform            ← Vulkan, Direct3D 12, Metal; Windows, Linux, macOS, iOS
 ```
 
-## Example
+## What's in it
+
+| Part | Header | What it does |
+|---|---|---|
+| GPU | `crgpu.h` | Graphics and compute on Vulkan, Direct3D 12 and Metal. By far the largest part |
+| Files | `crfiles.h` | Files and folders, listings, locks, loading libraries |
+| Memory | `crmemory.h` | Reserving and releasing memory a page at a time (not an allocator) |
+| Net | `crnet.h` | TCP and UDP, HTTP, WebSocket, and finding devices on the local network |
+| Audio | `craudio.h` | Sending sound to a speaker and reading it from a microphone (no mixing) |
+| Input | `crinput.h` | Game controllers: buttons, sticks, rumble, battery |
+| Perf | `crperf.h` | The system clocks, waiting until a time, and how much memory the process uses |
+| Random | `crrandom.h` | Secure random bytes from the operating system |
+| Core | `crcore.h` | What every part shares: result codes, version, the allocator |
+
+Every call that can fail returns a `CR_RESULT`. Memory always comes from an
+allocator the program hands in.
+
+## A first look
 
 ```c
 #include <crgpu.h>
@@ -39,7 +56,7 @@ int main(void) {
 	if (crgpu_instance_create(&instance_desc, &instance) != CR_SUCCESS)
 		return 1;
 
-	/* Carrottus lists the adapters; choosing one is the caller's. */
+	/* Carrottus lists the graphics cards; choosing one is yours. */
 	const crgpu_adapter *adapters;
 	uint32_t count;
 	crgpu_adapter_enumerate(instance, &adapters, &count);
@@ -56,78 +73,54 @@ int main(void) {
 }
 ```
 
-From there, `crgpu_device_create` takes the adapter the caller chose.
-`crgpusamples` has complete programs: triangles, textures, mesh shaders,
-indirect execution, bindless.
+From there, `crgpu_device_create` opens the card you chose. Complete
+programs (triangles, textures, mesh shaders, bindless and more) are in
+[`crgpusamples`](https://github.com/endqueue/crgpusamples).
 
-## Module map
+Shaders are handed over already compiled, in each graphics API's own
+format: SPIR-V for Vulkan, DXIL for Direct3D 12, a metallib for Metal.
+Carrottus compiles nothing while running.
 
-Every module reports errors through the shared `CR_RESULT` enum
-(`crcore.h`) rather than inventing its own convention.
+## Where it stands
 
-| Module | Header | Prefix | Backends |
-|---|---|---|---|
-| Carrottus GPU | `crgpu.h` | `crgpu_` | Vulkan, D3D12, Metal |
-| Carrottus Files | `crfiles.h` | `crfiles_` | Windows, Linux, macOS |
-| Carrottus Memory | `crmemory.h` | `crmem_` | Windows, POSIX (Linux + Apple, one file) |
-| Carrottus Net | `crnet.h` | `crnet_` | TCP sockets: Winsock2, BSD sockets (Linux + Apple, one file). HTTP + WebSocket: WinHTTP, libcurl, NSURLSession |
-| Carrottus Audio | `craudio.h` | `craudio_` / `CR_RESULT_SAUD_*` | WASAPI (Windows), ALSA (Linux), CoreAudio (macOS); an argument-checking stub where no API is compiled in (iOS, watchOS) |
-| Carrottus Input | `crinput.h` | `crinput_` / `CR_RESULT_CRINPUT_*` | GameController (macOS, iOS, iPadOS), evdev (Linux), GameInput (Windows). Not written: XInput (Windows); with no API built in, no instance can be made |
-| Carrottus Core | `crcore.h` | `cr_` / `CR_RESULT` | platform-agnostic |
-| Carrottus Perf | `crperf.h` | `crperf_` | Windows, Linux, Apple |
-
-Carrottus GPU is the largest module by far (133 functions across 24 opaque handles).
-The rest are small, focused translation shims by design — e.g. Carrottus Net moves
-bytes, it doesn't do message framing or host authority; Carrottus Memory is
-reserve/commit/decommit/release of whole pages, not an allocator.
-
-## Backend status
-
-| Backend | Language | Status |
-|---|---|---|
-| Vulkan | C23 | Complete; the reference backend |
-| D3D12 | C++26 | Complete; SPIR-V is cross-compiled to HLSL with SPIRV-Cross |
-| Metal | Objective-C | Complete; SPIR-V is cross-compiled to MSL with SPIRV-Cross |
-
-Every backend takes shaders as SPIR-V. A build gates optional API with
-`CRGPU_EXT_*` macros, and at run time each adapter reports its own
-`supported_features`. Neither is assumed from the platform's name.
+Version 0.7 (`crcore.h`). Before 1.0 a minor version may change the API.
+All three graphics backends have run a full renderer on real hardware.
+What is built and run on which platform, and what is missing, is in
+[`STATUS.md`](https://github.com/endqueue/carrottus/blob/master/STATUS.md); each part's plan is in its `*_TODO.md`.
 
 ## Building
 
-Requirements: CMake 3.30+, a C23 compiler (C++26 for D3D12), the Vulkan SDK
-for the Vulkan backend, libcurl and ALSA on Linux.
+You need CMake 3.30 or later and a C compiler (C++ for the Direct3D 12
+backend). Per platform:
+- **Windows:** Visual Studio; the Vulkan SDK for the Vulkan build.
+- **Linux:** the Vulkan SDK, and the development packages for libcurl,
+  ALSA, libudev and Avahi.
+- **macOS and iOS:** Xcode.
 
-A build has exactly one graphics backend, set by the `GRAPHICS_BACKEND` cache
-variable (`Vulkan` / `D3D12` / `Metal`). The presets set it for you. Calls go
-straight to that backend, with no vtable in between.
+Each build uses one graphics API, chosen by its preset:
 
 ```sh
-cmake --preset macos-metal          # or windows-d3d12, windows-vulkan, linux-vulkan, iossimulator-metal
-cmake --build --preset macos-metal-debug
-ctest --test-dir build-macos-metal -C Debug
+cmake --preset linux-vulkan        # or macos-metal, windows-d3d12, windows-vulkan, ios-metal, iossimulator-metal
+cmake --build --preset linux-vulkan-debug
+ctest --test-dir build-linux-vulkan -C Debug
 ```
 
-On Windows inside the eqdev workspace, build from the workspace root so every
-project shares one `CMAKE_MSVC_RUNTIME_LIBRARY`. The `-asan` (AddressSanitizer +
-UBSan) and `-tsan` presets, on macOS and Linux, build and test under the
-sanitizers. `Doxyfile` generates the API reference from the headers.
+Presets ending in `-asan` and `-tsan` build and test under the sanitizers.
+Inside the eqdev workspace on Windows, build from the workspace root.
+`Doxyfile` builds the API reference from the headers.
 
 ## Tests
 
-CTest runs eight tests, none of which opens a window: `crcore_test`,
-`crgpu_device_test`, `crgpu_objects_test`, `crfiles_test`,
-`crmemory_test`, `craudio_test`, `crperf_test` and `crinput_test`.
-The two `crgpu_` tests need a GPU and are skipped without one. Carrottus Net's test needs a
-local server and runs through `tests/run_crnet_test.sh`. Most of Carrottus GPU is
-verified by `crgpusamples` instead. [`CLAUDE.md`](https://github.com/endqueue/carrottus/blob/master/CLAUDE.md), "Known gaps",
-records what each covers and what has run where.
+`ctest` runs each part's tests. None opens a window, and the GPU tests
+skip themselves on a machine without a graphics card. The network test
+needs a local server and runs through `tests/run_crnet_test.sh`. Most of
+the GPU part is exercised by `crgpusamples`.
 
 ## Contributing
 
-Read [`CLAUDE.md`](https://github.com/endqueue/carrottus/blob/master/CLAUDE.md) before making structural changes. It covers the
-zero-policy rule, `CRGPU_EXT_*` gating, struct bases and the backend file
-layout. Format with the repo's `.clang-format`.
+Read [`CLAUDE.md`](https://github.com/endqueue/carrottus/blob/master/CLAUDE.md) before changing anything. It holds the rules
+every change follows, with the workspace's `CONVENTIONS.md`. Format with
+the repository's `.clang-format`.
 
 ## License
 

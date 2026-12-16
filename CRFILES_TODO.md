@@ -478,7 +478,11 @@ plain load beside another thread's compare-and-swap, a data race in C11
 (TSan, two threads closing libraries); the read is atomic now on clang and
 GCC, and MSVC's code is unchanged (its volatile read is atomic).
 
-Left: Linux (the POSIX half on glibc, `-tsan` there, `libc.so.6` by name).
+Linux: run on Fedora 44 (the ThinkPad P1 Gen 5) 2026-11-12, Debug,
+Release, `-asan` and `-tsan`, `crfiles_test` the first Linux run of S10's
+messages and S44's loader (`../ROADMAP.md`, "The rename on Linux"); again
+under GCC's and clang's sanitizers 2026-11-15, 16 (`f56721f`), and on the
+Fedora desktop through 2026-12-16 (the workspace's port passes).
 
 **Card S45 decided 2026-11-24 with the user (a), as built:** on Windows a
 refused open's message is the call, the Win32 code and the desc's debug
