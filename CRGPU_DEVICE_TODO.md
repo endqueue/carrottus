@@ -3182,6 +3182,14 @@ of one rule on `crgpu_command_list_set_viewports()`,
 draws: a draw reads the viewport and scissor set since its pass began; with
 either unset, what it draws is undefined. Carrottus sets neither at begin.
 Text only, no ABI change; a caller's own refusal of the breach is its own.
+Draft: `crgpu_pass_viewport_scissor_draft.h`, version 5, drafted 2026-12-16, for
+approval (the meta repo's `DECISIONS.md`, S114; record
+`prompts/owed_drafts_03_s110c_record.md`).
+**Approved by you 2026-12-17**, version 5 as written (card S114), its
+questions answered as recommended (the record's "For the user"). SHA-256
+with carriage returns removed (card X23):
+`52ac8c453b4144df643225079f40c92b066be07727e2002c48313ea2ffba9f31`.
+Every session building it checks this first and stops on a mismatch.
 
 ## D3D12's image barriers from the caller's old layout (card S108, decided 2026-12-16 with the user: a)
 
@@ -3202,6 +3210,14 @@ Owed:
   drafted then;
 - the build, with `crgpu_objects_test`'s `begun_again_without_submit()` and
   Rend's `test_fog_records` silent under the debug layer.
+Draft: `crgpu_barrier_old_layout_draft.h`, version 5, drafted 2026-12-16, for
+approval (the meta repo's `DECISIONS.md`, S115; record
+`prompts/owed_drafts_05_s108_record.md`).
+**Approved by you 2026-12-17**, version 5 as written (card S115), its
+questions answered as recommended (the record's "For the user"), with
+S109. SHA-256 with carriage returns removed (card X23):
+`2a695247ac0dbe7eacbcc733bba2c37ee1610a976a3f6a65fe949a0a7f330de6`.
+Every session building it checks this first and stops on a mismatch.
 
 ## Equal transfer states order transfers (card S109, decided 2026-12-16 with the user: a)
 
@@ -3221,6 +3237,14 @@ synchronization validation reports a write after a write (10 a run in
 - `crgpu_objects_test` and S52's round trips given the barrier, clean under
   synchronization validation on the build machine (RADV); D3D12's half at a
   Windows pass (X65).
+Draft: `crgpu_transfer_order_draft.h`, version 6, drafted 2026-12-16, for
+approval (card S116; record `prompts/owed_drafts_06_s109_record.md` in the
+workspace).
+**Approved by you 2026-12-17**, version 6 as written (card S116), its
+questions answered as recommended (the record's "For the user"), with
+S108. SHA-256 with carriage returns removed (card X23):
+`6a937b635fe898f8759f4bfa45465ba6cad4e0b121769f87af1aa2e29884e5e5`.
+Every session building it checks this first and stops on a mismatch.
 
 ## A render target's clear value (card A100, decided 2026-12-16 with the user: c)
 
@@ -3229,9 +3253,46 @@ colour or depth attachment, so a zeroed desc means "optimised for (0, 0, 0,
 0)" though the caller chose nothing, and every other clear is D3D12's slow
 clear with the debug layer's [820]. Owed: a draft (tier 1) saying a
 `clear_value.format` of UNKNOWN names none (D3D12 creates the resource with
-no optimized clear value, its ordinary clear rate, no warning), the field's
-comment changed to say so; built with a test, checked at a Windows pass
-(X65).
+no optimized clear value, its ordinary clear rate), the field's comment changed to
+say so; built with a test, checked at a Windows pass (X65). Corrected by
+card S117 (a), 2026-12-16: D3D12's debug layer is expected to warn of a
+clear of an image with none too (Not verified yet), so this is built
+together with Rend's half (A100 a) and the callers' naming of the values
+they clear to.
+Draft: `crgpu_clear_value_draft.h`, version 5, drafted 2026-12-16, for
+approval (card S118; record `prompts/owed_drafts_07_a100c_record.md` in
+the workspace).
+**Approved by you 2026-12-17**, version 5 as written (card S118), its
+questions answered as recommended (the record's "For the user"), built
+with Rend's half (A103) and, by Q3 a, the products' zero-clear sites.
+SHA-256 with carriage returns removed (card X23):
+`d8a946dbc21b5e08f98b846466a7cf23efd9143b141269607c8715234271b690`.
+Every session building it checks this first and stops on a mismatch.
+
+## A render-pass layout and a framebuffer for devices without dynamic rendering (card S78, decided 2026-11-30 with the user: every recommendation)
+
+The shape is in `CLAUDE.md`, "Decided 2026-11-30 with you (card S78)": a
+minimum-version build option per backend with no default
+(`CRGPU_VULKAN_MIN_VERSION` 1.1 or 1.3, the Apple deployment target, a
+D3D12 minimum feature level), the public header the same at every floor;
+`CRGPU_FEATURE_DYNAMIC_RENDERING` and the native API, driver, feature level
+and shader model as adapter properties for logs; two caller-owned objects
+on every backend, a render-pass layout and a framebuffer, required only on
+a device without the feature; synchronization2, formats, timeline
+semaphores and buffer device address translated down with no API change.
+Owed:
+- a draft (tier 1), `crgpu_render_pass_layout_draft.h` beside `crgpu.h`;
+- its build when Android drawing starts (card S47's wait first): the Vulkan
+  backend's second path and its down-translations, then the caller's GPU
+  tests with the feature off on a desktop GPU, then on the Galaxy A53
+  (Vulkan 1.1.177). `crgpu.h`'s `@todo` on `crgpu_rendering_begin_desc`
+  points at the card until then.
+Draft: `crgpu_render_pass_layout_draft.h`, version 5, drafted 2026-12-17, for approval (card S121; record `prompts/owed_drafts_12_s78_record.md`).
+**Approved by you 2026-12-17**, version 5 as written (card S121), its
+questions answered as recommended (the record's "For the user"). SHA-256
+with carriage returns removed (card X23):
+`947d779d54b40ec684b5d50662b18a308a94a6f6bf059f36ab6e663d2ac24eff`.
+Every session building it checks this first and stops on a mismatch.
 
 ## Carrottus GPU's drafts S89 to S96 (crgpusamples 01's Part 7; reviewed 2026-12-16 with the user)
 

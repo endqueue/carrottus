@@ -775,14 +775,42 @@ Carrottus's rule is that it never decides on the caller's behalf. These do:
   (WinHTTP's `WINHTTP_QUERY_CUSTOM` of `Sec-WebSocket-Protocol`, libcurl's
   header read, NSURLSession's `URLSessionWebSocketTask`'s answer), then built
   and tested on each; `crnet.h:4356`'s known problem goes with it.
+  Draft: `prompts/owed_drafts_01_s111_websocket_protocol.md`, in `prompts/owed_drafts.steps`.
+  Drafted 2026-12-16: `crnet_websocket_protocol_draft.h`, version 5
+  (card S111; record `prompts/owed_drafts_01_s111_record.md`).
+  **Approved by you 2026-12-16**, version 5 as written. SHA-256 with
+  carriage returns removed (card X23):
+  `5ecba742b4c68dd0321cd9b6212ee61fbcd05f4367e404b5822fb7bf8a38d91c`.
+  Every session building it checks this first and stops on a mismatch.
 - **TLS floor** (card S107, decided 2026-12-16 with you, a′): a struct chained
   onto the HTTP client and WebSocket connect descs (`crnet_tls_desc` is
   frozen) naming TLS 1.2 or 1.3, refused below it on every stack (WinHTTP's
-  `WINHTTP_OPTION_SECURE_PROTOCOLS`, libcurl's `CURLOPT_SSLVERSION`,
-  NSURLSession's `tlsMinimumSupportedProtocolVersion`). A draft beside
+  `WINHTTP_OPTION_SECURE_PROTOCOLS`, libcurl's OpenSSL through an SSL_CTX
+  callback, never `CURLOPT_SSLVERSION`, which lowers a system minimum set
+  above the floor; over another TLS library the floor is
+  `CR_RESULT_NET_UNSUPPORTED` (S113 Q1 a); NSURLSession's
+  `tlsMinimumSupportedProtocolVersion`). A draft beside
   `crnet.h` (tier 1) owed, its tests against the test server's TLS listener
   pinned to 1.1 and 1.2. No TLS server in Carrottus Net: the test server's
   is Python's, and a product's test server is its own.
+  Draft: `prompts/owed_drafts_02_s107_tls_floor.md`, in `prompts/owed_drafts.steps`.
+  `carrottus/crnet_tls_floor_draft.h`, version 8, drafted (card S113;
+  record `prompts/owed_drafts_02_s107_record.md`).
+  **Approved by you 2026-12-16**, version 8 as written, with S113's
+  questions answered as recommended (the record's "For the user"): Q1 a
+  (above); Q2 a, WinHTTP's WebSocket under an address policy alone
+  returns `CR_RESULT_NET_UNSUPPORTED` with the socket unchanged, fixed in
+  this build and listed as a code change for policy callers on Windows;
+  Q3 a, libcurl's TLS capability probed at `crnet_http_client_create()`
+  with a throwaway easy handle, as `crnet.h` promises, its own listed
+  change; Q4 b, no query of the TLS version used until a caller asks;
+  Q5 a, WinHTTP's 12157 is `CR_RESULT_NET_TLS_FAILED` for every caller
+  (12030 under a floor only), listed as a code change for Windows
+  callers. The draft is left as approved: Q5 a's line in its "Each
+  stack" and its ABI sentence on codes change at the build. SHA-256 with
+  carriage returns removed (card X23):
+  `a854f37e76dfcc64e6fbc966a71ba0ee8c5ee23492b0f96bb60d5736799c7985`.
+  Every session building it checks this first and stops on a mismatch.
 - **TCP:** keep-alive option, a local address for outgoing connections, a
   local-address query, UDP.
 - **TCP abortive close** (noted 2026-11-24 with the user, from the account
@@ -805,6 +833,21 @@ Carrottus's rule is that it never decides on the caller's behalf. These do:
   resolver. It reports; which interface to advertise is the caller's. The
   other missing pieces wait for a caller. Not started; needs Windows and
   Linux runs.
+- **Each listed address's kind** (card N39, decided 2026-11-29 with you,
+  c): the interface listing gives each address's kind where the system's
+  flags say it (macOS's `IN6_IFF_*`, Linux's `IFA_F_*`, Windows'
+  `SuffixOrigin`): temporary, deprecated, stable privacy, derived from the
+  hardware address (EUI-64), assigned by DHCP, each only where the platform
+  says it, never guessed. Which
+  addresses to show is the caller's. Draft: `crnet_address_kinds_draft.h`,
+  drafted 2026-12-17, for approval (card S119; record
+  `prompts/owed_drafts_10_n39_record.md` in the workspace).
+  **Approved by you 2026-12-17**, version 5 as written (card S119), its
+  questions answered as recommended (the record's "For the user") (Q5 a:
+  card N39's (b) stays the lasting rule, the kinds an addition). SHA-256
+  with carriage returns removed (card X23):
+  `76e2c7d80468e2bf71a228c0c934a716699b2ec2521076ae7267caa515da3af3`.
+  Every session building it checks this first and stops on a mismatch.
 
 ## Naming and contract leftovers
 
@@ -2138,11 +2181,15 @@ has the probes on macOS 27 and every finding).
   each backend's answer (WinHTTP's `WinHttpGetProxyForUrl`, CFNetwork's
   `CFNetworkCopyProxiesForURL` with PAC run asynchronously, Linux's libproxy
   or none), tried against a real proxied network.
+  Draft owed on its trigger: before the civil track's vendor beta, written
+  against a real proxied network (not in `prompts/owed_drafts.steps`).
 - **Decided 2026-12-16 with you** (card S105, a): the NAT64 prefix query
   (the network's own prefix: RFC 7050's `ipv4only.arpa`, Apple's
   `nw_nat64_copy_prefixes`, whatever Linux and Windows offer) is drafted
   (tier 1) after the device pass on an IPv6-only NAT64 network above shows
   a need; watchOS's Q10 waits with it.
+  Draft owed on its trigger: after the device pass on an IPv6-only NAT64
+  network (not in `prompts/owed_drafts.steps`).
 - **Decided 2026-12-08 with you** (card S106, a): T4 takes either of
   Apple's answers for `http://0.0.0.0` and `http://[::]`, no connection
   (macOS) or a BEFORE_END refusal (the iOS simulator). The draft's T4

@@ -182,24 +182,19 @@ the pointer, typed text) belongs in it, since Carrottus owns no window.
   renderpass concept. Don't reintroduce a `VkRenderPass`/`VkFramebuffer`-style object
   into the public API as the default — D3D12's backend already emulates this begin/end
   shape on top of its native render-target-view binding, not the other way around.
-  **Designed, not built:** the rest of this bullet is the plan for when a
-  fallback is needed.
-  If/when Carrottus targets hardware that lacks Vulkan 1.3/`VK_KHR_dynamic_rendering`
-  (older/low-end Android, Wear OS smartwatches), the classic `VkRenderPass`/
-  `VkFramebuffer` fallback this implies would be reached only through `CRGPU_LEGACY_*`
-  (see below) — `crgpu_command_list_begin_rendering`/`crgpu_rendering_begin_desc` keep an
-  identical calling convention on both paths, but the fallback itself would be exposed as a
-  small opaque `crgpu_framebuffer` handle (`CRGPU_LEGACY_FRAMEBUFFER`-gated,
-  paired with `crgpu_command_list_begin_rendering_legacy`) rather than hidden entirely
-  inside the Vulkan backend. That object needs a real owner for its lifetime
-  (creation, caching, invalidation on resize) — a private Carrottus-side cache keyed on
-  attachment sets would be exactly the hidden global state/hidden decision the
-  zero-policy rule above forbids. The owner is the caller: it holds raw image views
-  on modern hardware or a `crgpu_framebuffer` it created and caches on legacy
-  hardware, and makes the same begin/end call either way.
+  **Decided, not built (card S78, below):** a device without dynamic
+  rendering (Vulkan below 1.3 without `VK_KHR_dynamic_rendering`: older
+  Android phones, watches) is a run-time fact, reported as
+  `CRGPU_FEATURE_DYNAMIC_RENDERING`'s absence, never a build switch. On such
+  a device the caller hands over two objects of its own on every backend, a
+  render-pass layout and a framebuffer, and the begin/end calls keep their
+  shape. Those objects need a real owner for their lifetime (creation,
+  caching, rebuilding on a resize): a private Carrottus-side cache keyed on
+  attachment sets would be exactly the hidden global state and hidden
+  decision the zero-policy rule above forbids, so the owner is the caller.
 - **`CRGPU_EXT_*` gates a capability gap between backends; `CRGPU_LEGACY_*`
-  (designed, not built) gates one extra caller-owned object for constrained hardware
-  within a backend.**
+  is reserved for a real legacy backend (OpenGL, below; card S78 Q6), and
+  gates nothing today.**
   Both are compile-time macros in `crgpu.h`, computed once and gated on everywhere
   else — never scatter a raw `#if !CRGPU_COMPILE_<BACKEND>` check across call
   sites; if a second backend later lacks the same thing, that should be a one-line
@@ -251,34 +246,58 @@ the pointer, typed text) belongs in it, since Carrottus owns no window.
     `CRGPU_EXT_RAY_FUNCTION_TABLES`, and tile shading and framebuffer
     fetch, if built (card S16), `CRGPU_EXT_TILE_SHADING` and
     `CRGPU_EXT_FRAMEBUFFER_FETCH`.
-  - `CRGPU_LEGACY_<NAME>` gates a fallback for hardware that some devices *within*
-    a single backend's target range lack, even though every *currently* targeted
-    device of that backend has it (dynamic rendering on old/low-end Vulkan hardware
-    is the motivating case). This is a runtime device fact, not a `GRAPHICS_BACKEND`
-    choice — the same compiled Vulkan backend has to run on both old and new
-    hardware — so `CRGPU_LEGACY_<NAME>` must gate an opt-in build configuration for
-    targeting that constrained hardware profile (e.g. a dedicated CMake option),
-    never `GRAPHICS_BACKEND` itself. Which path a given device actually needs is
-    surfaced to the caller as a feature bit of the adapter (as
-    `CRGPU_FEATURE_BINDLESS` is), never resolved silently inside
-    Carrottus — the caller decides which path to take per-device; Carrottus only reports
-    the fact and does the mechanical object construction for whichever path is
-    chosen. `CRGPU_LEGACY_<NAME>` may grow the public surface by exactly one
-    narrow, opaque resource type when the fallback needs a persistent object with
-    real lifetime (`CRGPU_LEGACY_FRAMEBUFFER` above) — that's still fundamentally
-    different from `EXT`: the caller isn't adapting its behavior, it's just holding
-    the handle Carrottus needs to do the identical job on older hardware.
+  - `CRGPU_LEGACY_<NAME>` is reserved for a real legacy backend (card S78,
+    Q6 a): OpenGL, below. A device of an existing backend that lacks a
+    capability (dynamic rendering on older Vulkan hardware, the motivating
+    case) is not a legacy backend: the same compiled backend runs on old
+    and new hardware, so the gap is a run-time device fact, reported as a
+    `CRGPU_FEATURE_<NAME>` bit and chosen per device by the caller, and
+    Carrottus does the mechanical work for whichever path the caller
+    takes. What a build may leave out is a minimum version set by the
+    caller's preset (S78 Q2, below), which only removes internal paths
+    below it: the public header is the same at every floor.
 - **OpenGL/OpenGL ES, if ever needed, is a fourth `GRAPHICS_BACKEND`
-  (`CRGPU_COMPILE_OPENGL_API`), not reached through `CRGPU_LEGACY_*`.** Its gap
-  from Vulkan/D3D12/Metal isn't one narrow fallback object — no true deferred
-  command-list recording, no descriptor-set object, different synchronization
-  primitives — which is a structural, broad difference, not a hardware-SKU fact
-  within an existing backend. Express it the same way Metal's missing bindless is
-  expressed today: a pile of `CRGPU_EXT_<NAME>` macros going to `0` for it
-  (`CRGPU_EXT_DESCRIPTOR_SETS` is the clearest candidate), computed alongside
-  Vulkan/D3D12/Metal as a genuine fourth backend choice — never squeezed under
-  `CRGPU_LEGACY_*`'s opt-in constrained-hardware path, which exists for one small
-  caller-owned object, not a structurally different API.
+  (`CRGPU_COMPILE_OPENGL_API`), and `CRGPU_LEGACY_*` is kept for it** (card
+  S78, Q6 a). Its gap from Vulkan/D3D12/Metal isn't one narrow fallback
+  object — no true deferred command-list recording, no descriptor-set
+  object, different synchronization primitives — which is a structural,
+  broad difference, not a hardware-SKU fact within an existing backend.
+  Express the capabilities it lacks the same way Metal's missing bindless
+  is expressed today: `CRGPU_EXT_<NAME>` macros going to `0` for it
+  (`CRGPU_EXT_DESCRIPTOR_SETS` is the clearest candidate), computed
+  alongside Vulkan/D3D12/Metal as a genuine fourth backend choice. What
+  `CRGPU_LEGACY_*` would then gate is designed with that backend; nothing
+  uses the prefix before it.
+- **Decided 2026-11-30 with you (card S78): version floors, and a path for
+  devices without dynamic rendering.** The shape is decided; nothing is
+  built. The draft and its build are owed (`CRGPU_DEVICE_TODO.md`, "A
+  render-pass layout and a framebuffer for devices without dynamic
+  rendering").
+  - Q1 a: the shape decided now; built when Android drawing starts, after
+    card S47's wait (the iPad and iPhone hosts' Step 1).
+  - Q2 a: a minimum-version build option per backend, set by the caller's
+    preset with no default: `CRGPU_VULKAN_MIN_VERSION` (1.1 or 1.3), the
+    Apple deployment target (already set), a D3D12 minimum feature level.
+    The floor only removes internal paths below it; the public header is
+    the same at every floor; within it the device decides at run time.
+  - Q3 a: capabilities, not versions: `CRGPU_FEATURE_DYNAMIC_RENDERING` in
+    `supported_features`, enabled at device creation; the native API
+    version, driver version, D3D12 feature level and shader model as new
+    adapter properties, "for logs and bug reports; branch on features". A
+    desktop device created without the feature runs the 1.1 path on every
+    CI GPU.
+  - Q4 a: two caller-owned objects on every backend, required only on a
+    device without the feature: a render-pass layout (formats, samples,
+    load and store ops; given at pipeline and framebuffer creation) and a
+    framebuffer (views and size; given to
+    `crgpu_command_list_begin_rendering`). The caller creates them and
+    rebuilds them on a resize.
+  - Q5: synchronization2 translated down to `vkCmdPipelineBarrier`;
+    formats from `VkFormatProperties` (a bit it can't express reported
+    absent, never guessed); timeline semaphores and buffer device address
+    by their KHR extensions. No API change.
+  - Q6 a: `CRGPU_LEGACY_*` stays reserved for a real legacy backend
+    (above).
 - **Backend file split mirrors the header, not guessed.** Each backend (Vulkan, D3D12,
   Metal) uses the same twelve-file-per-concern layout: `context`, `buffer`, `heap`,
   `image`, `shader`, `swapchain`, `descriptors`, `command`, `renderpass`, `native`,
@@ -818,6 +837,44 @@ spelled out here.
 - `.clang-format` is LLVM-based with tab indentation (`UseTab: ForIndentation`,
   `TabWidth`/`IndentWidth` 4), always-one-param-per-line, 160-column limit, and aligned
   consecutive assignments. Run it before committing.
+
+### Decided 2026-11-30 with you (card X63): private backends for platforms under NDA
+
+The shape is decided; nothing is built. A platform whose SDK is under NDA
+gets a private backend, never a public one.
+- Q1 a: the shape decided now; Q5's ranges reserved before 1.0; the hooks
+  (Q3, Q4) built only with the first private backend, from its SDK.
+- Q2 a: one private repository per platform (`platform_<name>`, cloned by
+  the workspace's `sync.sh` only where its manifest lists it), a folder per
+  layer inside (`carrottus/`, and the callers' own), each held to its
+  layer's rules.
+- Q3 a: a cache variable per layer with no default; Carrottus's is
+  `CARROTTUS_PLATFORM_DIR`. `CMakeLists.txt` `include()`s a file the folder
+  provides (sources, the same PUBLIC `*_COMPILE_*` definitions, toolchain
+  and presets); `cmake/cr_shaders.cmake` takes a shader step from it. This
+  repository names no console and holds no stub.
+- Q4 a: one generic case per dispatching front end (Carrottus Input's
+  `switch`es) for the private range, under `CRINPUT_COMPILE_PLATFORM`,
+  calling `crinput_platform_<verb>` defined with `CRINPUT_BACKEND_FUNCTION`
+  in a file `src/crinput.c` includes by a path CMake hands it.
+  Single-backend front ends need only Q3; Carrottus Audio is checked when
+  the draft is written.
+- Q5 a: a documented range in each native-API enum a backend reports, from
+  `0x10000` ("a platform's own API, named by its private build"); the
+  private folder names its value in a header of its own. No public result
+  codes. **Owed:** a draft reserving the ranges (tier 1), approved and
+  built before 1.0. Draft: `prompts/owed_drafts_11_x63_platform_ranges.md`,
+  in `prompts/owed_drafts.steps`.
+  Drafted as `cr_platform_ranges_draft.h`, version 4, and approved by
+  you 2026-12-17 (card S120), Q1 to Q3 as recommended; SHA-256 with
+  carriage returns removed:
+  `778a90bd3baa02fcdb27fd22f1aa4ce1f76022788065ebada21d1637a25ca607`.
+- Q6 a: the workspace's `check.sh` reads a platform repository when it is
+  checked out (layering, conventions, no writable statics; its platform
+  code allowed as in this repository's backends); its `deps.lock` names the
+  public commits; no public repository names a private one; built and
+  tested only on a machine holding the dev kit, never a GitHub-hosted
+  runner.
 
 ## Tests
 

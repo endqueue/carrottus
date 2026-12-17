@@ -8448,7 +8448,10 @@ typedef struct crgpu_depth_attachment_desc {
  * `MTLRenderPassDescriptor` (Metal).
  *
  * @todo A Vulkan device without Vulkan 1.3 or `VK_KHR_dynamic_rendering` is
- * not supported: there is no `VkRenderPass` / `VkFramebuffer` path.
+ * not supported: there is no `VkRenderPass` / `VkFramebuffer` path. Card S78
+ * (decided 2026-11-30) gives such a device's shape, a render-pass layout and
+ * a framebuffer the caller owns, to be drafted for approval; nothing of it
+ * is built.
  */
 typedef struct crgpu_rendering_begin_desc {
 	/** `type` is CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC; `next` is NULL
