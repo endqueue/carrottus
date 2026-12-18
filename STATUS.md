@@ -137,7 +137,13 @@ since that run.
   ran; `crnet_test`'s `address_policy` part is owed there
   (`CRNET_TODO.md`). Discovery is 0 on Android and watchOS. On Linux,
   WebSocket needs libcurl 8.11+ (older ones return
-  `CR_RESULT_NET_UNSUPPORTED`). What each platform showed:
+  `CR_RESULT_NET_UNSUPPORTED`). The subprotocol the server chose
+  (`crnet_websocket_get_protocol()`, card S111): built and run on Fedora
+  2026-12-17 (libcurl); WinHTTP and NSURLSession written, not compiled
+  (`CRNET_TODO.md`, "Missing pieces"). The TLS floor
+  (`crnet_tls_floor_desc`, card S107): built and run on Fedora 2026-12-17
+  (libcurl over OpenSSL); WinHTTP and NSURLSession written, not compiled
+  (the same section). What each platform showed:
   `CRNET_TODO.md`, and `crnet.h`'s known problems.
 - **Carrottus Files:** built and run on macOS, the iOS simulator, Windows
   and Linux. Listing and locks (S39), directory remove and rename (S41),

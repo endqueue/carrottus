@@ -57,7 +57,12 @@ messages that are commands:
 and the path /redirect answers the opening request with a 302 to /echo,
 /redirect-to?u=URL with a 302 to URL,
 /refuse with a 401, and /slow-upgrade?ms=N with the 101 after N
-milliseconds. /sink echoes nothing: it checks each binary message against
+milliseconds. Any opening path answered 101 takes, in its query, how the
+101 answers an offered subprotocol (card S111): proto=first names the first
+the request offered (its Sec-WebSocket-Protocol lines joined with ", "),
+none when it offered none; line=<raw header line, percent-encoded>, given
+any number of times, is written into the 101 as given; early=<raw header
+line> sends a 103 carrying that line before the 101. /sink echoes nothing: it checks each binary message against
 the pattern (the bytes of /big from 0) and counts it, and answers the text
 message "report" with "messages=M bytes=B bad=K" - a burst that would
 otherwise be held up by its own echoes.
@@ -70,6 +75,25 @@ ws_accepts_v6, ws_upgrades_v4 and ws_upgrades_v6 (openings answered 101),
 ws_ended_v4 and ws_ended_v6 (upgraded connections since ended: closed by
 either side, or dropped).
 Binding ::1 failing ends the server: the test fails by name.
+
+Four more listeners for the TLS floor's tests (card S107), each from its
+own SSLContext pinned to one TLS version (minimum and maximum), behind the
+same certificate and serving the same paths:
+
+  tls12_https, tls12_wss    TLS 1.2 only
+  tls11_https, tls11_wss    TLS 1.1 only, ciphers "AES128-SHA:@SECLEVEL=0"
+                            (RSA key exchange, so no handshake signature
+                            the system's policy refuses); a port of 0 where
+                            this Python and its OpenSSL can't complete a 1.1
+                            handshake with itself, and the tests using them
+                            are then skipped
+
+/stat counts each apart, after the handshake: requests_tls12 and
+requests_tls11 (HTTP requests), ws_upgrades_tls12 and ws_upgrades_tls11
+(openings answered 101); and accepts_tls12, accepts_tls11,
+ws_accepts_tls12, ws_accepts_tls11 (connections accepted, before it).
+Only these contexts are pinned: the server's default context, and the
+system's crypto policy, are left as they are.
 
 Usage: crnet_test_server.py <info file> <work dir>
 """
@@ -89,6 +113,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import warnings
 
 STATE = {
     "connections": 0,
@@ -104,6 +129,16 @@ STATE = {
     "ws_upgrades_v6": 0,
     "ws_ended_v4": 0,
     "ws_ended_v6": 0,
+    "accepts_tls12": 0,
+    "accepts_tls11": 0,
+    "requests_tls12": 0,
+    "requests_tls11": 0,
+    "ws_accepts_tls12": 0,
+    "ws_accepts_tls11": 0,
+    "ws_upgrades_tls12": 0,
+    "ws_upgrades_tls11": 0,
+    "ws_ended_tls12": 0,
+    "ws_ended_tls11": 0,
 }
 STATE_LOCK = threading.Lock()
 
@@ -255,7 +290,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    family_name = None  # "v4" or "v6" for the counted plain listeners
+    family_name = None  # "v4", "v6", "tls12" or "tls11" for the counted listeners
 
     def get_request(self):
         bump("connections")
@@ -325,12 +360,15 @@ def ws_connection(sock, family=None):
         lines = request.split(b"\r\n")
         target = urllib.parse.urlparse(lines[0].split(b" ")[1].decode("ascii"))
         path = target.path
-        query = urllib.parse.parse_qs(target.query)
+        query = urllib.parse.parse_qs(target.query, encoding="latin-1")
         headers = {}
+        offered = []
         for line in lines[1:]:
             if b":" in line:
                 name, value = line.split(b":", 1)
                 headers[name.strip().lower()] = value.strip()
+                if name.strip().lower() == b"sec-websocket-protocol":
+                    offered.append(value.strip())
 
         if path == "/redirect":
             sock.sendall(b"HTTP/1.1 302 Found\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -348,8 +386,19 @@ def ws_connection(sock, family=None):
         sink = path == "/sink"
         sunk = {"messages": 0, "bytes": 0, "bad": 0}
 
+        # The subprotocol's answer (card S111), as the query asks.
+        answer = b""
+        for early in query.get("early", []):
+            sock.sendall(b"HTTP/1.1 103 Early Hints\r\n" + early.encode("latin-1") + b"\r\n\r\n")
+        if query.get("proto", [""])[0] == "first":
+            tokens = [t.strip() for t in b", ".join(offered).split(b",") if t.strip()]
+            if tokens:
+                answer += b"Sec-WebSocket-Protocol: " + tokens[0] + b"\r\n"
+        for line in query.get("line", []):
+            answer += line.encode("latin-1") + b"\r\n"
+
         accept = base64.b64encode(hashlib.sha1(headers[b"sec-websocket-key"] + WS_GUID).digest())
-        sock.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        sock.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n" + answer + b"\r\n")
         if family:
             bump("ws_upgrades_" + family)
             upgraded = True
@@ -571,6 +620,63 @@ def listen_both_raw():
     raise SystemExit("crnet_test_server: couldn't bind ::1 beside 127.0.0.1 for ws")
 
 
+def pinned_context(cert, key, version, ciphers=None):
+    """A server context that takes `version` and nothing else; None where
+    this Python can't set it."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = version
+            context.maximum_version = version
+            if ciphers:
+                context.set_ciphers(ciphers)
+            context.load_cert_chain(cert, key)
+        return context
+    except (ValueError, ssl.SSLError, AttributeError):
+        return None
+
+
+def handshakes_with_itself(context, version, ciphers):
+    """Whether a client pinned the same way completes a handshake with
+    `context` on this machine: a 1.1 the system's OpenSSL refuses leaves
+    the listener out rather than failing every test that uses it."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    outcome = {}
+
+    def serve():
+        try:
+            sock, _ = listener.accept()
+            sock.settimeout(10)
+            wrapped = context.wrap_socket(sock, server_side=True)
+            outcome["server"] = wrapped.version()
+            wrapped.close()
+        except Exception:
+            outcome["server"] = None
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            client.check_hostname = False
+            client.verify_mode = ssl.CERT_NONE
+            client.minimum_version = version
+            client.maximum_version = version
+            client.set_ciphers(ciphers)
+        with socket.create_connection(listener.getsockname(), timeout=10) as raw:
+            with client.wrap_socket(raw) as wrapped:
+                outcome["client"] = wrapped.version()
+    except Exception:
+        outcome["client"] = None
+    thread.join(10)
+    listener.close()
+    return outcome.get("server") is not None and outcome.get("client") is not None
+
+
 def main():
     info_path, work = sys.argv[1], sys.argv[2]
     cert, key, der, pin = make_certificate(work)
@@ -599,6 +705,26 @@ def main():
     threading.Thread(target=ws_serve, args=(wss, context), daemon=True).start()
     threading.Thread(target=proxy_serve, args=(proxy,), daemon=True).start()
 
+    # The TLS floor's listeners (card S107): one HTTPS and one WSS server per
+    # pinned version.
+    pinned_ports = {}
+    tls11_ciphers = "AES128-SHA:@SECLEVEL=0"
+    tls11_version = getattr(ssl.TLSVersion, "TLSv1_1", None)
+    for name, version, ciphers in (("tls12", ssl.TLSVersion.TLSv1_2, None), ("tls11", tls11_version, tls11_ciphers)):
+        pinned = pinned_context(cert, key, version, ciphers) if version is not None else None
+        if pinned is not None and ciphers is not None and not handshakes_with_itself(pinned, version, ciphers):
+            pinned = None
+        if pinned is None:
+            pinned_ports[name] = (0, 0)
+            continue
+        server = Server(("127.0.0.1", 0), Handler)
+        server.family_name = name
+        server.socket = pinned.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        listener = listen()
+        threading.Thread(target=ws_serve, args=(listener, pinned, name), daemon=True).start()
+        pinned_ports[name] = (server.server_address[1], listener.getsockname()[1])
+
     # Written whole and then moved into place, so the test never reads half.
     with open(info_path + ".part", "w") as out:
         out.write("http_port=%d\n" % plain.server_address[1])
@@ -606,6 +732,10 @@ def main():
         out.write("ws_port=%d\n" % ws.getsockname()[1])
         out.write("wss_port=%d\n" % wss.getsockname()[1])
         out.write("proxy_port=%d\n" % proxy.getsockname()[1])
+        out.write("tls12_https_port=%d\n" % pinned_ports["tls12"][0])
+        out.write("tls12_wss_port=%d\n" % pinned_ports["tls12"][1])
+        out.write("tls11_https_port=%d\n" % pinned_ports["tls11"][0])
+        out.write("tls11_wss_port=%d\n" % pinned_ports["tls11"][1])
         out.write("cert_der=%s\n" % der)
         out.write("pin=%s\n" % pin)
     os.replace(info_path + ".part", info_path)

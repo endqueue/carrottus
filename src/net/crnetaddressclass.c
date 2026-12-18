@@ -328,14 +328,17 @@ bool crnet_address_refused(
 // The policy desc, the object's copy
 // --------------------------------------------------------------------------
 
-CR_RESULT crnet_address_policy_find(const CR_STRUCT_BASE *desc_base, CR_STRUCT_TYPE desc_type, const crnet_address_policy_desc **out_policy) {
-	static const CR_STRUCT_TYPE accepted[1] = {CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC};
-	const CR_STRUCT_BASE       *found[1]    = {NULL};
+CR_RESULT crnet_desc_chain_find(const CR_STRUCT_BASE *desc_base, CR_STRUCT_TYPE desc_type, const crnet_address_policy_desc **out_policy,
+                                const crnet_tls_floor_desc **out_floor) {
+	static const CR_STRUCT_TYPE accepted[2] = {CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC, CR_STRUCT_TYPE_NET_TLS_FLOOR_DESC};
+	const CR_STRUCT_BASE       *found[2]    = {NULL, NULL};
 	*out_policy                             = NULL;
-	const CR_RESULT result                  = cr_struct_check_chain(desc_base, desc_type, accepted, found, 1);
+	*out_floor                              = NULL;
+	const CR_RESULT result                  = cr_struct_check_chain(desc_base, desc_type, accepted, found, 2);
 	if (result != CR_SUCCESS)
 		return result;
 	*out_policy = (const crnet_address_policy_desc *)found[0];
+	*out_floor  = (const crnet_tls_floor_desc *)found[1];
 	return CR_SUCCESS;
 }
 

@@ -58,8 +58,26 @@ struct crnet_instance_t {
 	 * aside, which may outlast it), freed with it (crstale.h, card X27).
 	 * Every backend's crnet_instance_create and _destroy keep it. */
 	cr_quarantine quarantine;
+	/* The TLS floor's Debug seam (card S107, test 9): what the next HTTP
+	 * client create or WebSocket connect under a floor is made to find,
+	 * CRNET_TLS_FLOOR_TESTING_* bits, cleared by that create or connect.
+	 * Set by the backend's ___testing_tls_floor_next_create. */
+	uint32_t testing_tls_floor_next;
 #endif
 };
+
+/* The TLS floor's Debug seams' bits (card S107, test 9), the same on every
+ * stack that has them; only a Debug build's seams set them, so in Release
+ * every test of them is of 0. The first two are the create's or connect's
+ * finding (CR_RESULT_NET_UNSUPPORTED, nothing made); the next two the
+ * per-connection guards (CR_RESULT_NET_TLS_FAILED, nothing recorded).
+ * WinHTTP reads QUERY_FAILS and SET_REFUSED in place of the first two. */
+#define CRNET_TLS_FLOOR_TESTING_NOT_FOUND    1u /* libcurl: OpenSSL's functions not found */
+#define CRNET_TLS_FLOOR_TESTING_NOT_MET      2u /* libcurl: no version at or above the floor */
+#define CRNET_TLS_FLOOR_TESTING_SET_FAILS    4u /* libcurl: the SSL_CTX's SET returns 0 */
+#define CRNET_TLS_FLOOR_TESTING_PREREQ_BELOW 8u /* libcurl: PREREQ reads a version below the floor */
+#define CRNET_TLS_FLOOR_TESTING_QUERY_FAILS  16u /* WinHTTP: the session's protocols can't be read */
+#define CRNET_TLS_FLOOR_TESTING_SET_REFUSED  32u /* WinHTTP: the narrowed set is refused for the protocol */
 
 /* The checks every platform's crnet_instance_create makes of its desc, in
  * this order, before anything else: CR_RESULT_NULL_DESC, the struct base's,
@@ -86,6 +104,39 @@ bool crnet_url_has_scheme(const char *url, const char *scheme);
  * forms, no surrogates, nothing past U+10FFFF. For a stack that sends text
  * without checking it. */
 bool crnet_utf8_valid(const uint8_t *bytes, size_t size);
+
+/* One line of a header the server sent, for crnet_header_join(): with `out`
+ * NULL, sets *io_length to the line's value's length in bytes (UTF-8, no
+ * null); with `out`, writes exactly the *io_length bytes the first call
+ * gave. CR_RESULT_OUT_OF_MEMORY where the stack needs memory to say, or
+ * another failure for a line that is gone: the join returns it. */
+typedef CR_RESULT (*crnet_header_line)(void *user, uint32_t index, char *out, size_t *io_length);
+
+/* The value of a header the server sent on `line_count` lines, as RFC 9110
+ * 5.3 combines them: every line kept, empty ones too, joined with ", " in
+ * the order they came. Every line is measured first, then the copy is made
+ * in one allocation through `allocator` and written once (card S111). None
+ * (no line, or one empty line) is *out_copy NULL, *out_length 0 and no
+ * allocation. *out_length is where the copy's first null byte is, and
+ * *out_capacity what to free it with (cr_free, alignment 1). A length that
+ * wouldn't fit a uint32_t (the copy's size overflowing) is
+ * CR_RESULT_OUT_OF_MEMORY, as a failed allocation is; nothing is kept on any
+ * failure. */
+CR_RESULT crnet_header_join(
+    const CR_ALLOCATOR *allocator,
+    uint32_t line_count,
+    crnet_header_line line,
+    void *user,
+    char **out_copy,
+    uint32_t *out_length,
+    size_t *out_capacity);
+
+/* Writes `value` (`length` bytes, no null among them) into the caller's
+ * buffer as Carrottus' out-strings are: null-terminated, cut to fit at a
+ * UTF-8 character's boundary, a byte that isn't valid UTF-8 counting as one
+ * character. `size` 0 writes nothing; `value` may be NULL with a length of
+ * 0. */
+void crnet_string_out(const char *value, uint32_t length, char *out, uint32_t size);
 
 // --------------------------------------------------------------------------
 // Error records
@@ -119,6 +170,18 @@ void crnet_error_get(const crnet_error *record, crnet_error *out_error);
  * for one that doesn't (the rules are with crnet_tls_desc in crnet.h).
  * Whether each root really is a certificate is the stack's to find out. */
 CR_RESULT crnet_tls_desc_check(const crnet_tls_desc *tls);
+
+/* A TLS floor chained on (card S107), NULL for none: CR_SUCCESS, or
+ * CR_RESULT_DESC_INVALID_PARAMETERS for a `minimum_version` crnet.h doesn't
+ * take. Every backend runs it immediately after crnet_tls_desc_check(),
+ * before any allocation, so the order is the same on every stack. */
+CR_RESULT crnet_tls_floor_check(const crnet_tls_floor_desc *floor);
+
+/* The floor's version, CRNET_TLS_VERSION_NONE for none: what each backend
+ * keeps beside its TLS copy. */
+static inline CRNET_TLS_VERSION crnet_tls_floor_version(const crnet_tls_floor_desc *floor) {
+	return floor ? floor->minimum_version : CRNET_TLS_VERSION_NONE;
+}
 
 /* Finds the SubjectPublicKeyInfo inside a DER certificate - the bytes a
  * crnet_tls_pin is the SHA-256 of - for the stacks that hand over a whole

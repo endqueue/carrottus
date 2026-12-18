@@ -604,6 +604,9 @@ const CRNET_TLS_TRUST_ANY = 3
 const CRNET_TLS_TRUST_ROOTS = 1
 const CRNET_TLS_TRUST_SYSTEM = 0
 const CRNET_TLS_TRUST_SYSTEM_AND_ROOTS = 2
+const CRNET_TLS_VERSION_1_2 = 771
+const CRNET_TLS_VERSION_1_3 = 772
+const CRNET_TLS_VERSION_NONE = 0
 const CRNET_UDP_PORT_SHARING_EXCLUSIVE = 1
 const CRNET_UDP_PORT_SHARING_NONE = 0
 const CRNET_UDP_PORT_SHARING_SHARED = 2
@@ -931,6 +934,7 @@ const CR_STRUCT_TYPE_NET_SERVICE_RESOLVER_DESC = 3014
 const CR_STRUCT_TYPE_NET_SERVICE_RESOLVE_EVENT = 3015
 const CR_STRUCT_TYPE_NET_TCP_LISTENER_DESC = 3001
 const CR_STRUCT_TYPE_NET_TCP_SOCKET_CONNECT_DESC = 3002
+const CR_STRUCT_TYPE_NET_TLS_FLOOR_DESC = 3019
 const CR_STRUCT_TYPE_NET_UDP_SOCKET_DESC = 3009
 const CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC = 3005
 const CR_STRUCT_TYPE_UNKNOWN = 0
@@ -1264,6 +1268,7 @@ fn crnet_websocket_get_address_refusal CR_RESULT (crnet_websocket, crnet_address
 fn crnet_websocket_get_close_code uint16_t (crnet_websocket)
 fn crnet_websocket_get_error void (crnet_websocket, CRNET_ERROR_SIDE, crnet_error *)
 fn crnet_websocket_get_peer_address CR_RESULT (crnet_websocket, crnet_address *)
+fn crnet_websocket_get_protocol CR_RESULT (crnet_websocket, char *, uint32_t, uint32_t *)
 fn crnet_websocket_recv CR_RESULT (crnet_websocket, void *, uint64_t, uint32_t, uint64_t *, CRNET_WEBSOCKET_MESSAGE *, _Bool *)
 fn crnet_websocket_send CR_RESULT (crnet_websocket, CRNET_WEBSOCKET_MESSAGE, const void *, uint64_t, uint32_t)
 fn crperf_catch_current_clock_cycle uint64_t (void)
@@ -2218,6 +2223,9 @@ field crnet_tls_desc.root_count @16 uint32_t
 field crnet_tls_desc.skip_host_name_check @20 _Bool
 field crnet_tls_desc.pins @24 const crnet_tls_pin *
 field crnet_tls_desc.pin_count @32 uint32_t
+struct crnet_tls_floor_desc size=24 align=8
+field crnet_tls_floor_desc.base @0 CR_STRUCT_BASE
+field crnet_tls_floor_desc.minimum_version @16 CRNET_TLS_VERSION
 struct crnet_tls_pin size=32 align=1
 field crnet_tls_pin.sha256 @0 uint8_t[32]
 struct crnet_udp_socket_desc size=56 align=8
@@ -2354,6 +2362,7 @@ typedef CRNET_SERVICE_ADVERT_EVENT_KIND = enum CRNET_SERVICE_ADVERT_EVENT_KIND
 typedef CRNET_SERVICE_BROWSE_EVENT_KIND = enum CRNET_SERVICE_BROWSE_EVENT_KIND
 typedef CRNET_SERVICE_RESOLVE_EVENT_KIND = enum CRNET_SERVICE_RESOLVE_EVENT_KIND
 typedef CRNET_TLS_TRUST = enum CRNET_TLS_TRUST
+typedef CRNET_TLS_VERSION = enum CRNET_TLS_VERSION
 typedef CRNET_UDP_PORT_SHARING = enum CRNET_UDP_PORT_SHARING
 typedef CRNET_WAIT_FOR = enum CRNET_WAIT_FOR
 typedef CRNET_WEBSOCKET_MESSAGE = enum CRNET_WEBSOCKET_MESSAGE
@@ -2500,6 +2509,7 @@ typedef crnet_tcp_socket = struct crnet_tcp_socket_t *
 typedef crnet_tcp_socket_connect_desc = struct crnet_tcp_socket_connect_desc
 typedef crnet_tls_certificate = struct crnet_tls_certificate
 typedef crnet_tls_desc = struct crnet_tls_desc
+typedef crnet_tls_floor_desc = struct crnet_tls_floor_desc
 typedef crnet_tls_pin = struct crnet_tls_pin
 typedef crnet_udp_socket = struct crnet_udp_socket_t *
 typedef crnet_udp_socket_desc = struct crnet_udp_socket_desc

@@ -1,0 +1,12 @@
+# OpenSSL configuration for crnet_test's part tls_floor_min13 (card S107),
+# set by tests/run_crnet_test.sh as OPENSSL_CONF on crnet_test's command
+# alone, never the test server's. It replaces the system's configuration
+# (Fedora's crypto policy) whole, so the only TLS setting is this one:
+# MinProtocol = TLSv1.3.
+openssl_conf = default_conf
+[default_conf]
+ssl_conf = ssl_sect
+[ssl_sect]
+system_default = sd
+[sd]
+MinProtocol = TLSv1.3

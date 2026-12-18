@@ -93,11 +93,12 @@ bool crnet_address_prefix_valid(const crnet_address_prefix *prefix, bool nat64);
 bool crnet_address_in_prefix(const crnet_address *address, const crnet_address_prefix *prefix);
 
 /* An HTTP client's or a WebSocket connect's desc's base checked as
- * cr_struct_check_chain does (its own type `desc_type`, then the chain),
- * the policy chained on returned: CR_SUCCESS with `*out_policy` NULL for
- * none, or CR_RESULT_STRUCT_WRONG_TYPE, _UNKNOWN_IN_CHAIN,
- * _DUPLICATE_IN_CHAIN. */
-CR_RESULT crnet_address_policy_find(const CR_STRUCT_BASE *desc_base, CR_STRUCT_TYPE desc_type, const crnet_address_policy_desc **out_policy);
+ * cr_struct_check_chain does (its own type `desc_type`, then the chain), in
+ * one walk for both types it takes, the policy and the TLS floor chained on
+ * returned (card S107): CR_SUCCESS with each NULL for none, or
+ * CR_RESULT_STRUCT_WRONG_TYPE, _UNKNOWN_IN_CHAIN, _DUPLICATE_IN_CHAIN. */
+CR_RESULT crnet_desc_chain_find(const CR_STRUCT_BASE *desc_base, CR_STRUCT_TYPE desc_type, const crnet_address_policy_desc **out_policy,
+                                const crnet_tls_floor_desc **out_floor);
 
 /* The policy's rules (crnet.h): CR_SUCCESS or
  * CR_RESULT_DESC_INVALID_PARAMETERS, `proxy_mode` (the desc's proxy.mode)

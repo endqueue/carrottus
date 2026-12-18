@@ -2017,8 +2017,11 @@ static bool ws_server_open(crnet_tcp_socket server, crnet_websocket client, CR_R
 	char    accept[32];
 	ws_sha1((const uint8_t *)joined, strlen(joined), digest);
 	ws_base64(digest, sizeof(digest), accept);
-	char answer[256];
-	int  answer_size = snprintf(answer, sizeof(answer), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept);
+	// x-one when it was offered (card S111): the answer the query reads.
+	const bool offered = strstr(request, "Sec-WebSocket-Protocol: x-one") || strstr(request, "sec-websocket-protocol: x-one");
+	char       answer[320];
+	int        answer_size = snprintf(answer, sizeof(answer), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n%s\r\n", accept,
+	                                  offered ? "Sec-WebSocket-Protocol: x-one\r\n" : "");
 	uint64_t sent    = 0;
 	return crnet_tcp_socket_send(server, answer, (uint64_t)answer_size, 5000, &sent) == CR_SUCCESS && sent == (uint64_t)answer_size;
 }
@@ -2060,6 +2063,9 @@ static void test_net_websocket(crnet_instance instance, crnet_tcp_listener liste
 	desc.timeout_ms       = CRNET_NO_WAIT;
 	desc.max_message_size = 1024;
 	desc.proxy.mode       = CRNET_PROXY_NONE;
+	static const crnet_header offer[] = {{"Sec-WebSocket-Protocol", "x-one"}};
+	desc.headers                      = offer;
+	desc.header_count                 = 1;
 	uint32_t  status      = 0;
 	CR_RESULT result      = crnet_websocket_connect(w.client, &desc, &status);
 	bool      ok          = result == CR_SUCCESS || result == CR_RESULT_NET_TIMED_OUT;
@@ -2084,6 +2090,21 @@ static void test_net_websocket(crnet_instance instance, crnet_tcp_listener liste
 	CHECK(ok);
 	if (ok)
 		report("Carrottus Net's WebSocket sends and flushes with CRNET_NO_WAIT, a message a round, the server's end drained");
+
+	// The subprotocol the server chose (card S111): read from the copy the
+	// opening made, so asking allocates nothing.
+	if (ok) {
+		char     protocol[16];
+		uint32_t length = 0;
+		bool     same   = true;
+		alloc_trace_start();
+		for (int i = 0; i < ITERATIONS; ++i)
+			same = same && crnet_websocket_get_protocol(w.client, protocol, sizeof(protocol), &length) == CR_SUCCESS && length == 5;
+		alloc_trace_stop();
+		CHECK(same && strcmp(protocol, "x-one") == 0);
+		if (same)
+			report("Carrottus Net's WebSocket: crnet_websocket_get_protocol, the server's answer x-one");
+	}
 	crnet_tcp_socket_destroy(w.server);
 	crnet_websocket_destroy(w.client);
 }

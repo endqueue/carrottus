@@ -43,6 +43,8 @@
 
 #include <curl/curl.h>
 
+#include <dlfcn.h>
+
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
@@ -432,6 +434,217 @@ static CR_RESULT crnet_curl_tls_apply(CURL *curl, const struct crnet_curl_tls *t
 	return code == CURLE_OK ? CR_SUCCESS : CR_RESULT_NET_UNSUPPORTED;
 }
 
+// --------------------------------------------------------------------------
+// TLS floor (card S107)
+// --------------------------------------------------------------------------
+
+/* A floor is kept only over OpenSSL, through an SSL_CTX callback that
+ * raises the minimum libcurl's SSL_CTX got from OpenSSL's configuration and
+ * never lowers it. CURLOPT_SSLVERSION would keep the floor on any TLS
+ * library, but it replaces that configured minimum, lowering a system set
+ * above the floor (crnet.h, crnet_tls_floor_desc; S113 Q1 a). So:
+ *
+ * - At the create or connect, the functions are found in libcurl's own
+ *   scope, never the process's: dladdr of curl_version_info()'s data names
+ *   libcurl's file, dlopen(it, RTLD_NOW | RTLD_NOLOAD) its handle, and dlsym in it
+ *   finds OpenSSL's in its dependencies. OpenSSL_version_num must match
+ *   the version libcurl names. A throwaway SSL_CTX, which takes the
+ *   system's configuration as libcurl's will, says whether a version at or
+ *   above the floor is left. Anything missing, any other TLS library, a
+ *   MultiSSL libcurl or no version left: CR_RESULT_NET_UNSUPPORTED, with
+ *   nothing kept. Carrottus links no TLS library and includes none of its
+ *   headers.
+ * - On every SSL_CTX libcurl makes (one per connection, a proxy's own TLS
+ *   included) the callback reads the minimum, raises it where it is lower
+ *   (0 is "the lowest"), and checks the raise took; a miss fails the
+ *   handshake.
+ * - On every connection that uses TLS, new or reused, the PREREQ callback
+ *   reads the version the connection negotiated; below the floor the
+ *   request is aborted. So no success below the floor rests on the SSL_CTX
+ *   callback alone.
+ *
+ * A refusal by either is CR_RESULT_NET_TLS_FAILED and records nothing; a
+ * server OpenSSL turns away for the floor is the stack's own failure,
+ * CURLE_SSL_CONNECT_ERROR, recorded as any other. The ceiling is left as
+ * libcurl sets it. */
+
+/* OpenSSL's values, from its ssl.h (1.1.0 on), named here since no
+ * OpenSSL header is included. */
+#define CRNET_CURL_SSL_CTRL_SET_MIN_PROTO_VERSION 123
+#define CRNET_CURL_SSL_CTRL_GET_MIN_PROTO_VERSION 130
+#define CRNET_CURL_SSL_OP_NO_TLSv1_2              ((uint64_t)1 << 27)
+#define CRNET_CURL_SSL_OP_NO_TLSv1_3              ((uint64_t)1 << 29)
+/* OpenSSL_version_num() of the first releases with what the floor needs:
+ * the min-proto controls (1.1.0) and TLS 1.3 (1.1.1). */
+#define CRNET_CURL_OPENSSL_1_1_0                  0x10100000ul
+#define CRNET_CURL_OPENSSL_1_1_1                  0x10101000ul
+#define CRNET_CURL_OPENSSL_3                      0x30000000ul
+
+/* OpenSSL's functions as found in libcurl's scope. Its types are opaque
+ * here: an SSL_CTX, an SSL and an SSL_METHOD are pointers handed back and
+ * forth. SSL_CTX_get_options returns uint64_t from 3.0, unsigned long
+ * before (both 64 bits on the platforms this file builds for, LP64
+ * Linux). */
+typedef long (*crnet_curl_ssl_ctx_ctrl_fn)(void *ctx, int command, long value, void *pointer);
+typedef int (*crnet_curl_ssl_version_fn)(const void *ssl);
+typedef const void *(*crnet_curl_tls_client_method_fn)(void);
+typedef void *(*crnet_curl_ssl_ctx_new_fn)(const void *method);
+typedef uint64_t (*crnet_curl_ssl_ctx_get_options_fn)(const void *ctx);
+typedef void (*crnet_curl_ssl_ctx_free_fn)(void *ctx);
+typedef unsigned long (*crnet_curl_openssl_version_num_fn)(void);
+
+/* An object's floor: the version (NONE for none), libcurl's handle from
+ * the dlopen, closed with the object, and the two functions the callbacks
+ * call. Kept in the object, never in a global. */
+struct crnet_curl_floor {
+	CRNET_TLS_VERSION          version;
+	void                      *library;
+	crnet_curl_ssl_ctx_ctrl_fn ctx_ctrl;
+	crnet_curl_ssl_version_fn  ssl_version;
+#if _DEBUG
+	uint32_t testing; // CRNET_TLS_FLOOR_TESTING_SET_FAILS, _PREREQ_BELOW
+#endif
+};
+
+static void crnet_curl_floor_close(struct crnet_curl_floor *floor) {
+	if (floor->library)
+		dlclose(floor->library);
+	floor->library = NULL;
+}
+
+/* A function dlsym found, as the function pointer it is (POSIX: an
+ * object's and a function's address have the same representation). */
+static bool crnet_curl_floor_symbol(void *library, const char *name, void *out_function, size_t size) {
+	void *found = dlsym(library, name);
+	if (!found || size != sizeof(found))
+		return false;
+	memcpy(out_function, &found, size);
+	return true;
+}
+
+/* "OpenSSL/3.5.9" or "quictls/3.1.4" (libcurl's ssl_version): true, with
+ * the three numbers, for those two names alone. */
+static bool crnet_curl_floor_named(const char *text, unsigned long out_numbers[3]) {
+	static const char *const names[] = {"OpenSSL/", "quictls/"};
+	const char              *at      = NULL;
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && !at; ++i)
+		if (strncmp(text, names[i], strlen(names[i])) == 0)
+			at = text + strlen(names[i]);
+	if (!at)
+		return false;
+	for (int i = 0; i < 3; ++i) {
+		if (*at < '0' || *at > '9')
+			return false;
+		unsigned long number = 0;
+		while (*at >= '0' && *at <= '9' && number < 1000)
+			number = number * 10 + (unsigned long)(*at++ - '0');
+		out_numbers[i] = number;
+		if (i < 2 && *at++ != '.')
+			return false;
+	}
+	return true;
+}
+
+/* Whether OpenSSL_version_num()'s `number` is the version libcurl named:
+ * 0xMNN00PP0 from 3.0, 0xMNNFFPPS before. */
+static bool crnet_curl_floor_same_version(unsigned long number, const unsigned long named[3]) {
+	const unsigned long major = (number >> 28) & 0xF;
+	const unsigned long minor = (number >> 20) & 0xFF;
+	const unsigned long third = number >= CRNET_CURL_OPENSSL_3 ? (number >> 4) & 0xFF : (number >> 12) & 0xFF;
+	return major == named[0] && minor == named[1] && third == named[2];
+}
+
+/* What the create or connect finds of the floor `version`: CR_SUCCESS with
+ * `out_floor` filled (nothing open for NONE), or CR_RESULT_NET_UNSUPPORTED
+ * with nothing open. Nothing of the caller's allocator; OpenSSL's
+ * throwaway SSL_CTX is OpenSSL's, freed its way. */
+static CR_RESULT crnet_curl_floor_find(crnet_instance instance, CRNET_TLS_VERSION version, struct crnet_curl_floor *out_floor) {
+	memset(out_floor, 0, sizeof(*out_floor));
+	uint32_t testing = 0;
+#if _DEBUG
+	// The seam's bits, cleared by this create or connect. Read only when
+	// set, so a create on another thread meets no write of it.
+	if (instance->testing_tls_floor_next) {
+		testing                          = instance->testing_tls_floor_next;
+		instance->testing_tls_floor_next = 0;
+	}
+#else
+	(void)instance;
+#endif
+	if (version == CRNET_TLS_VERSION_NONE)
+		return CR_SUCCESS;
+	if (testing & CRNET_TLS_FLOOR_TESTING_NOT_FOUND)
+		return CR_RESULT_NET_UNSUPPORTED;
+#if LIBCURL_VERSION_NUM < 0x075000
+	// No PREREQ callback to check each connection's version in.
+	return CR_RESULT_NET_UNSUPPORTED;
+#else
+	// One TLS library, and it OpenSSL; and a libcurl with PREREQ (7.80).
+	const curl_version_info_data *info = curl_version_info(CURLVERSION_NOW);
+	unsigned long                 named[3];
+	if (!info || info->version_num < 0x075000 || (info->features & CURL_VERSION_MULTI_SSL) || !info->ssl_version ||
+	    !crnet_curl_floor_named(info->ssl_version, named))
+		return CR_RESULT_NET_UNSUPPORTED;
+
+	// libcurl's own file and handle, loading nothing. The file is named by
+	// the address of the version data libcurl itself handed back: a
+	// function's address taken here can be the executable's own PLT entry
+	// for it (a PIE's canonical one), which names the executable.
+	Dl_info where;
+	if (!dladdr((const void *)info, &where) || !where.dli_fname)
+		return CR_RESULT_NET_UNSUPPORTED;
+	void *library = dlopen(where.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+	if (!library)
+		return CR_RESULT_NET_UNSUPPORTED;
+
+	crnet_curl_ssl_ctx_ctrl_fn        ctx_ctrl       = NULL;
+	crnet_curl_ssl_version_fn         ssl_version    = NULL;
+	crnet_curl_tls_client_method_fn   client_method  = NULL;
+	crnet_curl_ssl_ctx_new_fn         ctx_new        = NULL;
+	crnet_curl_ssl_ctx_get_options_fn ctx_options    = NULL;
+	crnet_curl_ssl_ctx_free_fn        ctx_free       = NULL;
+	crnet_curl_openssl_version_num_fn version_number = NULL;
+	bool                              found          = crnet_curl_floor_symbol(library, "SSL_CTX_ctrl", &ctx_ctrl, sizeof(ctx_ctrl)) &&
+	                    crnet_curl_floor_symbol(library, "SSL_version", &ssl_version, sizeof(ssl_version)) &&
+	                    crnet_curl_floor_symbol(library, "TLS_client_method", &client_method, sizeof(client_method)) &&
+	                    crnet_curl_floor_symbol(library, "SSL_CTX_new", &ctx_new, sizeof(ctx_new)) &&
+	                    crnet_curl_floor_symbol(library, "SSL_CTX_get_options", &ctx_options, sizeof(ctx_options)) &&
+	                    crnet_curl_floor_symbol(library, "SSL_CTX_free", &ctx_free, sizeof(ctx_free)) &&
+	                    crnet_curl_floor_symbol(library, "OpenSSL_version_num", &version_number, sizeof(version_number));
+	const unsigned long number = found ? version_number() : 0;
+	// The OpenSSL found must be the one libcurl was built over, and new
+	// enough for the controls (and for TLS 1.3, for a floor of 1.3).
+	bool met = found && crnet_curl_floor_same_version(number, named) && number >= CRNET_CURL_OPENSSL_1_1_0 &&
+	           (version != CRNET_TLS_VERSION_1_3 || number >= CRNET_CURL_OPENSSL_1_1_1);
+	if (met) {
+		// Which versions the system's configuration leaves: a throwaway
+		// SSL_CTX made as libcurl's will be. Its maximum isn't read:
+		// libcurl replaces it with OpenSSL's highest.
+		void *context = ctx_new(client_method());
+		if (!context) {
+			met = false;
+		} else {
+			const uint64_t options = ctx_options(context);
+			ctx_free(context);
+			const bool has_13 = number >= CRNET_CURL_OPENSSL_1_1_1 && !(options & CRNET_CURL_SSL_OP_NO_TLSv1_3);
+			const bool has_12 = !(options & CRNET_CURL_SSL_OP_NO_TLSv1_2);
+			met               = version == CRNET_TLS_VERSION_1_3 ? has_13 : has_12 || has_13;
+		}
+	}
+	if (testing & CRNET_TLS_FLOOR_TESTING_NOT_MET)
+		met = false;
+	if (!met) {
+		dlclose(library);
+		return CR_RESULT_NET_UNSUPPORTED;
+	}
+	out_floor->version     = version;
+	out_floor->library     = library;
+	out_floor->ctx_ctrl    = ctx_ctrl;
+	out_floor->ssl_version = ssl_version;
+	return CR_SUCCESS;
+#endif
+}
+
 /* Whether the libcurl found at run time looks host names up without
  * blocking (its threaded resolver or c-ares). One that doesn't looks them
  * up inside curl_multi_perform, for as long as the name server takes, so a
@@ -670,15 +883,22 @@ struct crnet_curl_guard {
 	bool                         attempt_has_address;
 	crnet_address                attempt_address;
 	struct crnet_peer_record     record;
+	// The object's TLS floor (card S107), NULL for none, and whether a
+	// callback of its refused this hop: CR_RESULT_NET_TLS_FAILED, nothing
+	// recorded.
+	const struct crnet_curl_floor *floor;
+	bool                           floor_refused;
 	// The Debug seams: what the next callbacks are handed instead.
 	int         testing_purpose;    // -1 for none
 	const char *testing_primary_ip; // NULL for none
 };
 
-static void crnet_curl_guard_init(struct crnet_curl_guard *guard, const struct crnet_address_policy *policy, struct crnet_curl_seen *seen) {
+static void crnet_curl_guard_init(struct crnet_curl_guard *guard, const struct crnet_address_policy *policy, struct crnet_curl_seen *seen,
+                                  const struct crnet_curl_floor *floor) {
 	memset(guard, 0, sizeof(*guard));
 	guard->policy          = policy;
 	guard->seen            = seen;
+	guard->floor           = floor && floor->version != CRNET_TLS_VERSION_NONE ? floor : NULL;
 	guard->testing_purpose = -1;
 }
 
@@ -771,11 +991,16 @@ static CR_RESULT crnet_curl_guard_code(const struct crnet_address_verdict *verdi
 }
 
 /* What a transfer or an opening that ended with `code` returns where the
- * policy was its cause: the PREREQ check's verdict, or a refused attempt
- * before a connection failure (any, TLS's included); CR_SUCCESS where the
- * failure is its own. Nothing is recorded for the policy's own doing. */
+ * floor's callbacks or the policy were its cause: the floor's refusal, the
+ * PREREQ check's verdict, or a refused attempt before a connection failure
+ * (any, TLS's included); CR_SUCCESS where the failure is its own. Nothing is
+ * recorded for the floor's or the policy's own doing. */
 static CR_RESULT crnet_curl_guard_result(struct crnet_curl_guard *guard, CURLcode code) {
-	if (!guard->policy || code == CURLE_OK)
+	if (code == CURLE_OK)
+		return CR_SUCCESS;
+	if (guard->floor_refused)
+		return CR_RESULT_NET_TLS_FAILED;
+	if (!guard->policy)
 		return CR_SUCCESS;
 	if (guard->record.failed)
 		return crnet_curl_guard_code(&guard->record.verdict);
@@ -783,6 +1008,71 @@ static CR_RESULT crnet_curl_guard_result(struct crnet_curl_guard *guard, CURLcod
 		crnet_peer_record_fail(&guard->record, &guard->attempt_verdict, guard->attempt_has_address ? &guard->attempt_address : NULL);
 		return crnet_curl_guard_code(&guard->record.verdict);
 	}
+	return CR_SUCCESS;
+}
+
+/* The floor's SSL_CTX callback, on every SSL_CTX libcurl makes for the
+ * handle (one per connection), after libcurl has set its own minimum: the
+ * minimum raised to the floor where it is lower, never lowered, and read
+ * back. A miss fails the handshake. Runs inside the multi, on the caller's
+ * thread, on stack memory only. */
+static CURLcode crnet_curl_floor_on_ssl_ctx(CURL *curl, void *ssl_ctx, void *user) {
+	(void)curl;
+	struct crnet_curl_guard       *guard   = (struct crnet_curl_guard *)user;
+	const struct crnet_curl_floor *floor   = guard->floor;
+	const long                     want    = (long)floor->version;
+	long                           minimum = floor->ctx_ctrl(ssl_ctx, CRNET_CURL_SSL_CTRL_GET_MIN_PROTO_VERSION, 0, NULL);
+	bool                           refused = false;
+#if _DEBUG
+	refused = (floor->testing & CRNET_TLS_FLOOR_TESTING_SET_FAILS) != 0;
+#endif
+	if (refused || minimum == 0 || minimum < want) {
+		const bool set = !refused && floor->ctx_ctrl(ssl_ctx, CRNET_CURL_SSL_CTRL_SET_MIN_PROTO_VERSION, want, NULL) == 1;
+		minimum        = floor->ctx_ctrl(ssl_ctx, CRNET_CURL_SSL_CTRL_GET_MIN_PROTO_VERSION, 0, NULL);
+		if (!set || minimum == 0 || minimum < want) {
+			guard->floor_refused = true;
+			return CURLE_SSL_CONNECT_ERROR;
+		}
+	}
+	return CURLE_OK;
+}
+
+#if LIBCURL_VERSION_NUM >= 0x075000
+/* PREREQ's floor check, after the policy's: a connection whose scheme is
+ * https or wss has negotiated a version at or above the floor, over
+ * OpenSSL, or the request is aborted (CR_RESULT_NET_TLS_FAILED, nothing
+ * recorded). A plain one passes. */
+static int crnet_curl_floor_prereq(CURL *curl, struct crnet_curl_guard *guard) {
+	const struct crnet_curl_floor *floor = guard->floor;
+	if (!floor)
+		return CURL_PREREQFUNC_OK;
+	char *scheme = NULL;
+	if (curl_easy_getinfo(curl, CURLINFO_SCHEME, &scheme) == CURLE_OK && scheme && strcasecmp(scheme, "https") != 0 && strcasecmp(scheme, "wss") != 0)
+		return CURL_PREREQFUNC_OK;
+	struct curl_tlssessioninfo *session    = NULL;
+	int                         negotiated = 0;
+	if (curl_easy_getinfo(curl, CURLINFO_TLS_SSL_PTR, &session) == CURLE_OK && session && session->backend == CURLSSLBACKEND_OPENSSL && session->internals)
+		negotiated = floor->ssl_version(session->internals);
+#if _DEBUG
+	if (floor->testing & CRNET_TLS_FLOOR_TESTING_PREREQ_BELOW)
+		negotiated = (int)floor->version - 1;
+#endif
+	if (negotiated < (int)floor->version) {
+		guard->floor_refused = true;
+		return CURL_PREREQFUNC_ABORT;
+	}
+	return CURL_PREREQFUNC_OK;
+}
+#endif
+
+/* The floor's callback on a handle, for each transfer or opening (the
+ * client holds no easy handle). Over OpenSSL the setopt can't refuse, so
+ * its failure is a guard: CR_RESULT_NET_TLS_FAILED. */
+static CR_RESULT crnet_curl_floor_apply(CURL *curl, struct crnet_curl_guard *guard) {
+	if (!guard->floor)
+		return CR_SUCCESS;
+	if (curl_easy_setopt(curl, CURLOPT_SSL_CTX_FUNCTION, crnet_curl_floor_on_ssl_ctx) != CURLE_OK || curl_easy_setopt(curl, CURLOPT_SSL_CTX_DATA, guard) != CURLE_OK)
+		return CR_RESULT_NET_TLS_FAILED;
 	return CR_SUCCESS;
 }
 
@@ -808,6 +1098,12 @@ static void crnet_curl_guard_apply(CURL *curl, struct crnet_curl_guard *guard) {
  * handed as its purpose, and its first PREREQ as the primary IP. */
 void crnet_curl___testing_opensocket_purpose(crnet_http_client client, int purpose);
 void crnet_curl___testing_primary_ip(crnet_http_client client, const char *text);
+/* The TLS floor's (card S107): what the next create or connect on the
+ * instance finds (CRNET_TLS_FLOOR_TESTING_NOT_FOUND, _NOT_MET), and what
+ * an object's callbacks do (_SET_FAILS, _PREREQ_BELOW). */
+void crnet_curl___testing_tls_floor_next_create(crnet_instance instance, uint32_t flags);
+void crnet_curl___testing_tls_floor_client(crnet_http_client client, uint32_t flags);
+void crnet_curl___testing_tls_floor_websocket(crnet_websocket socket, uint32_t flags);
 #endif
 
 struct crnet_http_client_t {
@@ -828,6 +1124,8 @@ struct crnet_http_client_t {
 	// addresses its opensocket check let through.
 	struct crnet_address_policy *policy;
 	struct crnet_curl_seen       seen;
+	// The TLS floor (card S107), found at the create; version NONE for none.
+	struct crnet_curl_floor floor;
 	// The Debug seams, for the next transfer.
 	int  testing_purpose;
 	bool testing_primary_ip_set;
@@ -853,6 +1151,17 @@ void crnet_curl___testing_primary_ip(crnet_http_client client, const char *text)
 }
 #endif
 
+#if _DEBUG
+void crnet_curl___testing_tls_floor_next_create(crnet_instance instance, uint32_t flags) {
+	if (instance)
+		instance->testing_tls_floor_next = flags;
+}
+
+void crnet_curl___testing_tls_floor_client(crnet_http_client client, uint32_t flags) {
+	if (client)
+		client->floor.testing = flags;
+}
+#endif
 crnet_instance crnet_http_client_instance(crnet_http_client client) { return client ? client->instance : NULL; }
 
 /* What `proxy` asks for on a handle that is at libcurl's default, which is
@@ -877,6 +1186,7 @@ void crnet_http_client_destroy(crnet_http_client client) {
 	crnet_proxy_free(&allocator, &client->proxy);
 	crnet_curl_wait_fds_free(&allocator, &client->wait_fds);
 	crnet_address_policy_free(&allocator, client->policy);
+	crnet_curl_floor_close(&client->floor);
 	cr_string_free(&allocator, client->head.debug_name);
 	CR_RETIRE(CR_QUARANTINE_OF(client), &allocator, struct crnet_http_client_t, client);
 }
@@ -895,12 +1205,15 @@ CR_RESULT crnet_http_client_create(
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
 	const crnet_address_policy_desc *policy_desc = NULL;
-	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC, &policy_desc);
+	const crnet_tls_floor_desc      *floor_desc  = NULL;
+	const CR_RESULT                  base_sr     = crnet_desc_chain_find(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC, &policy_desc, &floor_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	// The desc's own contradictions, then the policy's rules, before the
 	// stack's refusals below (crnet.h, crnet_http_client_create()'s order).
 	CR_RESULT result = crnet_tls_desc_check(&desc->tls);
+	if (!CR_FAILED(result))
+		result = crnet_tls_floor_check(floor_desc);
 	if (!CR_FAILED(result) && policy_desc)
 		result = crnet_address_policy_check(policy_desc, desc->proxy.mode);
 	if (CR_FAILED(result))
@@ -917,12 +1230,28 @@ CR_RESULT crnet_http_client_create(
 	result = crnet_proxy_parse(&client->head.allocator, &desc->proxy, &client->proxy);
 	if (!CR_FAILED(result))
 		result = crnet_address_policy_take(&client->head.allocator, policy_desc, desc->proxy.mode, crnet_http_backend_address_check(instance), &client->policy);
+	// The floor's finding (card S107): CR_RESULT_NET_UNSUPPORTED where this
+	// libcurl can't keep it.
+	if (!CR_FAILED(result))
+		result = crnet_curl_floor_find(instance, crnet_tls_floor_version(floor_desc), &client->floor);
+	if (!CR_FAILED(result))
+		result = crnet_curl_tls_create(&client->head.allocator, &desc->tls, &client->tls);
+	// Whether the TLS library can do what `desc->tls` asks, asked here as
+	// crnet.h says (S113 Q3 a): the options set on a throwaway handle,
+	// libcurl's, which the transfers' own handles then take as well.
+	if (!CR_FAILED(result)) {
+		CURL *probe = curl_easy_init();
+		if (!probe) {
+			result = CR_RESULT_GENERAL_FAILURE;
+		} else {
+			result = crnet_curl_tls_apply(probe, &client->tls);
+			curl_easy_cleanup(probe);
+		}
+	}
 	// Nothing to record for this one, since nothing of the platform's
 	// failed (Q9).
 	if (!CR_FAILED(result) && !crnet_curl_resolves_asynchronously())
 		result = CR_RESULT_NET_UNSUPPORTED;
-	if (!CR_FAILED(result))
-		result = crnet_curl_tls_create(&client->head.allocator, &desc->tls, &client->tls);
 	if (!CR_FAILED(result)) {
 		client->multi = curl_multi_init();
 		if (!client->multi)
@@ -1072,9 +1401,12 @@ static size_t crnet_curl_http_on_read(char *buffer, size_t size, size_t count, v
 static int crnet_curl_http_on_connected(void *user, char *primary_ip, char *local_ip, int primary_port, int local_port) {
 	(void)local_ip;
 	(void)local_port;
-	struct crnet_curl_http *http = (struct crnet_curl_http *)user;
-	http->connected              = true;
-	return crnet_curl_guard_prereq(&http->guard, primary_ip, primary_port);
+	struct crnet_curl_http *http    = (struct crnet_curl_http *)user;
+	http->connected                 = true;
+	int                     verdict = crnet_curl_guard_prereq(&http->guard, primary_ip, primary_port);
+	if (verdict == CURL_PREREQFUNC_OK)
+		verdict = crnet_curl_floor_prereq(http->curl, &http->guard);
+	return verdict;
 }
 #endif
 
@@ -1162,7 +1494,7 @@ CR_RESULT crnet_http_backend_create(struct crnet_http_transfer_t *transfer) {
 	http->owner  = transfer;
 	http->client = transfer->client;
 	atomic_init(&http->aborted, false);
-	crnet_curl_guard_init(&http->guard, http->client->policy, &http->client->seen);
+	crnet_curl_guard_init(&http->guard, http->client->policy, &http->client->seen, &http->client->floor);
 	http->curl = curl_easy_init();
 	if (!http->curl) {
 		CR_DELETE(&transfer->head.allocator, struct crnet_curl_http, http);
@@ -1272,6 +1604,8 @@ CR_RESULT crnet_http_backend_start(
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, http->headers);
 
 	CR_RESULT result = crnet_curl_tls_apply(curl, &http->client->tls);
+	if (!CR_FAILED(result))
+		result = crnet_curl_floor_apply(curl, &http->guard);
 	if (CR_FAILED(result))
 		return result;
 	crnet_curl_proxy_apply(curl, &http->client->proxy);
@@ -1587,6 +1921,27 @@ struct crnet_websocket_t {
 	struct crnet_address_policy *policy;
 	struct crnet_curl_seen       seen;
 	struct crnet_curl_guard      guard;
+	// The TLS floor (card S107), found by connect before it counts as
+	// called; version NONE for none.
+	struct crnet_curl_floor floor;
+#if _DEBUG
+	uint32_t testing_tls_floor; // the guards' seam, copied into `floor` by connect
+#endif
+
+	// The subprotocol the server chose (card S111). `headers_api`: whether
+	// this libcurl has curl_easy_header(), asked once by create.
+	// `protocol_lines`: the Sec-WebSocket-Protocol lines since the last
+	// status line, counted by the header callback, so that only the 101's
+	// are taken (a 103 before it files its own under CURLH_1XX too).
+	// `protocol_ready`, the copy and its length are written by connect or
+	// continue before they return the opening's success, and only read
+	// after, with no lock (crnet.h, crnet_websocket_get_protocol()).
+	bool     headers_api;
+	uint32_t protocol_lines;
+	bool     protocol_ready;
+	char    *protocol;
+	uint32_t protocol_length;
+	size_t   protocol_capacity;
 };
 
 static bool crnet_curl_has_websocket(void) {
@@ -1735,9 +2090,12 @@ void crnet_websocket_destroy(crnet_websocket socket) {
 	CR_KILL(socket);
 	const CR_ALLOCATOR allocator = socket->head.allocator;
 	crnet_address_policy_free(&allocator, socket->policy);
+	crnet_curl_floor_close(&socket->floor);
 	crnet_curl_tls_free(&allocator, &socket->tls);
 	crnet_curl_wait_fds_free(&allocator, &socket->wait_fds);
 	cr_free(&allocator, socket->send_buffer, socket->send_capacity, 1);
+	if (socket->protocol)
+		cr_free(&allocator, socket->protocol, socket->protocol_capacity, 1);
 	if (socket->wake >= 0)
 		close(socket->wake);
 	pthread_mutex_destroy(&socket->lock);
@@ -1746,6 +2104,13 @@ void crnet_websocket_destroy(crnet_websocket socket) {
 }
 
 crnet_instance crnet_websocket_instance(crnet_websocket socket) { return socket ? socket->instance : NULL; }
+
+#if _DEBUG
+void crnet_curl___testing_tls_floor_websocket(crnet_websocket socket, uint32_t flags) {
+	if (socket)
+		socket->testing_tls_floor = flags;
+}
+#endif
 
 CR_RESULT crnet_websocket_create(
     crnet_instance instance,
@@ -1780,6 +2145,11 @@ CR_RESULT crnet_websocket_create(
 		crnet_websocket_destroy(socket);
 		return CR_RESULT_GENERAL_FAILURE;
 	}
+	// Whether the subprotocol's answer can be had here at all: a libcurl
+	// built without its headers API answers CURLHE_NOT_BUILT_IN from a stub
+	// (card S111). No allocation; nothing is refused for it.
+	struct curl_header *probe = NULL;
+	socket->headers_api       = curl_easy_header(socket->curl, "Sec-WebSocket-Protocol", 0, CURLH_1XX, -1, &probe) != CURLHE_NOT_BUILT_IN;
 
 	*out_socket = socket;
 	return CR_SUCCESS;
@@ -1913,9 +2283,66 @@ void crnet_websocket_abort(crnet_websocket socket) {
 static int crnet_curl_websocket_on_connected(void *user, char *primary_ip, char *local_ip, int primary_port, int local_port) {
 	(void)local_ip;
 	(void)local_port;
-	return crnet_curl_guard_prereq(&((struct crnet_websocket_t *)user)->guard, primary_ip, primary_port);
+	struct crnet_websocket_t *socket  = (struct crnet_websocket_t *)user;
+	int                       verdict = crnet_curl_guard_prereq(&socket->guard, primary_ip, primary_port);
+	if (verdict == CURL_PREREQFUNC_OK)
+		verdict = crnet_curl_floor_prereq(socket->curl, &socket->guard);
+	return verdict;
 }
 #endif
+
+/* Counts the Sec-WebSocket-Protocol lines since the last status line, for
+ * crnet_curl_websocket_protocol(). Called inside a drive, so only within
+ * connect or a continue. */
+static size_t crnet_curl_websocket_on_header(char *buffer, size_t size, size_t count, void *user) {
+	struct crnet_websocket_t *socket = (struct crnet_websocket_t *)user;
+	static const char         name[] = "Sec-WebSocket-Protocol:";
+	const size_t              length = size * count;
+	if (length >= 5 && memcmp(buffer, "HTTP/", 5) == 0)
+		socket->protocol_lines = 0;
+	else if (length >= sizeof(name) - 1 && crnet_ascii_equal_no_case(buffer, name, sizeof(name) - 1) && socket->protocol_lines < UINT32_MAX)
+		socket->protocol_lines++;
+	return length;
+}
+
+/* The 101's lines of the header, by curl_easy_header(), from `first`. */
+struct crnet_curl_protocol_lines {
+	CURL  *curl;
+	size_t first;
+};
+
+static CR_RESULT crnet_curl_protocol_line(void *user, uint32_t index, char *out, size_t *io_length) {
+	const struct crnet_curl_protocol_lines *lines  = (const struct crnet_curl_protocol_lines *)user;
+	struct curl_header                     *header = NULL;
+	if (curl_easy_header(lines->curl, "Sec-WebSocket-Protocol", lines->first + index, CURLH_1XX, -1, &header) != CURLHE_OK || !header->value)
+		return CR_RESULT_GENERAL_FAILURE;
+	if (!out) {
+		*io_length = strlen(header->value);
+		return CR_SUCCESS;
+	}
+	memcpy(out, header->value, *io_length);
+	return CR_SUCCESS;
+}
+
+/* Copies the server's answer into the socket at the opening's success
+ * (crnet.h, crnet_websocket_get_protocol()): the last `protocol_lines` of
+ * the 1xx lines libcurl filed, which are the 101's. */
+static CR_RESULT crnet_curl_websocket_protocol(struct crnet_websocket_t *socket) {
+	if (!socket->headers_api)
+		return CR_SUCCESS; // the query says so, from create's answer
+	struct curl_header *header = NULL;
+	CURLHcode           code   = curl_easy_header(socket->curl, "Sec-WebSocket-Protocol", 0, CURLH_1XX, -1, &header);
+	if (code == CURLHE_MISSING || code == CURLHE_NOHEADERS)
+		return CR_SUCCESS; // none
+	if (code != CURLHE_OK)
+		return code == CURLHE_OUT_OF_MEMORY ? CR_RESULT_OUT_OF_MEMORY : CR_RESULT_GENERAL_FAILURE;
+	size_t count = header->amount;
+	if (count > socket->protocol_lines)
+		count = socket->protocol_lines;
+	struct crnet_curl_protocol_lines lines = {socket->curl, header->amount - count};
+	return crnet_header_join(&socket->head.allocator, (uint32_t)count, crnet_curl_protocol_line, &lines, &socket->protocol, &socket->protocol_length,
+	                         &socket->protocol_capacity);
+}
 
 static CR_RESULT crnet_curl_websocket_open(struct crnet_websocket_t *socket, uint64_t start, uint32_t timeout_ms, uint32_t *out_http_status) {
 	enum crnet_curl_outcome outcome = crnet_curl_websocket_step(socket, start, timeout_ms);
@@ -1950,6 +2377,12 @@ static CR_RESULT crnet_curl_websocket_open(struct crnet_websocket_t *socket, uin
 		result = crnet_curl_failed(&socket->errors[CRNET_ERROR_SIDE_RECEIVING], code, CR_RESULT_NET_CONNECT_FAILED, socket->detail);
 	else
 		result = CR_RESULT_NET_CONNECT_FAILED; // libcurl was content and still had no connection to hand over
+	// Before the first curl_ws_recv(), so no libcurl call on the handle
+	// overlaps it: nothing else may run until this returns the success.
+	if (result == CR_SUCCESS) {
+		result                 = crnet_curl_websocket_protocol(socket);
+		socket->protocol_ready = result == CR_SUCCESS;
+	}
 
 	pthread_mutex_lock(&socket->lock);
 	socket->outcome_taken = true;
@@ -1974,7 +2407,8 @@ CR_RESULT crnet_websocket_connect(
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
 	const crnet_address_policy_desc *policy_desc = NULL;
-	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC, &policy_desc);
+	const crnet_tls_floor_desc      *floor_desc  = NULL;
+	const CR_RESULT                  base_sr     = crnet_desc_chain_find(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC, &policy_desc, &floor_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!desc->url || desc->max_message_size == 0 || (desc->header_count > 0 && !desc->headers))
@@ -1982,6 +2416,8 @@ CR_RESULT crnet_websocket_connect(
 	if (!crnet_url_has_scheme(desc->url, "ws") && !crnet_url_has_scheme(desc->url, "wss"))
 		return CR_RESULT_NET_INVALID_URL;
 	if (crnet_tls_desc_check(&desc->tls) != CR_SUCCESS)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	if (crnet_tls_floor_check(floor_desc) != CR_SUCCESS)
 		return CR_RESULT_DESC_INVALID_PARAMETERS;
 	if (policy_desc) {
 		const CR_RESULT policy_result = crnet_address_policy_check(policy_desc, desc->proxy.mode);
@@ -2015,6 +2451,12 @@ CR_RESULT crnet_websocket_connect(
 	// The policy's copy, then whether libcurl checks by its latest point.
 	struct crnet_address_policy *policy = NULL;
 	result = crnet_address_policy_take(allocator, policy_desc, desc->proxy.mode, crnet_websocket_backend_address_check(socket->instance), &policy);
+	// Then the floor's finding (card S107), before the socket counts as
+	// connect-called: its refusal leaves the socket as it was.
+	struct crnet_curl_floor floor;
+	memset(&floor, 0, sizeof(floor));
+	if (!CR_FAILED(result))
+		result = crnet_curl_floor_find(socket->instance, crnet_tls_floor_version(floor_desc), &floor);
 
 	if (!CR_FAILED(result)) {
 		pthread_mutex_lock(&socket->lock);
@@ -2031,10 +2473,15 @@ CR_RESULT crnet_websocket_connect(
 		crnet_curl_tls_free(allocator, &tls);
 		crnet_proxy_free(allocator, &proxy);
 		crnet_address_policy_free(allocator, policy);
+		crnet_curl_floor_close(&floor);
 		return result;
 	}
 	socket->policy = policy; // the socket's from here
-	crnet_curl_guard_init(&socket->guard, socket->policy, &socket->seen);
+	socket->floor  = floor;  // and this
+#if _DEBUG
+	socket->floor.testing = socket->testing_tls_floor;
+#endif
+	crnet_curl_guard_init(&socket->guard, socket->policy, &socket->seen, &socket->floor);
 	socket->headers          = headers;
 	socket->tls              = tls; // the socket's from here
 	socket->max_message_size = desc->max_message_size;
@@ -2056,6 +2503,9 @@ CR_RESULT crnet_websocket_connect(
 	curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, crnet_curl_websocket_on_connected);
 	curl_easy_setopt(curl, CURLOPT_PREREQDATA, socket);
 #endif
+	// Counts the subprotocol's lines in each response, the 101's last.
+	curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, crnet_curl_websocket_on_header);
+	curl_easy_setopt(curl, CURLOPT_HEADERDATA, socket);
 	// 2: do the opening request, then hand the connection over for
 	// curl_ws_send/curl_ws_recv instead of running a transfer on it.
 	curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 2L);
@@ -2063,6 +2513,8 @@ CR_RESULT crnet_websocket_connect(
 	// What the TLS library lacks is found before the opening is begun, so
 	// never by a continue (crnet.h).
 	result = crnet_curl_tls_apply(curl, &socket->tls);
+	if (!CR_FAILED(result))
+		result = crnet_curl_floor_apply(curl, &socket->guard);
 	if (!CR_FAILED(result) && curl_multi_add_handle(socket->multi, curl) != CURLM_OK)
 		result = CR_RESULT_GENERAL_FAILURE;
 	if (CR_FAILED(result)) {
@@ -2421,7 +2873,36 @@ uint16_t crnet_websocket_get_close_code(crnet_websocket socket) {
 	return code;
 }
 
+CR_RESULT crnet_websocket_get_protocol(
+    crnet_websocket socket,
+    char *out_protocol,
+    uint32_t protocol_size,
+    uint32_t *out_length) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (CR_STALE(socket, "crnet_websocket_get_protocol", "socket"))
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if ((!out_protocol && protocol_size > 0) || !out_length)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	*out_length = 0;
+	crnet_string_out(NULL, 0, out_protocol, protocol_size);
+	if (!socket->headers_api)
+		return CR_RESULT_NET_UNSUPPORTED;
+	if (!socket->protocol_ready)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	*out_length = socket->protocol_length;
+	crnet_string_out(socket->protocol, socket->protocol_length, out_protocol, protocol_size);
+	return CR_SUCCESS;
+}
+
 #else // libcurl older than 8.11
+
+#if _DEBUG
+void crnet_curl___testing_tls_floor_websocket(crnet_websocket socket, uint32_t flags) {
+	(void)socket;
+	(void)flags;
+}
+#endif
 
 CRNET_ADDRESS_CHECK crnet_websocket_backend_address_check(crnet_instance instance) {
 	(void)instance;
@@ -2440,6 +2921,15 @@ CR_RESULT crnet_websocket_get_address_refusal(crnet_websocket socket, crnet_addr
 		return CR_RESULT_NET_INVALID_WEBSOCKET;
 	(void)out_refusal;
 	return CR_RESULT_NET_INVALID_WEBSOCKET;
+}
+
+CR_RESULT crnet_websocket_get_protocol(crnet_websocket socket, char *out_protocol, uint32_t protocol_size, uint32_t *out_length) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	(void)out_protocol;
+	(void)protocol_size;
+	(void)out_length;
+	return CR_RESULT_NET_INVALID_WEBSOCKET; // no socket can be made: only NULL comes here
 }
 
 CR_RESULT crnet_websocket_create(

@@ -348,10 +348,12 @@ if(NOT TARGET carrottus)
         target_compile_definitions(carrottus PUBLIC CARROTTUS_PLATFORM_WINDOWS=1)
         # winhttp: CrNet's HTTP and WebSocket clients. crypt32: their
         # certificate checks against a caller's own roots and pins.
+        # secur32: Schannel's credential, asked what TLS versions it can
+        # do as a client under a TLS floor (card S107).
         # iphlpapi: the interface listing (GetAdaptersAddresses,
         # GetIfTable2). Discovery's dnsapi.dll is opened at run time by each
         # object, so it is not linked.
-        target_link_libraries(carrottus PRIVATE shlwapi ws2_32 winhttp crypt32 bcrypt iphlpapi)
+        target_link_libraries(carrottus PRIVATE shlwapi ws2_32 winhttp crypt32 bcrypt iphlpapi secur32)
     elseif (UNIX AND NOT APPLE)
         target_compile_definitions(carrottus PUBLIC CARROTTUS_PLATFORM_LINUX=1)
         # glibc's extensions (pread, pwrite, st_mtim, renameat2 and

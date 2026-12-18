@@ -851,6 +851,8 @@ typedef enum CR_STRUCT_TYPE {
 	CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC        = 3017,
 	/** crnet_address_refusal (CR_STRUCT_BASE_OUT). Since 0.7.0. */
 	CR_STRUCT_TYPE_NET_ADDRESS_REFUSAL            = 3018,
+	/** crnet_tls_floor_desc (CR_STRUCT_BASE). Since 0.7.0. */
+	CR_STRUCT_TYPE_NET_TLS_FLOOR_DESC             = 3019,
 
 	/* Carrottus Input */
 	/** CRINPUT_INSTANCE_DESC (CR_STRUCT_BASE). */

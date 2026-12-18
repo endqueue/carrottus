@@ -50,6 +50,18 @@
 // Left out of windows.h by WIN32_LEAN_AND_MEAN.
 #include <bcrypt.h>
 #include <wincrypt.h>
+// Schannel's credential, for what a TLS floor can keep (card S107).
+// SCH_CREDENTIALS (Schannel's TLS 1.3 form; SCHANNEL_CRED leaves 1.3 out)
+// needs SCHANNEL_USE_BLACKLISTS and UNICODE_STRING (subauth.h).
+#ifndef SECURITY_WIN32
+#define SECURITY_WIN32
+#endif
+#ifndef SCHANNEL_USE_BLACKLISTS
+#define SCHANNEL_USE_BLACKLISTS
+#endif
+#include <subauth.h>
+#include <security.h>
+#include <schannel.h>
 
 #include <limits.h>
 #include <stdio.h>
@@ -88,6 +100,9 @@ static CR_RESULT crnet_win_result(DWORD error, CR_RESULT otherwise) {
 	// broke, which is the calling part's catch-all, not a failure to connect.
 	case ERROR_WINHTTP_SECURE_FAILURE:
 	case ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED:
+	// Always a secure-channel failure (card S113, Q5 a): TLS_FAILED for
+	// every caller, with a floor or without.
+	case ERROR_WINHTTP_SECURE_CHANNEL_ERROR:
 		return CR_RESULT_NET_TLS_FAILED;
 	case ERROR_WINHTTP_INVALID_URL:
 	case ERROR_WINHTTP_UNRECOGNIZED_SCHEME:
@@ -317,6 +332,9 @@ struct crnet_win_tls {
 	HCERTCHAINENGINE  engine; // builds chains that may only end in `roots`
 	crnet_tls_pin  *pins;
 	uint32_t          pin_count;
+	// The TLS floor (card S107), NONE for none: kept beside the copy, set
+	// on the session (crnet_win_floor_apply).
+	CRNET_TLS_VERSION floor;
 };
 
 /* `pins` was allocated with `pin_count` entries, through the allocator both
@@ -545,6 +563,11 @@ struct crnet_win_guard {
 	struct crnet_address_verdict attempt_verdict;
 	crnet_address                attempt_address;
 	struct crnet_peer_record     record;
+	// The hop under way is https:// or wss:// (from the URL, then each
+	// REDIRECT's), and has reached SENDING_REQUEST: a broken connection
+	// (12030) before then is a TLS failure under a floor (card S107).
+	bool hop_secure;
+	bool hop_sent;
 	// The Debug seams: skip the next SENDING_REQUEST check, and the
 	// owner's count of checks made.
 	bool              testing_skip;
@@ -603,6 +626,7 @@ static bool crnet_win_guard_sending(struct crnet_win_guard *guard, HINTERNET req
 	bool          embedded = false;
 	const bool    read     = WinHttpQueryOption(request, WINHTTP_OPTION_CONNECTION_INFO, &info, &size) &&
 	                  crnet_address_from_sockaddr(&info.RemoteAddress, sizeof(info.RemoteAddress), 0, &address, &embedded);
+	guard->hop_sent        = true;
 	if (read) {
 		guard->record.peer_known = true;
 		guard->record.peer       = address;
@@ -640,6 +664,9 @@ static bool crnet_win_guard_redirect(struct crnet_win_guard *guard, const wchar_
 		guard->redirect_refused = true;
 		return false;
 	}
+	// The next hop, and whether it is TLS, starts unsent.
+	guard->hop_secure = _wcsnicmp(url, L"https://", 8) == 0 || _wcsnicmp(url, L"wss://", 6) == 0;
+	guard->hop_sent   = false;
 	if (!guard->policy)
 		return true;
 	if (!guard->hop_checked) {
@@ -702,6 +729,115 @@ CRNET_ADDRESS_CHECK crnet_http_backend_address_check(crnet_instance instance) {
 	return crnet_win_address_check();
 }
 
+// --------------------------------------------------------------------------
+// TLS floor (card S107)
+// --------------------------------------------------------------------------
+
+/* WINHTTP_OPTION_SECURE_PROTOCOLS is a set, not a minimum, and replaces
+ * WinHTTP's own (Microsoft Learn, "Option Flags"). So the floor is the
+ * stack's own set narrowed to what is at or above it, never a set of its
+ * own: the documented DefaultSecureProtocols value where the registry has
+ * it (a 32-bit process reads Wow6432Node's through the registry's own
+ * redirection), else the session's; then what Schannel can do as a client
+ * (its registry's disabled protocols, and Windows 10's lack of 1.3, both
+ * show there; Microsoft Learn, "TLS registry settings": "can be restricted
+ * (but not expanded) by SSPI callers"). Nothing left, a set refused for
+ * the protocol, or a session that won't keep out of WinHTTP's process-wide
+ * pool is CR_RESULT_NET_UNSUPPORTED; any other failed query or set is the
+ * session's failure code. Written, not compiled. */
+
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 0x00002000
+#endif
+#ifndef SP_PROT_TLS1_3_CLIENT
+#define SP_PROT_TLS1_3_CLIENT 0x00002000
+#endif
+
+/* The seam's bits for this create or connect, cleared by it (Debug; read
+ * only when set, so a create on another thread meets no write). */
+static uint32_t crnet_win_floor_testing(crnet_instance instance) {
+	uint32_t testing = 0;
+#if _DEBUG
+	if (instance->testing_tls_floor_next) {
+		testing                          = instance->testing_tls_floor_next;
+		instance->testing_tls_floor_next = 0;
+	}
+#else
+	(void)instance;
+#endif
+	return testing;
+}
+
+/* What Schannel can do as a client, as WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
+ * and _TLS1_3 bits: a credential acquired, asked and freed (Schannel's,
+ * freed its way). 0 where it can't be asked. */
+static DWORD crnet_win_schannel_protocols(void) {
+	SCH_CREDENTIALS credentials;
+	memset(&credentials, 0, sizeof(credentials));
+	credentials.dwVersion = SCH_CREDENTIALS_VERSION;
+	credentials.dwFlags   = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION;
+	CredHandle handle;
+	TimeStamp  expiry;
+	if (AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &credentials, NULL, NULL, &handle, &expiry) != SEC_E_OK)
+		return 0;
+	SecPkgCred_SupportedProtocols supported;
+	memset(&supported, 0, sizeof(supported));
+	const SECURITY_STATUS status = QueryCredentialsAttributesW(&handle, SECPKG_ATTR_SUPPORTED_PROTOCOLS, &supported);
+	FreeCredentialsHandle(&handle);
+	if (status != SEC_E_OK)
+		return 0;
+	DWORD flags = 0;
+	if (supported.grbitProtocol & SP_PROT_TLS1_2_CLIENT)
+		flags |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+	if (supported.grbitProtocol & SP_PROT_TLS1_3_CLIENT)
+		flags |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+	return flags;
+}
+
+/* The floor `floor` on `session`, before any handle is made on it:
+ * CR_SUCCESS (nothing done for NONE), CR_RESULT_NET_UNSUPPORTED, or
+ * `session_failure` with `*out_error` WinHTTP's error for a query or set
+ * that failed otherwise. */
+static CR_RESULT crnet_win_floor_apply(HINTERNET session, CRNET_TLS_VERSION floor, uint32_t testing, CR_RESULT session_failure, DWORD *out_error) {
+	*out_error = ERROR_SUCCESS;
+	if (floor == CRNET_TLS_VERSION_NONE)
+		return CR_SUCCESS;
+	if (testing & CRNET_TLS_FLOOR_TESTING_QUERY_FAILS) {
+		*out_error = ERROR_INVALID_OPERATION;
+		return session_failure;
+	}
+	// The stack's own set: the documented registry value, else the
+	// session's. Never an assumed default.
+	DWORD set  = 0;
+	DWORD size = sizeof(set);
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\WinHttp", L"DefaultSecureProtocols", RRF_RT_REG_DWORD,
+	                 NULL, &set, &size) != ERROR_SUCCESS) {
+		size = sizeof(set);
+		if (!WinHttpQueryOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &set, &size)) {
+			*out_error = GetLastError();
+			return session_failure;
+		}
+	}
+	DWORD keep = set & (floor == CRNET_TLS_VERSION_1_3 ? WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+	                                                    : WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3);
+	keep &= crnet_win_schannel_protocols();
+	if (keep == 0)
+		return CR_RESULT_NET_UNSUPPORTED;
+	const bool refused = (testing & CRNET_TLS_FLOOR_TESTING_SET_REFUSED) != 0;
+	if (refused || !WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &keep, sizeof(keep))) {
+		const DWORD error = refused ? ERROR_NOT_SUPPORTED : GetLastError();
+		if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED)
+			return CR_RESULT_NET_UNSUPPORTED;
+		*out_error = error;
+		return session_failure;
+	}
+	// Under a floor the session shares no connection: one made under
+	// another set can't be used.
+	if (!crnet_win_session_private(session))
+		return CR_RESULT_NET_UNSUPPORTED;
+	return CR_SUCCESS;
+}
+
 CRNET_ADDRESS_CHECK crnet_websocket_backend_address_check(crnet_instance instance) {
 	(void)instance;
 	return crnet_win_address_check();
@@ -735,6 +871,14 @@ void     crnet_winhttp___testing_skip_next_check(crnet_http_client client) {
 		client->testing_skip = true;
 }
 uint32_t crnet_winhttp___testing_check_count(crnet_http_client client) { return client ? (uint32_t)crnet_atomic_load32(&client->testing_checks) : 0; }
+
+/* The TLS floor's (card S107): what the next create or connect on the
+ * instance meets (CRNET_TLS_FLOOR_TESTING_QUERY_FAILS, _SET_REFUSED). */
+void crnet_winhttp___testing_tls_floor_next_create(crnet_instance instance, uint32_t flags);
+void crnet_winhttp___testing_tls_floor_next_create(crnet_instance instance, uint32_t flags) {
+	if (instance)
+		instance->testing_tls_floor_next = flags;
+}
 #endif
 
 /* The backend's side of a crnet_http_transfer_t, and the callback context
@@ -948,13 +1092,16 @@ CR_RESULT crnet_http_client_create(
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
 	const crnet_address_policy_desc *policy_desc = NULL;
-	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC, &policy_desc);
+	const crnet_tls_floor_desc      *floor_desc  = NULL;
+	const CR_RESULT                  base_sr     = crnet_desc_chain_find(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC, &policy_desc, &floor_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 
 	const CR_ALLOCATOR *allocator = &instance->head.allocator;
 	struct crnet_proxy  proxy;
 	CR_RESULT            result = crnet_tls_desc_check(&desc->tls);
+	if (!CR_FAILED(result))
+		result = crnet_tls_floor_check(floor_desc);
 	if (!CR_FAILED(result))
 		result = crnet_proxy_parse(allocator, &desc->proxy, &proxy);
 	else
@@ -973,19 +1120,26 @@ CR_RESULT crnet_http_client_create(
 	client->head.allocator = *allocator;
 	CR_BIRTH_IN(client, &instance->quarantine);
 	client->instance       = instance;
+	const uint32_t testing = crnet_win_floor_testing(instance);
 	// The policy's copy, then whether WinHTTP checks by its latest point
 	// (and keeps a session's connections to it).
 	result = crnet_address_policy_take(allocator, policy_desc, desc->proxy.mode, crnet_http_backend_address_check(instance), &client->policy);
 	if (!CR_FAILED(result))
 		result = crnet_win_tls_create(allocator, &desc->tls, &client->tls);
+	client->tls.floor = crnet_tls_floor_version(floor_desc);
 	if (!CR_FAILED(result)) {
 		client->session = crnet_win_open_session(allocator, &proxy);
 		// Set on the session before any other handle exists, so each
-		// inherits it: the callback, and under a policy no connection
-		// shared with another session of the process.
+		// inherits it: the callback, the floor's narrowed set (card S107),
+		// and under a policy or a floor no connection shared with another
+		// session of the process. A session's failure records nothing, as
+		// before.
+		DWORD floor_error = ERROR_SUCCESS;
 		if (!client->session || WinHttpSetStatusCallback(client->session, crnet_win_http_callback, CRNET_WIN_CALLBACK_FLAGS, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
 			result = CR_RESULT_GENERAL_FAILURE;
-		else if (client->policy && !crnet_win_session_private(client->session))
+		else
+			result = crnet_win_floor_apply(client->session, client->tls.floor, testing, CR_RESULT_GENERAL_FAILURE, &floor_error);
+		if (!CR_FAILED(result) && client->policy && !crnet_win_session_private(client->session))
 			result = CR_RESULT_NET_UNSUPPORTED;
 	}
 	crnet_proxy_free(allocator, &proxy);
@@ -1027,6 +1181,15 @@ static CR_RESULT crnet_win_http_failed(struct crnet_win_http *http, DWORD error,
 	if (http->tls_refused) {
 		http->owner->error = http->tls_reason;
 		return CR_RESULT_NET_TLS_FAILED;
+	}
+	// Under a floor, a TLS hop whose connection broke before its request
+	// went out (12030) is the handshake's failure (card S107).
+	if (error == ERROR_WINHTTP_CONNECTION_ERROR && http->client->tls.floor != CRNET_TLS_VERSION_NONE) {
+		EnterCriticalSection(&http->lock);
+		const bool before_request = http->guard.hop_secure && !http->guard.hop_sent;
+		LeaveCriticalSection(&http->lock);
+		if (before_request)
+			return crnet_error_record(&http->owner->error, CR_RESULT_NET_TLS_FAILED, CR_PLATFORM_ERROR_SOURCE_WIN32, error, NULL);
 	}
 	return crnet_win_failed(&http->owner->error, error, otherwise);
 }
@@ -1342,6 +1505,11 @@ CR_RESULT crnet_http_backend_start(
 		result = CR_RESULT_DESC_INVALID_PARAMETERS; // not UTF-8
 		goto done;
 	}
+	// The first hop's scheme, for the floor's staged mapping (card S107).
+	EnterCriticalSection(&http->lock);
+	http->guard.hop_secure = url.secure;
+	http->guard.hop_sent   = false;
+	LeaveCriticalSection(&http->lock);
 	http->connect = WinHttpConnect(http->client->session, url.host, url.port, 0);
 	if (!http->connect) {
 		result = crnet_win_http_failed(http, GetLastError(), CR_RESULT_NET_CONNECT_FAILED);
@@ -1674,6 +1842,17 @@ struct crnet_websocket_t {
 	// and its checks on the opening request; under the lock.
 	struct crnet_address_policy *policy;
 	struct crnet_win_guard       guard;
+
+	// The subprotocol the server chose (card S111): copied from the 101
+	// before the upgrade is completed, and `protocol_ready` set once it
+	// has been, both inside connect or continue, before they return the
+	// success; only read after, with no lock (crnet.h,
+	// crnet_websocket_get_protocol()). A copy may exist without
+	// `protocol_ready`, after an upgrade that failed: destroy frees it.
+	bool     protocol_ready;
+	char    *protocol;
+	uint32_t protocol_length;
+	size_t   protocol_capacity;
 };
 
 /* The opening has failed, with `error`, unless it already had an outcome:
@@ -1907,6 +2086,8 @@ void crnet_websocket_destroy(crnet_websocket socket) {
 	const CR_ALLOCATOR allocator = socket->head.allocator;
 	if (socket->send_buffer)
 		cr_free(&allocator, socket->send_buffer, (size_t)socket->send_capacity, 1);
+	if (socket->protocol)
+		cr_free(&allocator, socket->protocol, socket->protocol_capacity, 1);
 	crnet_win_tls_free(&allocator, &socket->tls);
 	crnet_address_policy_free(&allocator, socket->policy);
 	DeleteCriticalSection(&socket->lock);
@@ -1981,6 +2162,105 @@ void crnet_websocket_abort(crnet_websocket socket) {
  * leaves the opening going; an outcome is returned once: a response of 101
  * has the upgrade completed here, on the caller's thread, and anything else
  * ends the socket. */
+/* The 101's Sec-WebSocket-Protocol lines, by WINHTTP_QUERY_CUSTOM and the
+ * index of each (card S111). WinHTTP hands each over as UTF-16, through
+ * `wide`, a scratch buffer of the instance's allocator grown to the
+ * longest line and freed once the copy is made. */
+struct crnet_win_protocol_lines {
+	HINTERNET           request;
+	const CR_ALLOCATOR *allocator;
+	wchar_t            *wide;
+	DWORD               wide_size; // bytes
+};
+
+static const wchar_t crnet_win_protocol_name[] = L"Sec-WebSocket-Protocol";
+
+/* How many lines of it the 101 has: each index asked in turn until
+ * ERROR_WINHTTP_HEADER_NOT_FOUND. */
+static CR_RESULT crnet_win_protocol_count(HINTERNET request, uint32_t *out_count) {
+	*out_count = 0;
+	for (;;) {
+		DWORD index = *out_count;
+		DWORD size  = 0;
+		if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, crnet_win_protocol_name, WINHTTP_NO_OUTPUT_BUFFER, &size, &index)) {
+			DWORD error = GetLastError();
+			if (error == ERROR_WINHTTP_HEADER_NOT_FOUND)
+				return CR_SUCCESS;
+			if (error != ERROR_INSUFFICIENT_BUFFER)
+				return CR_RESULT_GENERAL_FAILURE;
+		}
+		if (*out_count == UINT32_MAX)
+			return CR_RESULT_OUT_OF_MEMORY; // unreachable under WinHTTP's own limit
+		++*out_count;
+	}
+}
+
+/* Line `index` into `lines->wide`, its length in UTF-16 units. */
+static CR_RESULT crnet_win_protocol_query(struct crnet_win_protocol_lines *lines, uint32_t index, DWORD *out_units) {
+	*out_units  = 0;
+	DWORD at    = index;
+	DWORD size  = 0;
+	if (WinHttpQueryHeaders(lines->request, WINHTTP_QUERY_CUSTOM, crnet_win_protocol_name, WINHTTP_NO_OUTPUT_BUFFER, &size, &at))
+		return CR_SUCCESS; // an empty line
+	if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+		return CR_RESULT_GENERAL_FAILURE;
+	if (size > lines->wide_size) {
+		if (lines->wide)
+			cr_free(lines->allocator, lines->wide, lines->wide_size, sizeof(wchar_t));
+		lines->wide_size = 0;
+		lines->wide      = (wchar_t *)cr_allocate(lines->allocator, size, sizeof(wchar_t));
+		if (!lines->wide)
+			return CR_RESULT_OUT_OF_MEMORY;
+		lines->wide_size = size;
+	}
+	at   = index;
+	size = lines->wide_size;
+	if (!WinHttpQueryHeaders(lines->request, WINHTTP_QUERY_CUSTOM, crnet_win_protocol_name, lines->wide, &size, &at))
+		return CR_RESULT_GENERAL_FAILURE;
+	*out_units = size / sizeof(wchar_t); // without the null, on success
+	return CR_SUCCESS;
+}
+
+static CR_RESULT crnet_win_protocol_line(void *user, uint32_t index, char *out, size_t *io_length) {
+	struct crnet_win_protocol_lines *lines = (struct crnet_win_protocol_lines *)user;
+	DWORD                            units = 0;
+	CR_RESULT                        result = crnet_win_protocol_query(lines, index, &units);
+	if (CR_FAILED(result))
+		return result;
+	if (units == 0) {
+		*io_length = 0;
+		return CR_SUCCESS;
+	}
+	if (units > INT_MAX)
+		return CR_RESULT_OUT_OF_MEMORY;
+	if (!out) {
+		int length = WideCharToMultiByte(CP_UTF8, 0, lines->wide, (int)units, NULL, 0, NULL, NULL);
+		if (length <= 0)
+			return CR_RESULT_GENERAL_FAILURE;
+		*io_length = (size_t)length;
+		return CR_SUCCESS;
+	}
+	if (*io_length > INT_MAX)
+		return CR_RESULT_OUT_OF_MEMORY;
+	int written = WideCharToMultiByte(CP_UTF8, 0, lines->wide, (int)units, out, (int)*io_length, NULL, NULL);
+	return written == (int)*io_length ? CR_SUCCESS : CR_RESULT_GENERAL_FAILURE;
+}
+
+/* Copies the 101's answer into the socket, before the upgrade is completed
+ * (whether the 101 can be read after it is undocumented). Called with the
+ * lock held, on the caller's thread. */
+static CR_RESULT crnet_win_websocket_protocol(struct crnet_websocket_t *socket) {
+	uint32_t  count  = 0;
+	CR_RESULT result = crnet_win_protocol_count(socket->request, &count);
+	if (CR_FAILED(result) || count == 0)
+		return result;
+	struct crnet_win_protocol_lines lines = {socket->request, &socket->head.allocator, NULL, 0};
+	result = crnet_header_join(&socket->head.allocator, count, crnet_win_protocol_line, &lines, &socket->protocol, &socket->protocol_length, &socket->protocol_capacity);
+	if (lines.wide)
+		cr_free(&socket->head.allocator, lines.wide, lines.wide_size, sizeof(wchar_t));
+	return result;
+}
+
 static CR_RESULT crnet_win_websocket_await_open(struct crnet_websocket_t *socket, ULONGLONG start, uint32_t timeout_ms, uint32_t *out_http_status) {
 	HANDLE waits[2] = {socket->abort_event, socket->request_event};
 	WaitForMultipleObjects(2, waits, FALSE, crnet_win_remaining(start, timeout_ms));
@@ -2010,6 +2290,11 @@ static CR_RESULT crnet_win_websocket_await_open(struct crnet_websocket_t *socket
 			// Whatever WinHTTP made of its handle closing, this is why it closed.
 			result  = CR_RESULT_NET_TLS_FAILED;
 			*record = socket->tls_reason;
+		} else if (socket->request_error == ERROR_WINHTTP_CONNECTION_ERROR && socket->tls.floor != CRNET_TLS_VERSION_NONE && socket->guard.hop_secure &&
+		           !socket->guard.hop_sent) {
+			// Under a floor, a TLS hop broken before its request went out
+			// is the handshake's failure (card S107).
+			result = crnet_error_record(record, CR_RESULT_NET_TLS_FAILED, CR_PLATFORM_ERROR_SOURCE_WIN32, socket->request_error, NULL);
 		} else {
 			result = crnet_win_failed(record, socket->request_error, CR_RESULT_NET_CONNECT_FAILED);
 		}
@@ -2030,6 +2315,14 @@ static CR_RESULT crnet_win_websocket_await_open(struct crnet_websocket_t *socket
 		result = CR_RESULT_NET_WS_UPGRADE_REFUSED;
 		goto failed_locked;
 	}
+	// The subprotocol's answer, from the request handle before the upgrade
+	// closes it (card S111).
+	result = crnet_win_websocket_protocol(socket);
+	if (CR_FAILED(result)) {
+		if (result != CR_RESULT_OUT_OF_MEMORY)
+			result = crnet_win_failed(record, GetLastError(), CR_RESULT_NET_CONNECT_FAILED);
+		goto failed_locked;
+	}
 
 	// Counted before the handle exists: its callbacks can start at once.
 	InterlockedIncrement(&socket->context_handles);
@@ -2042,7 +2335,8 @@ static CR_RESULT crnet_win_websocket_await_open(struct crnet_websocket_t *socket
 	}
 	socket->request_closed = true;
 	WinHttpCloseHandle(socket->request);
-	socket->open = true;
+	socket->open           = true;
+	socket->protocol_ready = true;
 	LeaveCriticalSection(&socket->lock);
 	return CR_SUCCESS;
 
@@ -2066,7 +2360,8 @@ CR_RESULT crnet_websocket_connect(
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
 	const crnet_address_policy_desc *policy_desc = NULL;
-	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC, &policy_desc);
+	const crnet_tls_floor_desc      *floor_desc  = NULL;
+	const CR_RESULT                  base_sr     = crnet_desc_chain_find(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC, &policy_desc, &floor_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!desc->url || desc->max_message_size == 0 || (desc->header_count > 0 && !desc->headers))
@@ -2074,6 +2369,8 @@ CR_RESULT crnet_websocket_connect(
 	if (!crnet_url_has_scheme(desc->url, "ws") && !crnet_url_has_scheme(desc->url, "wss"))
 		return CR_RESULT_NET_INVALID_URL;
 	if (crnet_tls_desc_check(&desc->tls) != CR_SUCCESS)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	if (crnet_tls_floor_check(floor_desc) != CR_SUCCESS)
 		return CR_RESULT_DESC_INVALID_PARAMETERS;
 	if (policy_desc) {
 		const CR_RESULT policy_result = crnet_address_policy_check(policy_desc, desc->proxy.mode);
@@ -2083,6 +2380,7 @@ CR_RESULT crnet_websocket_connect(
 
 	const CR_ALLOCATOR  *allocator = &socket->head.allocator;
 	ULONGLONG              start     = GetTickCount64();
+	const uint32_t       testing   = crnet_win_floor_testing(socket->instance);
 	struct crnet_win_url url;
 	CR_RESULT             result = crnet_win_crack(allocator, desc->url, true, &url);
 	if (CR_FAILED(result)) {
@@ -2090,7 +2388,8 @@ CR_RESULT crnet_websocket_connect(
 		return result;
 	}
 	struct crnet_win_tls tls;
-	result = crnet_win_tls_create(allocator, &desc->tls, &tls);
+	result    = crnet_win_tls_create(allocator, &desc->tls, &tls);
+	tls.floor = crnet_tls_floor_version(floor_desc);
 	if (CR_FAILED(result)) {
 		crnet_win_url_free(allocator, &url);
 		return result;
@@ -2108,6 +2407,26 @@ CR_RESULT crnet_websocket_connect(
 	// The policy's copy, then whether WinHTTP checks by its latest point.
 	struct crnet_address_policy *policy = NULL;
 	result = crnet_address_policy_take(allocator, policy_desc, desc->proxy.mode, crnet_websocket_backend_address_check(socket->instance), &policy);
+	// Under a policy or a floor the session, its floor's set and its pool
+	// switch are made before the socket counts as connect-called, so their
+	// refusal (CR_RESULT_NET_UNSUPPORTED) leaves the socket as it was (card
+	// S107; S113 Q2 a for the policy alone). Without either, the session is
+	// opened under the lock below, as before.
+	HINTERNET early_session = NULL;
+	if (!CR_FAILED(result) && (policy || tls.floor != CRNET_TLS_VERSION_NONE)) {
+		DWORD early_error = ERROR_SUCCESS;
+		early_session     = crnet_win_open_session(allocator, &proxy);
+		if (!early_session || WinHttpSetStatusCallback(early_session, crnet_win_websocket_callback, CRNET_WIN_CALLBACK_FLAGS, 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
+			early_error = GetLastError();
+			result      = CR_RESULT_NET_CONNECT_FAILED;
+		} else {
+			result = crnet_win_floor_apply(early_session, tls.floor, testing, CR_RESULT_NET_CONNECT_FAILED, &early_error);
+			if (!CR_FAILED(result) && policy && !crnet_win_session_private(early_session))
+				result = CR_RESULT_NET_UNSUPPORTED;
+		}
+		if (result == CR_RESULT_NET_CONNECT_FAILED && early_error != ERROR_SUCCESS)
+			crnet_error_record(&socket->errors[CRNET_ERROR_SIDE_RECEIVING], result, CR_PLATFORM_ERROR_SOURCE_WIN32, early_error, NULL);
+	}
 	if (!CR_FAILED(result)) {
 		EnterCriticalSection(&socket->lock);
 		if (socket->aborted)
@@ -2119,6 +2438,8 @@ CR_RESULT crnet_websocket_connect(
 		LeaveCriticalSection(&socket->lock);
 	}
 	if (CR_FAILED(result)) {
+		if (early_session)
+			WinHttpCloseHandle(early_session);
 		crnet_proxy_free(allocator, &proxy);
 		crnet_win_tls_free(allocator, &tls);
 		crnet_win_url_free(allocator, &url);
@@ -2136,18 +2457,23 @@ CR_RESULT crnet_websocket_connect(
 	// Everything up to the first wait is under the lock, so an abort either
 	// came before it (seen above) or finds a request handle to close.
 	EnterCriticalSection(&socket->lock);
-	result          = CR_RESULT_NET_CONNECT_FAILED;
-	socket->session = crnet_win_open_session(allocator, &proxy);
-	crnet_proxy_free(allocator, &proxy);
-	// Set on the session before any other handle exists, so each inherits it.
-	if (!socket->session || WinHttpSetStatusCallback(socket->session, crnet_win_websocket_callback, CRNET_WIN_CALLBACK_FLAGS, 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
-		error = GetLastError();
-		goto failed_locked;
-	}
-	// Under a policy the session shares no connection (card S101).
-	if (socket->policy && !crnet_win_session_private(socket->session)) {
-		error = ERROR_NOT_SUPPORTED;
-		goto failed_locked;
+	result = CR_RESULT_NET_CONNECT_FAILED;
+	// The first hop's scheme, for the floor's staged mapping (card S107).
+	socket->guard.hop_secure = url.secure;
+	socket->guard.hop_sent   = false;
+	if (early_session) {
+		// Opened above, its callback, floor's set and pool switch made
+		// (card S101's private session among them).
+		socket->session = early_session;
+		crnet_proxy_free(allocator, &proxy);
+	} else {
+		socket->session = crnet_win_open_session(allocator, &proxy);
+		crnet_proxy_free(allocator, &proxy);
+		// Set on the session before any other handle exists, so each inherits it.
+		if (!socket->session || WinHttpSetStatusCallback(socket->session, crnet_win_websocket_callback, CRNET_WIN_CALLBACK_FLAGS, 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
+			error = GetLastError();
+			goto failed_locked;
+		}
 	}
 
 	socket->connect = WinHttpConnect(socket->session, url.host, url.port, 0);
@@ -2661,6 +2987,28 @@ CR_RESULT crnet_websocket_get_address_refusal(
 	struct crnet_peer_record record = socket->guard.record;
 	LeaveCriticalSection(&socket->lock);
 	return crnet_peer_record_get_refusal(&record, out_refusal);
+}
+
+CR_RESULT crnet_websocket_get_protocol(
+    crnet_websocket socket,
+    char *out_protocol,
+    uint32_t protocol_size,
+    uint32_t *out_length) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (CR_STALE(socket, "crnet_websocket_get_protocol", "socket"))
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if ((!out_protocol && protocol_size > 0) || !out_length)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	*out_length = 0;
+	crnet_string_out(NULL, 0, out_protocol, protocol_size);
+	// No CR_RESULT_NET_UNSUPPORTED here: WinHTTP always has the 101's
+	// headers. No lock: only what the opening wrote before its success.
+	if (!socket->protocol_ready)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	*out_length = socket->protocol_length;
+	crnet_string_out(socket->protocol, socket->protocol_length, out_protocol, protocol_size);
+	return CR_SUCCESS;
 }
 
 uint16_t crnet_websocket_get_close_code(crnet_websocket socket) {

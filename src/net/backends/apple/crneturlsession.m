@@ -167,8 +167,18 @@ static CR_RESULT crnet_apple_record(crnet_error *record, CR_RESULT result, NSErr
  * own 60 second / 7 day limits (each call keeps the caller's instead) -
  * and the route `proxy` asks for. Autoreleased; nil when the proxy's host
  * isn't UTF-8. */
-static NSURLSessionConfiguration *crnet_apple_configuration(const struct crnet_proxy *proxy) {
+/* `floor` is the TLS floor (card S107), CRNET_TLS_VERSION_NONE for none:
+ * TLSMinimumSupportedProtocolVersion (macOS 10.15, iOS 13, watchOS 6, all
+ * below the deployment targets), whose numbers are the wire's, as
+ * CRNET_TLS_VERSION's are. It raises: App Transport Security, which
+ * already asks for 1.2 unless the application's Info.plist lowers it,
+ * stays a further gate. Written, not compiled. */
+static NSURLSessionConfiguration *crnet_apple_configuration(const struct crnet_proxy *proxy, CRNET_TLS_VERSION floor) {
 	NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+	if (floor == CRNET_TLS_VERSION_1_2)
+		configuration.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
+	else if (floor == CRNET_TLS_VERSION_1_3)
+		configuration.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv13;
 	configuration.HTTPCookieStorage          = nil;
 	configuration.HTTPShouldSetCookies       = NO;
 	configuration.HTTPCookieAcceptPolicy     = NSHTTPCookieAcceptPolicyNever;
@@ -452,6 +462,9 @@ static BOOL crnet_apple_redirect_allowed(NSURL *url, BOOL websocket) {
 	BOOL              skip_host_name_check;
 	NSArray          *roots; // of SecCertificateRef, or nil
 	NSData           *pins;  // CRNET_TLS_PIN_SIZE bytes each, or nil
+	// The TLS floor (card S107), NONE for none; read once, into the
+	// session's configuration.
+	CRNET_TLS_VERSION floor;
 }
 @end
 
@@ -945,7 +958,8 @@ CR_RESULT crnet_http_client_create(
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
 	const crnet_address_policy_desc *policy_desc = NULL;
-	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC, &policy_desc);
+	const crnet_tls_floor_desc      *floor_desc  = NULL;
+	const CR_RESULT                  base_sr     = crnet_desc_chain_find(&desc->base, CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC, &policy_desc, &floor_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 
@@ -953,6 +967,13 @@ CR_RESULT crnet_http_client_create(
 	CR_RESULT  result = crnet_apple_tls_create(&desc->tls, &tls);
 	if (CR_FAILED(result))
 		return result;
+	// The floor's value (card S107), right after the TLS desc's checks.
+	result = crnet_tls_floor_check(floor_desc);
+	if (CR_FAILED(result)) {
+		[tls release];
+		return result;
+	}
+	tls->floor = crnet_tls_floor_version(floor_desc);
 	const CR_ALLOCATOR *allocator = &instance->head.allocator;
 	struct crnet_proxy  proxy;
 	result = crnet_proxy_parse(allocator, &desc->proxy, &proxy);
@@ -984,7 +1005,7 @@ CR_RESULT crnet_http_client_create(
 	client->instance = instance;
 
 	@autoreleasepool {
-		NSURLSessionConfiguration *configuration = crnet_apple_configuration(&proxy);
+		NSURLSessionConfiguration *configuration = crnet_apple_configuration(&proxy, tls->floor);
 		client->delegate                         = [[CrNetHTTPDelegate alloc] init];
 		// The delegate's from here, or nobody's.
 		if (client->delegate)
@@ -1516,6 +1537,13 @@ CR_RESULT crnet_http_backend_recv(
 	BOOL     peer_closed;
 	uint16_t close_code;
 	BOOL     close_requested;
+
+	// The subprotocol the server chose (card S111): the opening response's
+	// Sec-WebSocket-Protocol, lines joined by Foundation, retained by
+	// didOpenWithProtocol under the condition, nil for none. Connect or
+	// continue copies it out on the caller's thread, so the caller's
+	// allocator is never called from the session's queue.
+	NSString *protocol_answer;
 }
 @end
 
@@ -1533,6 +1561,7 @@ CR_RESULT crnet_http_backend_recv(
 	[open_error release];
 	[message release];
 	[tls release];
+	[protocol_answer release];
 	[super dealloc];
 }
 
@@ -1556,6 +1585,13 @@ CR_RESULT crnet_http_backend_recv(
 	if (open_state == 0) {
 		open_state  = 1;
 		http_status = 101;
+		// The header, not `protocol`: the wire's value, which the argument
+		// may filter. That `response` is set here rests on WebKit's use
+		// (WebSocketTaskCocoa.mm), not on Apple's documentation: the Mac's
+		// pass records whether it ever isn't (card S111, test 1).
+		NSURLResponse *response = webSocketTask.response;
+		if ([response isKindOfClass:[NSHTTPURLResponse class]])
+			protocol_answer = [[(NSHTTPURLResponse *)response valueForHTTPHeaderField:@"Sec-WebSocket-Protocol"] copy];
 	}
 	[condition broadcast];
 	crnet_wait_set_notify(wait_set);
@@ -1643,6 +1679,15 @@ struct crnet_websocket_t {
 
 	// By CRNET_ERROR_SIDE; each is written only by its side's caller.
 	crnet_error errors[CRNET_ERROR_SIDE_COUNT];
+
+	// The copy of the subprotocol's answer (card S111), made by connect or
+	// continue on the caller's thread before they return the opening's
+	// success, which `protocol_ready` marks; only read after, with no lock
+	// (crnet.h, crnet_websocket_get_protocol()).
+	bool     protocol_ready;
+	char    *protocol;
+	uint32_t protocol_length;
+	size_t   protocol_capacity;
 };
 
 crnet_instance crnet_websocket_instance(crnet_websocket socket) { return socket ? socket->instance : NULL; }
@@ -1699,6 +1744,8 @@ void crnet_websocket_destroy(crnet_websocket socket) {
 	CR_KILL(socket);
 	const CR_ALLOCATOR allocator = socket->head.allocator;
 	crnet_address_policy_free(&allocator, policy);
+	if (socket->protocol)
+		cr_free(&allocator, socket->protocol, socket->protocol_capacity, 1);
 	cr_string_free(&allocator, socket->head.debug_name);
 	CR_RETIRE(CR_QUARANTINE_OF(socket), &allocator, struct crnet_websocket_t, socket);
 }
@@ -1735,6 +1782,32 @@ void crnet_websocket_abort(crnet_websocket socket) {
 	[state->condition unlock];
 }
 
+/* Foundation's answer, joined already, as the one line crnet_header_join
+ * takes: UTF-8 from -UTF8String, measured with strlen. */
+static CR_RESULT crnet_apple_protocol_line(void *user, uint32_t index, char *out, size_t *io_length) {
+	(void)index;
+	const char *utf8 = (const char *)user;
+	if (!out) {
+		*io_length = strlen(utf8);
+		return CR_SUCCESS;
+	}
+	memcpy(out, utf8, *io_length);
+	return CR_SUCCESS;
+}
+
+/* Copies the answer into the socket at the opening's success, on the
+ * caller's thread. -UTF8String's bytes are the system's, freed by the
+ * pool around the call. */
+static CR_RESULT crnet_apple_websocket_protocol(struct crnet_websocket_t *socket, NSString *answer) {
+	if (!answer)
+		return CR_SUCCESS; // none
+	const char *utf8 = answer.UTF8String;
+	if (!utf8)
+		return CR_RESULT_OUT_OF_MEMORY; // Foundation couldn't make the bytes
+	return crnet_header_join(&socket->head.allocator, 1, crnet_apple_protocol_line, (void *)utf8, &socket->protocol, &socket->protocol_length,
+	                         &socket->protocol_capacity);
+}
+
 /* Waits until `limit` for the opening under way to have an outcome, and
  * returns what connect returns. Called with the condition held, which it
  * lets go. CR_RESULT_NET_TIMED_OUT leaves the opening going; an outcome is
@@ -1765,6 +1838,8 @@ static CR_RESULT crnet_apple_websocket_await_open(struct crnet_websocket_t *sock
 		open_state        = 2;
 		state->open_state = 2; // spent: no send or receive takes it
 	}
+	// Taken under the condition, copied after it (card S111).
+	NSString *answer = (!aborted && open_state == 1) ? [[state->protocol_answer retain] autorelease] : nil;
 	if (!aborted && open_state != 0) {
 		state->outcome_taken = YES;
 		if (open_state != 1) {
@@ -1784,8 +1859,22 @@ static CR_RESULT crnet_apple_websocket_await_open(struct crnet_websocket_t *sock
 		return verdict;
 	if (out_http_status)
 		*out_http_status = status;
-	if (open_state == 1)
+	if (open_state == 1) {
+		CR_RESULT copied = crnet_apple_websocket_protocol(socket, answer);
+		if (CR_FAILED(copied)) {
+			// The opening's last step failed: this socket is spent.
+			[state->condition lock];
+			state->open_state = 2;
+			state->finished   = YES;
+			[socket->task cancel];
+			[state->condition broadcast];
+			crnet_wait_set_notify(state->wait_set);
+			[state->condition unlock];
+			return copied;
+		}
+		socket->protocol_ready = true;
 		return CR_SUCCESS;
+	}
 	crnet_error *record = &socket->errors[CRNET_ERROR_SIDE_RECEIVING];
 	if (refused) {
 		*record = reason;
@@ -1809,7 +1898,8 @@ CR_RESULT crnet_websocket_connect(
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
 	const crnet_address_policy_desc *policy_desc = NULL;
-	const CR_RESULT                  base_sr     = crnet_address_policy_find(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC, &policy_desc);
+	const crnet_tls_floor_desc      *floor_desc  = NULL;
+	const CR_RESULT                  base_sr     = crnet_desc_chain_find(&desc->base, CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC, &policy_desc, &floor_desc);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!desc->url || desc->max_message_size == 0 || (desc->header_count > 0 && !desc->headers))
@@ -1827,11 +1917,17 @@ CR_RESULT crnet_websocket_connect(
 		CR_RESULT  tls_result = crnet_apple_tls_create(&desc->tls, &tls);
 		if (CR_FAILED(tls_result))
 			return tls_result;
+		// The floor's value (card S107), right after the TLS desc's checks.
+		if (crnet_tls_floor_check(floor_desc) != CR_SUCCESS) {
+			[tls release];
+			return CR_RESULT_DESC_INVALID_PARAMETERS;
+		}
+		tls->floor = crnet_tls_floor_version(floor_desc);
 		// The proxy is only needed for as long as it takes to put it in a
 		// configuration, which is made here, ahead of the lock.
 		struct crnet_proxy proxy;
 		CR_RESULT           proxy_result = crnet_proxy_parse(&socket->head.allocator, &desc->proxy, &proxy);
-		NSURLSessionConfiguration *configuration = CR_FAILED(proxy_result) ? nil : crnet_apple_configuration(&proxy);
+		NSURLSessionConfiguration *configuration = CR_FAILED(proxy_result) ? nil : crnet_apple_configuration(&proxy, tls->floor);
 		crnet_proxy_free(&socket->head.allocator, &proxy);
 		if (!configuration) {
 			[tls release];
@@ -2343,6 +2439,29 @@ uint16_t crnet_websocket_get_close_code(crnet_websocket socket) {
 		code = (uint16_t)socket->task.closeCode;
 	[state->condition unlock];
 	return code;
+}
+
+CR_RESULT crnet_websocket_get_protocol(
+    crnet_websocket socket,
+    char *out_protocol,
+    uint32_t protocol_size,
+    uint32_t *out_length) {
+	if (!socket)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if (CR_STALE(socket, "crnet_websocket_get_protocol", "socket"))
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	if ((!out_protocol && protocol_size > 0) || !out_length)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	*out_length = 0;
+	crnet_string_out(NULL, 0, out_protocol, protocol_size);
+	// No CR_RESULT_NET_UNSUPPORTED here: Foundation always has the
+	// response's headers. No lock: only what the opening wrote before its
+	// success.
+	if (!socket->protocol_ready)
+		return CR_RESULT_NET_INVALID_WEBSOCKET;
+	*out_length = socket->protocol_length;
+	crnet_string_out(socket->protocol, socket->protocol_length, out_protocol, protocol_size);
+	return CR_SUCCESS;
 }
 
 #endif // CRNET_EXT_WEBSOCKET

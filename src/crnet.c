@@ -102,47 +102,130 @@ bool crnet_url_has_scheme(const char *url, const char *scheme) {
 	return crnet_ascii_equal_no_case(url, scheme, length) && memcmp(url + length, "://", 3) == 0;
 }
 
+/* How many bytes the character at the start of `bytes` (`size` of them, at
+ * least 1) takes when it is valid UTF-8, or 0 when it isn't. */
+static size_t crnet_utf8_character(const uint8_t *bytes, size_t size) {
+	uint8_t lead = bytes[0];
+	if (lead < 0x80)
+		return 1;
+	// How many bytes follow the lead, and the range the first of them
+	// must be in: narrower than 0x80-0xBF where a wider one would let an
+	// overlong form, a surrogate or a value past U+10FFFF through.
+	size_t  follow;
+	uint8_t low  = 0x80;
+	uint8_t high = 0xBF;
+	if (lead >= 0xC2 && lead <= 0xDF)
+		follow = 1;
+	else if (lead >= 0xE0 && lead <= 0xEF) {
+		follow = 2;
+		if (lead == 0xE0)
+			low = 0xA0;
+		else if (lead == 0xED)
+			high = 0x9F;
+	} else if (lead >= 0xF0 && lead <= 0xF4) {
+		follow = 3;
+		if (lead == 0xF0)
+			low = 0x90;
+		else if (lead == 0xF4)
+			high = 0x8F;
+	} else
+		return 0;
+	if (size - 1 < follow)
+		return 0;
+	if (bytes[1] < low || bytes[1] > high)
+		return 0;
+	for (size_t k = 2; k <= follow; ++k) {
+		if (bytes[k] < 0x80 || bytes[k] > 0xBF)
+			return 0;
+	}
+	return follow + 1;
+}
+
 bool crnet_utf8_valid(const uint8_t *bytes, size_t size) {
 	size_t i = 0;
 	while (i < size) {
-		uint8_t lead = bytes[i];
-		if (lead < 0x80) {
-			i++;
-			continue;
-		}
-		// How many bytes follow the lead, and the range the first of them
-		// must be in: narrower than 0x80-0xBF where a wider one would let an
-		// overlong form, a surrogate or a value past U+10FFFF through.
-		size_t  follow;
-		uint8_t low  = 0x80;
-		uint8_t high = 0xBF;
-		if (lead >= 0xC2 && lead <= 0xDF)
-			follow = 1;
-		else if (lead >= 0xE0 && lead <= 0xEF) {
-			follow = 2;
-			if (lead == 0xE0)
-				low = 0xA0;
-			else if (lead == 0xED)
-				high = 0x9F;
-		} else if (lead >= 0xF0 && lead <= 0xF4) {
-			follow = 3;
-			if (lead == 0xF0)
-				low = 0x90;
-			else if (lead == 0xF4)
-				high = 0x8F;
-		} else
+		size_t taken = crnet_utf8_character(bytes + i, size - i);
+		if (taken == 0)
 			return false;
-		if (size - i - 1 < follow)
-			return false;
-		if (bytes[i + 1] < low || bytes[i + 1] > high)
-			return false;
-		for (size_t k = 2; k <= follow; ++k) {
-			if (bytes[i + k] < 0x80 || bytes[i + k] > 0xBF)
-				return false;
-		}
-		i += follow + 1;
+		i += taken;
 	}
 	return true;
+}
+
+void crnet_string_out(const char *value, uint32_t length, char *out, uint32_t size) {
+	if (size == 0)
+		return;
+	// The longest run of whole characters that leaves room for the null.
+	size_t count = 0;
+	while (count < length) {
+		size_t taken = crnet_utf8_character((const uint8_t *)value + count, length - count);
+		if (taken == 0)
+			taken = 1; // not UTF-8: a byte is a character
+		if (count + taken > (size_t)size - 1)
+			break;
+		count += taken;
+	}
+	if (count > 0)
+		memcpy(out, value, count);
+	out[count] = '\0';
+}
+
+CR_RESULT crnet_header_join(
+    const CR_ALLOCATOR *allocator,
+    uint32_t line_count,
+    crnet_header_line line,
+    void *user,
+    char **out_copy,
+    uint32_t *out_length,
+    size_t *out_capacity) {
+	*out_copy     = NULL;
+	*out_length   = 0;
+	*out_capacity = 0;
+	// Every line measured first, the joins' ", " counted between them.
+	size_t total = 0;
+	for (uint32_t i = 0; i < line_count; ++i) {
+		size_t    length = 0;
+		CR_RESULT result = line(user, i, NULL, &length);
+		if (CR_FAILED(result))
+			return result;
+		size_t joined = i > 0 ? 2 : 0;
+		if (length > SIZE_MAX - total - joined)
+			return CR_RESULT_OUT_OF_MEMORY;
+		total += length + joined;
+	}
+	if (total == 0)
+		return CR_SUCCESS; // none: no line, or one empty line
+	// The copy's size, total + 1, must fit out_length's uint32_t.
+	if (total >= UINT32_MAX)
+		return CR_RESULT_OUT_OF_MEMORY;
+	char *copy = (char *)cr_allocate(allocator, total + 1, 1);
+	if (!copy)
+		return CR_RESULT_OUT_OF_MEMORY;
+	size_t at = 0;
+	for (uint32_t i = 0; i < line_count; ++i) {
+		if (i > 0) {
+			copy[at++] = ',';
+			copy[at++] = ' ';
+		}
+		size_t    length = 0;
+		CR_RESULT result = line(user, i, NULL, &length);
+		if (!CR_FAILED(result) && length > total - at)
+			result = CR_RESULT_GENERAL_FAILURE; // a line grew between the two passes
+		if (!CR_FAILED(result) && length > 0)
+			result = line(user, i, copy + at, &length);
+		if (CR_FAILED(result)) {
+			cr_free(allocator, copy, total + 1, 1);
+			return result;
+		}
+		at += length;
+	}
+	copy[at] = '\0';
+	// Where its first null byte is: a stack that measures with strlen.
+	const char *null_byte = (const char *)memchr(copy, '\0', at);
+	*out_copy             = copy;
+	*out_length           = (uint32_t)(null_byte ? (size_t)(null_byte - copy) : at);
+	*out_capacity         = total + 1;
+	return CR_SUCCESS;
 }
 
 // --------------------------------------------------------------------------
@@ -180,6 +263,18 @@ CR_RESULT crnet_tls_desc_check(const crnet_tls_desc *tls) {
 	if (tls->pin_count > 0 ? !tls->pins : tls->pins != NULL)
 		return CR_RESULT_DESC_INVALID_PARAMETERS;
 	return CR_SUCCESS;
+}
+
+CR_RESULT crnet_tls_floor_check(const crnet_tls_floor_desc *floor) {
+	if (!floor)
+		return CR_SUCCESS;
+	switch (floor->minimum_version) {
+	case CRNET_TLS_VERSION_1_2:
+	case CRNET_TLS_VERSION_1_3:
+		return CR_SUCCESS;
+	default:
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	}
 }
 
 /* Reads the DER element that starts at `*at`: its tag, and where its

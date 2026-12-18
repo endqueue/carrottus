@@ -2967,7 +2967,7 @@ void crnet_service_resolver_destroy(crnet_service_resolver resolver);
  * |------------------------------------|---------------------------------------------------------------------------------|
  * | CR_RESULT_NET_RESOLVE_FAILED  | the host name has no address                                                    |
  * | CR_RESULT_NET_CONNECT_FAILED  | the server refused or can't be reached                                          |
- * | CR_RESULT_NET_TLS_FAILED      | handshake or certificate check failed, the crnet_tls_desc's checks included   |
+ * | CR_RESULT_NET_TLS_FAILED      | handshake or certificate check failed, the crnet_tls_desc's checks and a crnet_tls_floor_desc's included (on WinHTTP a secure-channel error, 12157, among them) |
  * | CR_RESULT_NET_TIMED_OUT       | the caller's time limit ran out                                                 |
  * | CR_RESULT_NET_STACK_TIMED_OUT | the stack gave up waiting first (@ref crnet_time "Time limits")               |
  * | CR_RESULT_NET_ADDRESS_REFUSED   | the object's address policy refused the address connected to |
@@ -3222,9 +3222,9 @@ typedef enum CRNET_ADDRESS_CHECK {
  * refuses addresses at the connection and nothing else.
  */
 typedef struct crnet_address_policy_desc {
-	/** `type` is CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC; `next` is NULL
-	 * (nothing is chained onto this struct yet). Set by the caller. See
-	 * CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC; `next` continues
+	 * the root desc's chain, as that desc's `base` says. Set by the caller.
+	 * See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/** Prefixes a connection's address may not be inside: the machine's
 	 * own global addresses (as /32 and /128), its networks' global
@@ -3320,9 +3320,10 @@ typedef struct crnet_address_refusal {
  * CR_RESULT_NET_TLS_FAILED, and not when the desc is handed over; on
  * Apple, pins need macOS 12, iOS 15 or watchOS 8, and Apple's own rules for
  * server certificates still apply to a self-signed one given as a root;
- * there are no client certificates, no minimum TLS version, no revocation
- * checking and no way to read back the certificate a server presented; and
- * none of it has been run against a certificate issued by a public
+ * there are no client certificates, no revocation checking and no way to
+ * read back the certificate a server presented; a crnet_tls_floor_desc is
+ * taken on libcurl only over OpenSSL (CR_RESULT_NET_UNSUPPORTED otherwise);
+ * and none of it has been run against a certificate issued by a public
  * authority.
  *
  * One crnet_tls_desc says it for every https:// or wss:// connection of
@@ -3339,6 +3340,12 @@ typedef struct crnet_address_refusal {
  *   in the URL.
  * - `pins`: whether the server's own key has to be one of a known few, on
  *   top of whatever the first two let through.
+ *
+ * A fourth is answered apart:
+ *
+ * - The lowest TLS version, in a crnet_tls_floor_desc chained onto the
+ *   HTTP client desc or the WebSocket connect desc (crnet_tls_desc
+ *   itself is frozen). Without one, the stack's own.
  *
  * A zeroed desc is the stack's own behaviour with nothing added: the system
  * trust store, the host name checked, no pins.
@@ -3358,8 +3365,9 @@ typedef struct crnet_address_refusal {
  * CR_RESULT_DESC_INVALID_PARAMETERS from the call it was handed to, as is
  * a root that isn't a certificate (on WinHTTP and NSURLSession; see the
  * known problems above for libcurl). CR_RESULT_NET_UNSUPPORTED means
- * the stack can't do what was asked - only libcurl can say that, of one
- * built with a TLS library that lacks roots from memory or pinning.
+ * the stack can't do what was asked - for a crnet_tls_desc only libcurl can
+ * say that, of one built with a TLS library that lacks roots from memory or
+ * pinning; for a crnet_tls_floor_desc, any stack, as that struct says.
  *
  * What the stack checks apart from these (validity dates, key usage, its
  * own rules for what a server certificate must look like) stays on, except
@@ -3451,6 +3459,76 @@ typedef struct crnet_tls_desc {
 	/** How many pins `pins` holds. */
 	uint32_t pin_count;
 } crnet_tls_desc;
+
+/**
+ * @brief A TLS version, numbered as on the wire (RFC 8446, 4.2.1: 0x0303
+ * is TLS 1.2, 0x0304 TLS 1.3).
+ *
+ * Only the versions a floor may name are listed; a later TLS gets its
+ * wire number as a new value. Since 0.7.0.
+ */
+typedef enum CRNET_TLS_VERSION {
+	/** Not chosen; a floor refuses it. */
+	CRNET_TLS_VERSION_NONE = 0,
+	/** TLS 1.2 (RFC 5246). */
+	CRNET_TLS_VERSION_1_2 = 0x0303,
+	/** TLS 1.3 (RFC 8446). */
+	CRNET_TLS_VERSION_1_3 = 0x0304,
+} CRNET_TLS_VERSION;
+
+/**
+ * @brief The lowest TLS version the object's TLS with a server may use.
+ * Since 0.7.0.
+ *
+ * Chained onto a crnet_http_client_desc or a crnet_websocket_connect_desc
+ * (`base.next`, beside a crnet_address_policy_desc, in either order; one
+ * of each). It holds for the TLS with the server the URL or a redirect
+ * names; a proxy's own TLS (an https:// proxy the platform's settings
+ * name) may be held to it or not, by stack, and where it is, a proxy
+ * below it is CR_RESULT_NET_TLS_FAILED. It says nothing about a
+ * connection without TLS: an http:// or ws:// URL, or a followed redirect
+ * to one, goes in the clear; a caller that wants TLS only keeps
+ * `follow_redirects` false and checks each URL's scheme. Without
+ * one, which versions are taken is the stack's own, as before.
+ *
+ * A server that offers nothing at or above `minimum_version` is turned
+ * away in the handshake, before anything of the request has gone out:
+ * CR_RESULT_NET_TLS_FAILED from crnet_websocket_connect() or its continue,
+ * or from the HTTP transfer call that was waiting when the connection came
+ * up, as a certificate the crnet_tls_desc turns away is
+ * (@ref crnet_tls "TLS"); where the stack refused it, its error is in
+ * crnet_http_transfer_get_error() or crnet_websocket_get_error(); a
+ * refusal by Carrottus Net's own check records nothing.
+ *
+ * It raises the stack's floor and never lowers it: where the stack's own
+ * (a system's policy, a registry's setting, App Transport Security) is
+ * higher, that stays; where the stack's own offers nothing at or above
+ * it, or that can't keep it without lowering it (on libcurl, any TLS
+ * library but OpenSSL, or an OpenSSL it can't reach: a static libcurl,
+ * another libssl loaded first), the create or connect is
+ * CR_RESULT_NET_UNSUPPORTED, whatever the URL's scheme. A miss is never a
+ * success below the floor. Known problems, on WinHTTP (not verified
+ * yet): what the stack can keep is read from its registry value, its
+ * session and Schannel, and a floor it can't keep may still show as
+ * CR_RESULT_NET_TLS_FAILED on every connection; and under a floor a
+ * connection that breaks before the request is sent is
+ * CR_RESULT_NET_TLS_FAILED.
+ *
+ * Under a floor the object shares no connection with any other object;
+ * every one it uses was made under its own floor.
+ *
+ * Copied by the call it is given to; no pointer into it is kept.
+ */
+typedef struct crnet_tls_floor_desc {
+	/** `type` is CR_STRUCT_TYPE_NET_TLS_FLOOR_DESC; `next` continues the
+	 * root desc's chain, as that desc's `base` says. Set by the caller.
+	 * See CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** CRNET_TLS_VERSION_1_2 or CRNET_TLS_VERSION_1_3; any other value,
+	 * CRNET_TLS_VERSION_NONE included, is
+	 * CR_RESULT_DESC_INVALID_PARAMETERS. */
+	CRNET_TLS_VERSION minimum_version;
+} crnet_tls_floor_desc;
 
 /** @} */
 
@@ -3612,7 +3690,8 @@ typedef struct crnet_http_client_t *crnet_http_client;
 /** @brief What every connection of an HTTP client is made with. */
 typedef struct crnet_http_client_desc {
 	/** `type` is CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC; `next` is NULL or a
-	 * crnet_address_policy_desc. Set by the caller. See CR_STRUCT_BASE. */
+	 * chain of a crnet_address_policy_desc, a crnet_tls_floor_desc, or
+	 * both, in either order. Set by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/** For every https:// connection the client makes, a redirect's
 	 * included. See @ref crnet_tls "TLS". */
@@ -3631,8 +3710,8 @@ typedef struct crnet_http_client_desc {
  *
  * @param[in]  instance   The instance the client is made with.
  * @param[in]  desc       The TLS and proxy descs, and an address policy
- *                        chained on. It and everything it points at only
- *                        have to last until this returns.
+ *                        and a TLS floor chained on. It and everything it
+ *                        points at only have to last until this returns.
  * @param[out] out_client Receives the new client.
  *
  * @retval CR_SUCCESS The client was made.
@@ -3643,15 +3722,20 @@ typedef struct crnet_http_client_desc {
  * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
  *         CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC.
  * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct chained on whose type
- *         isn't CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC, a zero type included.
- * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN Two policies chained on.
- * @retval CR_RESULT_DESC_INVALID_PARAMETERS `desc->tls` or `desc->proxy`
- *         contradicts itself, or a root isn't a certificate; then the
- *         policy breaks one of its rules (crnet_address_policy_desc), its
- *         proxy rule last.
+ *         isn't CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC or
+ *         CR_STRUCT_TYPE_NET_TLS_FLOOR_DESC, a zero type included.
+ * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN Two policies, or two
+ *         floors, chained on. Of these two, the first met walking `next`.
+ * @retval CR_RESULT_DESC_INVALID_PARAMETERS `desc->tls` contradicts
+ *         itself, or a root isn't a certificate; then the floor's
+ *         `minimum_version` isn't one it takes (before any allocation);
+ *         then `desc->proxy` contradicts itself; then the policy breaks
+ *         one of its rules (crnet_address_policy_desc), its proxy rule
+ *         last.
  * @retval CR_RESULT_OUT_OF_MEMORY The client could not be allocated.
  * @retval CR_RESULT_NET_UNSUPPORTED The stack can't check the policy by its
- *         `latest_check` (crnet_instance_get_address_check()); then, on
+ *         `latest_check` (crnet_instance_get_address_check()); then the
+ *         stack can't keep the floor (crnet_tls_floor_desc); then, on
  *         libcurl, its TLS library can't do
  *         what `desc->tls` asks; or the libcurl found at run time looks host
  *         names up synchronously (no CURL_VERSION_ASYNCHDNS), so a call with
@@ -4218,8 +4302,8 @@ void crnet_http_transfer_destroy(crnet_http_transfer transfer);
  * @defgroup crnet_ws WebSocket client
  * @ingroup crnet_stack
  * @brief The WebSocket client, for ws:// and wss://. Known problems: the
- * negotiated subprotocol, the opening response's headers and the peer's
- * close reason can't be read, and a ping can't be sent; bad arguments to
+ * opening response's headers and the peer's close reason can't be read, and
+ * a ping can't be sent; bad arguments to
  * send and close return CR_RESULT_NET_SEND_FAILED where an
  * invalid-argument result is meant; a text message handed over in parts can
  * be split in the middle of a UTF-8 character; on libcurl a redirect of the
@@ -4232,7 +4316,12 @@ void crnet_http_transfer_destroy(crnet_http_transfer transfer);
  * and recv for as long as the connection lasts, then destroy. close is the polite ending and
  * optional; destroy alone just drops the connection. A socket is good for
  * one connection: after connect fails, or the connection ends for any
- * reason, only destroy is left and a new connection is a new socket.
+ * reason, only destroy is left and a new connection is a new socket. A
+ * connect refused by a check of its arguments or its chain
+ * (CR_RESULT_STRUCT_*, CR_RESULT_NULL_DESC,
+ * CR_RESULT_DESC_INVALID_PARAMETERS, CR_RESULT_NET_INVALID_URL, a policy's
+ * or a floor's CR_RESULT_NET_UNSUPPORTED) doesn't count as called: the
+ * socket may be connected again.
  *
  * Calls made on a socket that isn't connected (before connect has
  * succeeded, while it is under way, or after it failed), other than abort,
@@ -4251,6 +4340,8 @@ void crnet_http_transfer_destroy(crnet_http_transfer transfer);
  * call on the socket during either, are the caller's to prevent.
  * crnet_websocket_connect() and crnet_websocket_connect_continue() are
  * calls on the whole socket: only abort may overlap them.
+ * crnet_websocket_get_protocol() may overlap any call but connect, continue
+ * and destroy.
  * @{
  */
 
@@ -4274,11 +4365,13 @@ typedef enum CRNET_WEBSOCKET_MESSAGE {
 /** @brief Where crnet_websocket_connect() connects to, and how. */
 typedef struct crnet_websocket_connect_desc {
 	/** `type` is CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC; `next` is NULL or
-	 * a crnet_address_policy_desc. Set by the caller. See CR_STRUCT_BASE. */
+	 * a chain of a crnet_address_policy_desc, a crnet_tls_floor_desc, or
+	 * both, in either order. Set by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	const char *url; /**< Absolute, already percent-encoded. */
 	/** Sent with the opening request - Authorization, Sec-WebSocket-Protocol
-	 * and the like. */
+	 * and the like. The server's choice among the subprotocols offered here
+	 * is read with crnet_websocket_get_protocol(). */
 	const crnet_header *headers;
 	/** How many headers `headers` holds. */
 	uint32_t header_count;
@@ -4334,6 +4427,10 @@ typedef struct crnet_websocket_connect_desc {
  * It exists before connect so that crnet_websocket_abort() has something
  * to act on while connect is still waiting.
  *
+ * On libcurl it also asks, once, whether the libcurl found at run time has
+ * its headers API built in, and keeps the answer for
+ * crnet_websocket_get_protocol(); it refuses nothing for it.
+ *
  * @param[in]  instance   The instance the socket is made with.
  * @param[out] out_socket Receives the new socket.
  *
@@ -4353,9 +4450,10 @@ CR_RESULT crnet_websocket_create(
 
 /**
  * @brief Begins opening the connection, and waits up to `desc->timeout_ms`
- * for the server to accept it. Known problem: the negotiated subprotocol
- * and the opening response's headers can't be read afterwards, so neither
- * can the target of a redirect that was handed back.
+ * for the server to accept it. Known problem: the opening response's
+ * headers can't be read afterwards, so neither can the target of a redirect
+ * that was handed back. The subprotocol the server chose can:
+ * crnet_websocket_get_protocol().
  *
  * The step (@ref crnet_time "Time limits", "Steps"): the opening request
  * and its answer - lookup, connect, TLS, the upgrade request, the 101 -
@@ -4368,7 +4466,10 @@ CR_RESULT crnet_websocket_create(
  * close return CR_RESULT_NET_INVALID_WEBSOCKET, and a second connect does
  * too.
  *
- * @param[in]  socket          The socket to connect. Once per socket.
+ * @param[in]  socket          The socket to connect. Once per socket; a
+ *                             connect refused by a check of its arguments
+ *                             or its chain doesn't count (the group's
+ *                             text).
  * @param[in]  desc            The URL, headers, limits and TLS and proxy
  *                             descs. It and everything it points at only
  *                             have to last until this returns.
@@ -4388,13 +4489,17 @@ CR_RESULT crnet_websocket_create(
  * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
  *         CR_STRUCT_TYPE_NET_WEBSOCKET_CONNECT_DESC.
  * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct chained on whose type
- *         isn't CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC, a zero type included.
- * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN Two policies chained on.
+ *         isn't CR_STRUCT_TYPE_NET_ADDRESS_POLICY_DESC or
+ *         CR_STRUCT_TYPE_NET_TLS_FLOOR_DESC, a zero type included.
+ * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN Two policies, or two
+ *         floors, chained on. Of these two, the first met walking `next`.
  * @retval CR_RESULT_DESC_INVALID_PARAMETERS `desc->url` is NULL,
  *         `desc->max_message_size` is 0, `desc->headers` is NULL with a
  *         `header_count` above 0, a header is one the caller may not set,
- *         or `desc->tls` or `desc->proxy` contradicts itself; then the
- *         chained policy breaks one of its rules, its proxy rule last.
+ *         or `desc->tls` contradicts itself; then the floor's
+ *         `minimum_version` isn't one it takes; then `desc->proxy`
+ *         contradicts itself; then the chained policy breaks one of its
+ *         rules, its proxy rule last.
  * @retval CR_RESULT_NET_INVALID_URL `desc->url` is not a URL, or not
  *         ws:// or wss://.
  * @retval CR_RESULT_NET_ABORTED crnet_websocket_abort() was called.
@@ -4403,14 +4508,24 @@ CR_RESULT crnet_websocket_create(
  * @retval CR_RESULT_NET_WS_UPGRADE_REFUSED The server answered, but not
  *         with 101; `out_http_status` has what it answered.
  * @retval CR_RESULT_NET_UNSUPPORTED The stack can't check the chained
- *         policy by its `latest_check`; then, libcurl: its TLS library can't
- *         do what `desc->tls` asks. Found here, before the opening is
- *         begun, so never from crnet_websocket_connect_continue().
+ *         policy by its `latest_check`; then the stack can't keep the
+ *         floor (as for the HTTP client, whatever the URL's scheme);
+ *         then, libcurl: its TLS library can't do what `desc->tls` asks.
+ *         Found here, before the opening is begun, so never from
+ *         crnet_websocket_connect_continue(); the policy's and the
+ *         floor's with the socket unchanged, libcurl's `desc->tls` one
+ *         leaving only destroy.
  * @retval CR_RESULT_NET_ADDRESS_REFUSED, CR_RESULT_NET_ADDRESS_UNVERIFIED
  *         A connection the stack made for the opening, on any hop, was to
  *         a refused address, or to one it didn't say. `out_http_status`
  *         is 0.
- * @retval CR_RESULT_OUT_OF_MEMORY An allocation failed.
+ * @retval CR_RESULT_OUT_OF_MEMORY An allocation failed, the copy of the
+ *         server's answer made at the opening's success among them (one
+ *         allocation of its length + 1 through the instance's allocator,
+ *         none when the answer is none; NSURLSession's -UTF8String is the
+ *         system's, freed by its pool; see crnet_websocket_get_protocol());
+ *         after that one, only destroy is left, as for every other failure
+ *         of an opening.
  * @return Otherwise one of the network failures under
  *         @ref crnet_stack "HTTP and WebSocket".
  */
@@ -4458,8 +4573,9 @@ CR_RESULT crnet_websocket_connect(
  *         A connection the stack made for the opening, on any hop, was to
  *         a refused address, or to one it didn't say. `out_http_status`
  *         is 0. Only destroy is left.
- * @retval CR_RESULT_OUT_OF_MEMORY An allocation failed. Only destroy is
- *         left.
+ * @retval CR_RESULT_OUT_OF_MEMORY An allocation failed, the copy of the
+ *         server's answer made at the opening's success among them (as
+ *         connect's). Only destroy is left.
  * @return Otherwise one of the network failures under
  *         @ref crnet_stack "HTTP and WebSocket", recorded on the receiving
  *         side. Only destroy is left.
@@ -4827,6 +4943,82 @@ CR_RESULT crnet_websocket_get_peer_address(
 CR_RESULT crnet_websocket_get_address_refusal(
     crnet_websocket socket,
     crnet_address_refusal *out_refusal);
+
+/**
+ * @brief Reads the subprotocol the server chose in its answer to the
+ * opening request: the value of the 101's Sec-WebSocket-Protocol header, or
+ * the empty string when it sent none. Since 0.7.0.
+ *
+ * It decides nothing: whether the answer is one the caller offered, and
+ * what to do when it isn't, are the caller's. Carrottus Net refuses no
+ * opening for its answer; a stack may (CR_RESULT_NET_CONNECT_FAILED with
+ * `out_http_status` 101, libcurl never), and then there is no answer to
+ * read, even for a log.
+ *
+ * The answer is as the stack read it: its leading and trailing whitespace
+ * removed, and where the server sent the header on several lines, their
+ * values joined with ", " in the order they came; it holds no null byte
+ * (its length is where the first would be). A value that is one token
+ * (RFC 9110's tchar, as RFC 6455 requires), or a list of them, is the same
+ * bytes on every stack; any other may differ between stacks in its bytes
+ * (on libcurl it isn't decoded, and may not be valid UTF-8), and on none
+ * of them equals a token.
+ *
+ * It is copied into the socket when the opening succeeds, and this reads
+ * that copy: the same answer until the socket is destroyed, after a close
+ * or a broken connection too.
+ *
+ * Written as Carrottus' out-strings are (crinput_gamepad_get_button_label()):
+ * into the caller's buffer, null-terminated, cut to fit at a UTF-8
+ * character's boundary (at a byte where the value isn't valid UTF-8), with
+ * the full length without the null in `out_length`. Unlike that call it
+ * takes NULL and 0, which ask for the length alone. Only an answer whose
+ * `out_length` is below `protocol_size` is whole: a cut one may equal a
+ * token the whole doesn't ("x-" of "x-one"), so a caller compares only a
+ * whole answer.
+ *
+ * Thread: may overlap any call on the socket but
+ * crnet_websocket_connect(), crnet_websocket_connect_continue() and
+ * crnet_websocket_destroy(). It belongs to neither CRNET_ERROR_SIDE and
+ * takes no lock: it reads only what the opening wrote before connect or
+ * continue returned CR_SUCCESS, never what recv, send or abort change.
+ * No Debug overlap check opens it: Carrottus Net has none yet on any
+ * object, and when one comes, this call checks that connect's or
+ * continue's guard isn't held, taking nothing.
+ *
+ * @param[in]  socket        The socket to ask: not NULL; made by
+ *                           crnet_websocket_create(), its opening
+ *                           succeeded, connected or ended since.
+ * @param[out] out_protocol  Receives the answer, null-terminated, cut to
+ *                           fit. NULL only when `protocol_size` is 0.
+ * @param[in]  protocol_size Bytes `out_protocol` has room for, the null
+ *                           included. 0 writes nothing to it.
+ * @param[out] out_length    Receives the answer's full length in bytes,
+ *                           without the null: 0 for none.
+ *
+ * On a failure after the output checks, `out_length` is 0 and
+ * `out_protocol`, where `protocol_size` is above 0, is the empty string.
+ *
+ * @retval CR_SUCCESS `out_length` was written, and `out_protocol` with as
+ *         much of the answer as fits.
+ * The failures, in the order they are checked: `socket` NULL, then the
+ * outputs, then the stack, then the opening (one code at two places, as
+ * the group's rule for a NULL socket and one not connected):
+ * @retval CR_RESULT_NET_INVALID_WEBSOCKET First, `socket` is NULL; last,
+ *         the opening hasn't succeeded: connect hasn't been called, is
+ *         under way, or failed.
+ * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_protocol` is NULL with a
+ *         `protocol_size` above 0, or `out_length` is NULL.
+ * @retval CR_RESULT_NET_UNSUPPORTED libcurl: the libcurl found at run time
+ *         was built without its headers API, so the answer is never to be
+ *         had on this socket (known from create, so before any connect,
+ *         and the same on every call). Never "none" for that.
+ */
+CR_RESULT crnet_websocket_get_protocol(
+    crnet_websocket socket,
+    char *out_protocol,
+    uint32_t protocol_size,
+    uint32_t *out_length);
 
 
 #endif // CRNET_EXT_WEBSOCKET

@@ -205,6 +205,8 @@ static crnet_address tcp_text(const char *text, uint16_t port) {
 
 static struct {
 	int      http_port, https_port, ws_port, wss_port, proxy_port;
+	// The TLS floor's pinned listeners (card S107); 0 where the server has none.
+	int      tls12_https_port, tls12_wss_port, tls11_https_port, tls11_wss_port;
 	char     cert_der_path[1024];
 	uint8_t *cert_der;
 	size_t   cert_der_size;
@@ -234,6 +236,14 @@ static bool read_info(const char *path) {
 			g_server.wss_port = atoi(value);
 		else if (strcmp(line, "proxy_port") == 0)
 			g_server.proxy_port = atoi(value);
+		else if (strcmp(line, "tls12_https_port") == 0)
+			g_server.tls12_https_port = atoi(value);
+		else if (strcmp(line, "tls12_wss_port") == 0)
+			g_server.tls12_wss_port = atoi(value);
+		else if (strcmp(line, "tls11_https_port") == 0)
+			g_server.tls11_https_port = atoi(value);
+		else if (strcmp(line, "tls11_wss_port") == 0)
+			g_server.tls11_wss_port = atoi(value);
 		else if (strcmp(line, "cert_der") == 0)
 			snprintf(g_server.cert_der_path, sizeof(g_server.cert_der_path), "%s", value);
 		else if (strcmp(line, "pin") == 0)
@@ -2082,8 +2092,8 @@ static void test_proxy(void) {
 
 #if CRNET_EXT_WEBSOCKET
 
-static CR_RESULT websocket_open(crnet_websocket *out_socket, const char *path, bool secure, uint64_t max_message_size, bool follow_redirects, uint32_t *out_status) {
-	char url[256];
+static CR_RESULT websocket_open(crnet_websocket *out_socket, const char *path, const crnet_header *headers, uint32_t header_count, bool secure, uint64_t max_message_size, bool follow_redirects, uint32_t *out_status) {
+	char url[1024];
 	snprintf(url, sizeof(url), "%s://%s:%d%s", secure ? "wss" : "ws", secure ? "localhost" : "127.0.0.1", secure ? g_server.wss_port : g_server.ws_port, path);
 	crnet_websocket_connect_desc desc;
 	memset(&desc, 0, sizeof(desc));
@@ -2093,6 +2103,8 @@ static CR_RESULT websocket_open(crnet_websocket *out_socket, const char *path, b
 	desc.max_message_size = max_message_size;
 	desc.follow_redirects = follow_redirects;
 	desc.proxy.mode       = CRNET_PROXY_NONE;
+	desc.headers          = headers;
+	desc.header_count     = header_count;
 	crnet_tls_certificate root = {g_server.cert_der, g_server.cert_der_size};
 	if (secure) {
 		desc.tls.trust      = CRNET_TLS_TRUST_ROOTS;
@@ -2123,6 +2135,328 @@ static CR_RESULT websocket_read_message(crnet_websocket socket, uint8_t *buffer,
 	}
 }
 
+// --------------------------------------------------------------------------
+// WebSocket: the subprotocol the server chose (card S111)
+// --------------------------------------------------------------------------
+
+static crnet_websocket_connect_desc websocket_desc(char *url, size_t capacity, const char *path, const crnet_header *headers, uint32_t header_count, bool secure, uint32_t timeout_ms, crnet_tls_certificate *root);
+
+/* `text` percent-encoded whole, for the test server's `line=` and `early=`. */
+static void proto_encode(const char *text, char *out, size_t capacity) {
+	static const char hex[] = "0123456789ABCDEF";
+	size_t            o     = 0;
+	for (const unsigned char *c = (const unsigned char *)text; *c && o + 4 < capacity; ++c) {
+		if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '-') {
+			out[o++] = (char)*c;
+		} else {
+			out[o++] = '%';
+			out[o++] = hex[*c >> 4];
+			out[o++] = hex[*c & 15];
+		}
+	}
+	out[o] = '\0';
+}
+
+/* "/echo?" with `lines` (each a raw header line for the 101) and `query`
+ * ("proto=first", "" for none) appended. */
+static void proto_path(char *path, size_t capacity, const char *query, const char *const *lines, size_t line_count) {
+	snprintf(path, capacity, "/echo?%s", query);
+	for (size_t i = 0; i < line_count; ++i) {
+		char encoded[256];
+		proto_encode(lines[i], encoded, sizeof(encoded));
+		size_t used = strlen(path);
+		snprintf(path + used, capacity - used, "&line=%s", encoded);
+	}
+}
+
+/* The answer as the query gives it, into `out` (room for 128), with checks
+ * that the call succeeded and that the length matches the string. */
+static bool proto_read(crnet_websocket socket, char *out, uint32_t *out_length) {
+	*out_length      = 0;
+	CR_RESULT result = crnet_websocket_get_protocol(socket, out, 128, out_length);
+	if (result != CR_SUCCESS) {
+		out[0] = '\0';
+		check(false, "get_protocol: %s", cr_result_str(result));
+		return false;
+	}
+	return true;
+}
+
+static void proto_expect(crnet_websocket socket, const char *want, const char *what) {
+	char     got[128];
+	uint32_t length = 0;
+	if (!proto_read(socket, got, &length))
+		return;
+	check(length == strlen(want) && strcmp(got, want) == 0, "%s: \"%s\", length %u", what, got, (unsigned)length);
+}
+
+/* True when the answer is a whole `token`, as a caller compares it. */
+static bool proto_is_token(crnet_websocket socket, const char *token) {
+	char     got[128];
+	uint32_t length = 0;
+	if (crnet_websocket_get_protocol(socket, got, sizeof(got), &length) != CR_SUCCESS)
+		return false;
+	return length < sizeof(got) && length == strlen(token) && strcmp(got, token) == 0;
+}
+
+/* Test 3 and 4's outcome: the answer, or a stack's own refusal (CONNECT_FAILED
+ * with 101). Returns the refusal's socket in *out_refused when it was one. */
+static void proto_either(const char *path, const crnet_header *offer, uint32_t offer_count, bool secure, const char *want, const char *what, crnet_websocket *out_refused) {
+	crnet_websocket socket = NULL;
+	uint32_t        status = 0;
+	CR_RESULT       result = websocket_open(&socket, path, offer, offer_count, secure, 1024, false, &status);
+	if (result == CR_SUCCESS) {
+		note("%s: this stack connects and hands the answer over", what);
+		proto_expect(socket, want, what);
+	} else {
+		check(result == CR_RESULT_NET_CONNECT_FAILED && status == 101, "%s: the stack's own refusal, CONNECT_FAILED with 101 (%s, %u)", what, cr_result_str(result), status);
+		note("%s: this stack refuses it itself", what);
+	}
+	if (out_refused && result != CR_SUCCESS) {
+		*out_refused = socket;
+		return;
+	}
+	crnet_websocket_destroy(socket);
+}
+
+typedef struct proto_thread_args {
+	crnet_websocket  socket;
+	volatile int32_t stop;
+	int32_t          asked;
+	int32_t          wrong;
+} proto_thread_args;
+
+static test_thread_result TEST_THREAD_CALL proto_ask_while_waiting(void *argument) {
+	proto_thread_args *args = (proto_thread_args *)argument;
+	while (!test_atomic_load(&args->stop)) {
+		char     got[16];
+		uint32_t length = 0;
+		if (crnet_websocket_get_protocol(args->socket, got, sizeof(got), &length) != CR_SUCCESS || length != 5 || strcmp(got, "x-one") != 0)
+			args->wrong++;
+		args->asked++;
+		sleep_ms(1);
+	}
+	return 0;
+}
+
+static void test_websocket_protocol(void) {
+	part("WebSocket: the subprotocol the server chose (S111)");
+
+	static const crnet_header offer_one_line[]  = {{"Sec-WebSocket-Protocol", "x-one, x-two"}};
+	static const crnet_header offer_two_lines[] = {{"Sec-WebSocket-Protocol", "x-one"}, {"Sec-WebSocket-Protocol", "x-two"}};
+	static const crnet_header offer_x_one[]     = {{"Sec-WebSocket-Protocol", "x-one"}};
+	static uint8_t            buffer[4096];
+	crnet_websocket           socket = NULL;
+	uint32_t                  status = 0;
+	uint64_t                  received;
+	bool                      complete;
+	size_t                    size = 0;
+	CRNET_WEBSOCKET_MESSAGE   type;
+	char                      path[1024];
+	char                      got[128];
+	uint32_t                  length = 0;
+
+	// 1. The echo, ws:// and wss://, the offer on one line and on two.
+	for (int secure = 0; secure < 2; ++secure) {
+		for (int lines = 1; lines <= 2; ++lines) {
+			const char *how = lines == 1 ? "one header" : "two headers";
+			const char *on  = secure ? "wss" : "ws";
+			if (!check(websocket_open(&socket, "/echo?proto=first", lines == 1 ? offer_one_line : offer_two_lines, (uint32_t)lines, secure != 0, 1024 * 1024, false, &status) == CR_SUCCESS,
+			           "1: %s, x-one and x-two offered as %s, the server choosing the first: connected", on, how)) {
+				crnet_websocket_destroy(socket);
+				continue;
+			}
+			proto_expect(socket, "x-one", "1: the answer");
+			crnet_websocket_send(socket, CRNET_WEBSOCKET_MESSAGE_TEXT, "round", 5, PATIENCE_MS);
+			websocket_read_message(socket, buffer, sizeof(buffer), &size, &type, PATIENCE_MS);
+			proto_expect(socket, "x-one", "1: the same after a message's round trip");
+			if (lines == 1) {
+				expect(crnet_websocket_close(socket, 1000, NULL), CR_SUCCESS, "1: this side closes");
+				proto_expect(socket, "x-one", "1: the same after this side's close");
+			} else {
+				crnet_websocket_send(socket, CRNET_WEBSOCKET_MESSAGE_TEXT, "close-me", 8, PATIENCE_MS);
+				expect(crnet_websocket_recv(socket, buffer, sizeof(buffer), PATIENCE_MS, &received, &type, &complete), CR_RESULT_NET_WS_CLOSED, "1: the peer closes");
+				proto_expect(socket, "x-one", "1: the same after the peer's close");
+			}
+			crnet_websocket_destroy(socket);
+		}
+	}
+
+	// 2. None offered.
+	for (int secure = 0; secure < 2; ++secure) {
+		if (check(websocket_open(&socket, "/echo?proto=first", NULL, 0, secure != 0, 1024, false, &status) == CR_SUCCESS, "2: %s, none offered: connected", secure ? "wss" : "ws"))
+			proto_expect(socket, "", "2: none answered");
+		crnet_websocket_destroy(socket);
+	}
+
+	// 3. Offered and refused (the 101 names none); 4. one not offered.
+	crnet_websocket refused = NULL;
+	for (int secure = 0; secure < 2; ++secure) {
+		proto_either("/echo", offer_x_one, 1, secure != 0, "", secure ? "3: wss, x-one offered, none answered" : "3: ws, x-one offered, none answered", NULL);
+		const char *const other[] = {"Sec-WebSocket-Protocol: x-other"};
+		proto_path(path, sizeof(path), "", other, 1);
+		proto_either(path, offer_x_one, 1, secure != 0, "x-other", secure ? "4: wss, x-one offered, x-other answered" : "4: ws, x-one offered, x-other answered", refused ? NULL : &refused);
+		proto_either(path, NULL, 0, secure != 0, "x-other", secure ? "4: wss, none offered, x-other answered" : "4: ws, none offered, x-other answered", refused ? NULL : &refused);
+	}
+
+	// 5. The lines as the server writes them.
+	{
+		struct {
+			const char *lines[2];
+			size_t      count;
+			const char *want; // NULL: neither x-one nor x-two
+			const char *what;
+		} cases[] = {
+		    {{"sec-websocket-protocol: x-one"}, 1, "x-one", "5: the name in lower case"},
+		    {{"Sec-WebSocket-Protocol:   x-one  "}, 1, "x-one", "5: spaces around the value"},
+		    {{"Sec-WebSocket-Protocol:"}, 1, "", "5: one empty line"},
+		    {{"Sec-WebSocket-Protocol: x-one", "Sec-WebSocket-Protocol: x-two"}, 2, NULL, "5: two lines, x-one and x-two"},
+		    {{"Sec-WebSocket-Protocol: x-one", "Sec-WebSocket-Protocol:"}, 2, NULL, "5: x-one and an empty line"},
+		};
+		for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+			proto_path(path, sizeof(path), "", cases[i].lines, cases[i].count);
+			if (!check(websocket_open(&socket, path, offer_x_one, 1, false, 1024, false, &status) == CR_SUCCESS, "%s: connected", cases[i].what)) {
+				crnet_websocket_destroy(socket);
+				continue;
+			}
+			if (cases[i].want) {
+				proto_expect(socket, cases[i].want, cases[i].what);
+			} else {
+				proto_read(socket, got, &length);
+				note("%s: this stack hands over \"%s\"", cases[i].what, got);
+				check(!proto_is_token(socket, "x-one") && !proto_is_token(socket, "x-two"), "%s: neither token", cases[i].what);
+			}
+			crnet_websocket_destroy(socket);
+		}
+		// A 103 carrying it before the 101: the 101's alone.
+		char early[128];
+		proto_encode("Sec-WebSocket-Protocol: x-zero", early, sizeof(early));
+		snprintf(path, sizeof(path), "/echo?proto=first&early=%s", early);
+		if (check(websocket_open(&socket, path, offer_x_one, 1, false, 1024, false, &status) == CR_SUCCESS, "5: a 103 naming x-zero before the 101: connected"))
+			proto_expect(socket, "x-one", "5: the 101's answer alone");
+		crnet_websocket_destroy(socket);
+	}
+
+	// 6. The buffer.
+	if (check(websocket_open(&socket, "/echo?proto=first", offer_x_one, 1, false, 1024, false, &status) == CR_SUCCESS, "6: connected, x-one answered")) {
+		length = 99;
+		expect(crnet_websocket_get_protocol(socket, NULL, 0, &length), CR_SUCCESS, "6: NULL and 0 ask for the length");
+		check(length == 5, "6: the length alone, 5 (%u)", (unsigned)length);
+		memset(got, 0xAA, sizeof(got));
+		expect(crnet_websocket_get_protocol(socket, got, 3, &length), CR_SUCCESS, "6: a buffer of 3");
+		check(strcmp(got, "x-") == 0 && length == 5, "6: \"x-\" with the whole length, 5, so not the answer \"x-\" (\"%s\", %u)", got, (unsigned)length);
+		check((uint8_t)got[3] == 0xAA, "6: nothing written past the null");
+		expect(crnet_websocket_get_protocol(socket, got, 6, &length), CR_SUCCESS, "6: a buffer of 6");
+		check(strcmp(got, "x-one") == 0 && length == 5, "6: \"x-one\", whole");
+		expect(crnet_websocket_get_protocol(socket, NULL, 3, &length), CR_RESULT_NULL_OUTPUT_PARAMETER, "6: NULL with a size of 3");
+		expect(crnet_websocket_get_protocol(socket, got, sizeof(got), NULL), CR_RESULT_NULL_OUTPUT_PARAMETER, "6: out_length NULL");
+	}
+	crnet_websocket_destroy(socket);
+	{
+		// A cut falls at a character's boundary, never inside one.
+		const char *const accented[] = {"Sec-WebSocket-Protocol: x-\xC3\xA9"};
+		proto_path(path, sizeof(path), "", accented, 1);
+		if (check(websocket_open(&socket, path, offer_x_one, 1, false, 1024, false, &status) == CR_SUCCESS, "6: connected, x-\\xC3\\xA9 answered")) {
+			proto_read(socket, got, &length);
+			if (length == 4 && memcmp(got, "x-\xC3\xA9", 4) == 0) {
+				expect(crnet_websocket_get_protocol(socket, got, 4, &length), CR_SUCCESS, "6: a buffer of 4 for a 4-byte answer ending in a 2-byte character");
+				check(strcmp(got, "x-") == 0 && length == 4, "6: cut before the character, \"x-\", length 4 (\"%s\", %u)", got, (unsigned)length);
+			} else {
+				note("6: this stack decoded the byte past 0x7E its own way (%u bytes); the cut not checked", (unsigned)length);
+			}
+		}
+		crnet_websocket_destroy(socket);
+	}
+
+	// 7. Not connected: each failure writes 0 and "".
+	{
+		strcpy(got, "zz");
+		length = 99;
+		expect(crnet_websocket_get_protocol(NULL, got, sizeof(got), &length), CR_RESULT_NET_INVALID_WEBSOCKET, "7: NULL socket");
+		expect(crnet_websocket_create(g_instance, &socket), CR_SUCCESS, "7: a socket");
+		strcpy(got, "zz");
+		length = 99;
+		expect(crnet_websocket_get_protocol(socket, got, sizeof(got), &length), CR_RESULT_NET_INVALID_WEBSOCKET, "7: before connect");
+		check(length == 0 && got[0] == '\0', "6: on a failure, length 0 and the buffer \"\"");
+		crnet_websocket_destroy(socket);
+
+		char                         url[256];
+		crnet_websocket_connect_desc desc = websocket_desc(url, sizeof(url), "/slow-upgrade?ms=1500&proto=first", offer_x_one, 1, false, CRNET_NO_WAIT, NULL);
+		crnet_websocket_create(g_instance, &socket);
+		if (expect(crnet_websocket_connect(socket, &desc, &status), CR_RESULT_NET_TIMED_OUT, "7: an opening under way (CRNET_NO_WAIT)"))
+			expect(crnet_websocket_get_protocol(socket, got, sizeof(got), &length), CR_RESULT_NET_INVALID_WEBSOCKET, "7: while it is under way");
+		if (expect(crnet_websocket_connect_continue(socket, PATIENCE_MS, &status), CR_SUCCESS, "7: then carried on to its end"))
+			proto_expect(socket, "x-one", "7: and the answer is there once it has succeeded");
+		crnet_websocket_destroy(socket);
+
+		websocket_open(&socket, "/refuse", offer_x_one, 1, false, 1024, false, &status);
+		expect(crnet_websocket_get_protocol(socket, got, sizeof(got), &length), CR_RESULT_NET_INVALID_WEBSOCKET, "7: after a 401");
+		crnet_websocket_destroy(socket);
+		websocket_open(&socket, "/redirect", offer_x_one, 1, false, 1024, false, &status);
+		expect(crnet_websocket_get_protocol(socket, got, sizeof(got), &length), CR_RESULT_NET_INVALID_WEBSOCKET, "7: after a redirect handed back");
+		crnet_websocket_destroy(socket);
+		if (refused)
+			expect(crnet_websocket_get_protocol(refused, got, sizeof(got), &length), CR_RESULT_NET_INVALID_WEBSOCKET, "7: after the stack's own refusal");
+		else
+			note("7: this stack made no refusal of its own to ask after");
+		crnet_websocket_destroy(refused);
+	}
+
+	// 9. Each of the opening's allocations refused in turn, the copy's among
+	// them: CR_RESULT_OUT_OF_MEMORY, and only destroy left.
+	{
+		crtest_allocator    tracker;
+		CR_ALLOCATOR        allocator = crtest_allocator_make(&tracker);
+		crnet_instance_desc desc      = instance_desc(&allocator);
+		crnet_instance      instance  = NULL;
+		crnet_error         error;
+		if (expect(crnet_instance_create(&desc, &instance, &error), CR_SUCCESS, "9: an instance on a counted allocator")) {
+			char                         url[256];
+			crnet_websocket_connect_desc connect = websocket_desc(url, sizeof(url), "/echo?proto=first", offer_x_one, 1, false, PATIENCE_MS, NULL);
+			int                          refusals = 0;
+			bool                         good     = true;
+			for (size_t k = 0; k < 64; ++k) {
+				crnet_websocket s = NULL;
+				if (crnet_websocket_create(instance, &s) != CR_SUCCESS) {
+					good = false;
+					break;
+				}
+				tracker.refuse_after = tracker.given + k;
+				CR_RESULT result     = crnet_websocket_connect(s, &connect, &status);
+				tracker.refuse_after = SIZE_MAX;
+				if (result == CR_SUCCESS) {
+					good = good && proto_is_token(s, "x-one");
+					crnet_websocket_destroy(s);
+					break;
+				}
+				refusals++;
+				good = good && result == CR_RESULT_OUT_OF_MEMORY;
+				good = good && crnet_websocket_get_protocol(s, got, sizeof(got), &length) == CR_RESULT_NET_INVALID_WEBSOCKET;
+				good = good && crnet_websocket_send(s, CRNET_WEBSOCKET_MESSAGE_TEXT, "x", 1, CRNET_NO_WAIT) == CR_RESULT_NET_INVALID_WEBSOCKET;
+				crnet_websocket_destroy(s);
+			}
+			check(good && refusals > 0, "9: %d allocations refused in turn, each CR_RESULT_OUT_OF_MEMORY with only destroy left, then connected", refusals);
+			crnet_instance_destroy(instance);
+			check(crtest_allocator_clean(&tracker), "9: everything given back, each as allocated");
+		}
+	}
+
+	// 11. The query on one thread while a recv waits on another.
+	if (check(websocket_open(&socket, "/echo?proto=first", offer_x_one, 1, false, 1024, false, &status) == CR_SUCCESS, "11: connected")) {
+		proto_thread_args args;
+		memset(&args, 0, sizeof(args));
+		args.socket        = socket;
+		test_thread thread = thread_start(proto_ask_while_waiting, &args);
+		expect(crnet_websocket_recv(socket, buffer, sizeof(buffer), 300, &received, &type, &complete), CR_RESULT_NET_TIMED_OUT, "11: a recv waits 300 ms");
+		crnet_websocket_send(socket, CRNET_WEBSOCKET_MESSAGE_TEXT, "beside", 6, PATIENCE_MS);
+		websocket_read_message(socket, buffer, sizeof(buffer), &size, &type, PATIENCE_MS);
+		test_atomic_store(&args.stop, 1);
+		thread_join(thread);
+		check(args.asked > 0 && args.wrong == 0, "11: asked %d times beside it, the same answer each time", (int)args.asked);
+	}
+	crnet_websocket_destroy(socket);
+}
+
 static test_thread_result TEST_THREAD_CALL abort_websocket_later(void *argument) {
 	sleep_ms(300);
 	crnet_websocket_abort((crnet_websocket)argument);
@@ -2148,7 +2482,7 @@ static void test_websocket(void) {
 	expect(crnet_websocket_send(socket, CRNET_WEBSOCKET_MESSAGE_TEXT, "x", 1, PATIENCE_MS), CR_RESULT_NET_INVALID_WEBSOCKET, "send before connect");
 	crnet_websocket_destroy(socket);
 
-	if (!expect(websocket_open(&socket, "/echo", false, 1024 * 1024, false, &status), CR_SUCCESS, "connect to ws://.../echo")) {
+	if (!expect(websocket_open(&socket, "/echo", NULL, 0, false, 1024 * 1024, false, &status), CR_SUCCESS, "connect to ws://.../echo")) {
 		crnet_websocket_get_error(socket, CRNET_ERROR_SIDE_RECEIVING, &error);
 		note_error("connect", &error);
 		crnet_websocket_destroy(socket);
@@ -2186,7 +2520,7 @@ static void test_websocket(void) {
 	    CR_FAILED(websocket_read_message(socket, buffer, sizeof(buffer), &size, &type, PATIENCE_MS))) {
 		note("refusing that text ended the connection on this stack; reconnecting");
 		crnet_websocket_destroy(socket);
-		websocket_open(&socket, "/echo", false, 1024 * 1024, false, &status);
+		websocket_open(&socket, "/echo", NULL, 0, false, 1024 * 1024, false, &status);
 	}
 
 	// A message taken in pieces through a small buffer.
@@ -2251,7 +2585,7 @@ static void test_websocket(void) {
 	crnet_websocket_destroy(socket);
 
 	// This side closes: the end of the connection there and then.
-	if (!CR_FAILED(websocket_open(&socket, "/echo", false, 1024 * 1024, false, &status))) {
+	if (!CR_FAILED(websocket_open(&socket, "/echo", NULL, 0, false, 1024 * 1024, false, &status))) {
 		crnet_websocket_send(socket, CRNET_WEBSOCKET_MESSAGE_TEXT, "unread", 6, PATIENCE_MS);
 		sleep_ms(300); // its echo has arrived and is not received
 		expect(crnet_websocket_close(socket, 1000, "done"), CR_SUCCESS, "close from this side, with an echo unread");
@@ -2265,7 +2599,7 @@ static void test_websocket(void) {
 	}
 
 	// A message over the limit.
-	if (!CR_FAILED(websocket_open(&socket, "/echo", false, 1024, false, &status))) {
+	if (!CR_FAILED(websocket_open(&socket, "/echo", NULL, 0, false, 1024, false, &status))) {
 		crnet_websocket_send(socket, CRNET_WEBSOCKET_MESSAGE_TEXT, "send:5000", 9, PATIENCE_MS);
 		CR_RESULT result = CR_SUCCESS;
 		complete          = false;
@@ -2278,17 +2612,17 @@ static void test_websocket(void) {
 	}
 
 	// Redirects and refusals of the opening request.
-	expect(websocket_open(&socket, "/redirect", false, 1024, false, &status), CR_RESULT_NET_WS_UPGRADE_REFUSED, "an opening request answered with a redirect, not following");
+	expect(websocket_open(&socket, "/redirect", NULL, 0, false, 1024, false, &status), CR_RESULT_NET_WS_UPGRADE_REFUSED, "an opening request answered with a redirect, not following");
 	check(status == 302, "its status is the 302 (%u)", status);
 	crnet_websocket_destroy(socket);
 #if defined(__linux__)
 	// libcurl never follows a WebSocket redirect: a known problem in crnet.h.
-	CR_RESULT followed = websocket_open(&socket, "/redirect", false, 1024, true, &status);
+	CR_RESULT followed = websocket_open(&socket, "/redirect", NULL, 0, false, 1024, true, &status);
 	if (followed == CR_RESULT_NET_WS_UPGRADE_REFUSED && status == 302) {
 		note("the same, following: handed back as the 302 on this stack (known problem)");
 	} else if (expect(followed, CR_SUCCESS, "the same, following")) {
 #else
-	if (expect(websocket_open(&socket, "/redirect", false, 1024, true, &status), CR_SUCCESS, "the same, following")) {
+	if (expect(websocket_open(&socket, "/redirect", NULL, 0, false, 1024, true, &status), CR_SUCCESS, "the same, following")) {
 #endif
 		crnet_websocket_send(socket, CRNET_WEBSOCKET_MESSAGE_TEXT, "moved", 5, PATIENCE_MS);
 		expect(websocket_read_message(socket, buffer, sizeof(buffer), &size, &type, PATIENCE_MS), CR_SUCCESS, "and the socket is connected to where it led");
@@ -2297,12 +2631,12 @@ static void test_websocket(void) {
 		note_error("followed redirect", &error);
 	}
 	crnet_websocket_destroy(socket);
-	expect(websocket_open(&socket, "/refuse", false, 1024, false, &status), CR_RESULT_NET_WS_UPGRADE_REFUSED, "an opening request answered with 401");
+	expect(websocket_open(&socket, "/refuse", NULL, 0, false, 1024, false, &status), CR_RESULT_NET_WS_UPGRADE_REFUSED, "an opening request answered with 401");
 	check(status == 401, "its status is the 401 (%u)", status);
 	crnet_websocket_destroy(socket);
 
 	// wss, with the certificate as the root.
-	if (expect(websocket_open(&socket, "/echo", true, 1024 * 1024, false, &status), CR_SUCCESS, "connect to wss://localhost/echo with the certificate as root")) {
+	if (expect(websocket_open(&socket, "/echo", NULL, 0, true, 1024 * 1024, false, &status), CR_SUCCESS, "connect to wss://localhost/echo with the certificate as root")) {
 		crnet_websocket_send(socket, CRNET_WEBSOCKET_MESSAGE_TEXT, "secure", 6, PATIENCE_MS);
 		expect(websocket_read_message(socket, buffer, sizeof(buffer), &size, &type, PATIENCE_MS), CR_SUCCESS, "and an echo over it");
 	} else {
@@ -2329,7 +2663,7 @@ static void test_websocket(void) {
 	}
 
 	// Abort from another thread.
-	if (!CR_FAILED(websocket_open(&socket, "/echo", false, 1024, false, &status))) {
+	if (!CR_FAILED(websocket_open(&socket, "/echo", NULL, 0, false, 1024, false, &status))) {
 		test_thread thread = thread_start(abort_websocket_later, socket);
 		before             = now_ms();
 		CR_RESULT result  = crnet_websocket_recv(socket, buffer, sizeof(buffer), CRNET_WAIT_FOREVER, &received, &type, &complete);
@@ -2339,6 +2673,8 @@ static void test_websocket(void) {
 		check(waited < 2500, "it came back promptly (%llu ms)", (unsigned long long)waited);
 		crnet_websocket_destroy(socket);
 	}
+
+	test_websocket_protocol();
 }
 
 #endif // CRNET_EXT_WEBSOCKET
@@ -2750,7 +3086,7 @@ static void resumable_http(crnet_wait_set set, crnet_wait_set other_set) {
 
 #if CRNET_EXT_WEBSOCKET
 
-static crnet_websocket_connect_desc websocket_desc(char *url, size_t capacity, const char *path, bool secure, uint32_t timeout_ms, crnet_tls_certificate *root) {
+static crnet_websocket_connect_desc websocket_desc(char *url, size_t capacity, const char *path, const crnet_header *headers, uint32_t header_count, bool secure, uint32_t timeout_ms, crnet_tls_certificate *root) {
 	snprintf(url, capacity, "%s://%s:%d%s", secure ? "wss" : "ws", secure ? "localhost" : "127.0.0.1", secure ? g_server.wss_port : g_server.ws_port, path);
 	crnet_websocket_connect_desc desc;
 	memset(&desc, 0, sizeof(desc));
@@ -2759,6 +3095,8 @@ static crnet_websocket_connect_desc websocket_desc(char *url, size_t capacity, c
 	desc.timeout_ms       = timeout_ms;
 	desc.max_message_size = 128ull * 1024 * 1024;
 	desc.proxy.mode       = CRNET_PROXY_NONE;
+	desc.headers          = headers;
+	desc.header_count     = header_count;
 	if (root) {
 		desc.tls.trust      = CRNET_TLS_TRUST_ROOTS;
 		desc.tls.roots      = root;
@@ -2832,7 +3170,7 @@ static void resumable_websocket(crnet_wait_set set) {
 	expect(crnet_wait_set_add_websocket(set, socket, CRNET_WAIT_FOR_INCOMING, &tag), CR_RESULT_NET_INVALID_WEBSOCKET, "a WebSocket never connected isn't taken by a wait set");
 	char path[64];
 	snprintf(path, sizeof(path), "/slow-upgrade?ms=%u", RESUMABLE_HELD_MS);
-	crnet_websocket_connect_desc desc = websocket_desc(url, sizeof(url), path, false, CRNET_NO_WAIT, NULL);
+	crnet_websocket_connect_desc desc = websocket_desc(url, sizeof(url), path, NULL, 0, false, CRNET_NO_WAIT, NULL);
 	longest_reset();
 	CR_RESULT result = TIMED("crnet_websocket_connect", crnet_websocket_connect(socket, &desc, &status));
 	expect(result, CR_RESULT_NET_TIMED_OUT, "connect with CRNET_NO_WAIT begins the opening and returns (the 101 held back 1 s)");
@@ -2861,7 +3199,7 @@ static void resumable_websocket(crnet_wait_set set) {
 	// server's reading up) and checks each message itself.
 	{
 		crnet_websocket sink = NULL;
-		crnet_websocket_connect_desc sink_desc = websocket_desc(url, sizeof(url), "/sink", false, PATIENCE_MS, NULL);
+		crnet_websocket_connect_desc sink_desc = websocket_desc(url, sizeof(url), "/sink", NULL, 0, false, PATIENCE_MS, NULL);
 		crnet_websocket_create(g_instance, &sink);
 		const int    count = 16;
 		const size_t size  = 256 * 1024;
@@ -3013,7 +3351,7 @@ static void resumable_websocket(crnet_wait_set set) {
 
 	// Destroyed with a message in flight: dropped, nothing left behind.
 	socket = NULL;
-	desc   = websocket_desc(url, sizeof(url), "/echo", false, PATIENCE_MS, NULL);
+	desc   = websocket_desc(url, sizeof(url), "/echo", NULL, 0, false, PATIENCE_MS, NULL);
 	crnet_websocket_create(g_instance, &socket);
 	if (expect(crnet_websocket_connect(socket, &desc, &status), CR_SUCCESS, "connect with a limit, as before")) {
 		crnet_websocket_send(socket, CRNET_WEBSOCKET_MESSAGE_TEXT, "pause:500", 9, PATIENCE_MS);
@@ -3026,7 +3364,7 @@ static void resumable_websocket(crnet_wait_set set) {
 	// Refusals, reported by the continuing call.
 	{
 		socket = NULL;
-		desc   = websocket_desc(url, sizeof(url), "/refuse", false, CRNET_NO_WAIT, NULL);
+		desc   = websocket_desc(url, sizeof(url), "/refuse", NULL, 0, false, CRNET_NO_WAIT, NULL);
 		crnet_websocket_create(g_instance, &socket);
 		result = crnet_websocket_connect(socket, &desc, &status);
 		if (result == CR_RESULT_NET_TIMED_OUT)
@@ -3037,7 +3375,7 @@ static void resumable_websocket(crnet_wait_set set) {
 		crnet_websocket_destroy(socket);
 
 		socket = NULL;
-		desc   = websocket_desc(url, sizeof(url), "/echo", true, CRNET_NO_WAIT, NULL);
+		desc   = websocket_desc(url, sizeof(url), "/echo", NULL, 0, true, CRNET_NO_WAIT, NULL);
 		crnet_websocket_create(g_instance, &socket);
 		result = crnet_websocket_connect(socket, &desc, &status);
 		if (result == CR_RESULT_NET_TIMED_OUT) {
@@ -3058,7 +3396,7 @@ static void resumable_websocket(crnet_wait_set set) {
 	{
 		socket = NULL;
 		snprintf(path, sizeof(path), "/slow-upgrade?ms=3000");
-		desc = websocket_desc(url, sizeof(url), path, false, CRNET_NO_WAIT, NULL);
+		desc = websocket_desc(url, sizeof(url), path, NULL, 0, false, CRNET_NO_WAIT, NULL);
 		crnet_websocket_create(g_instance, &socket);
 		crnet_websocket_connect(socket, &desc, &status);
 		test_thread thread = thread_start(abort_websocket_later_long, socket);
@@ -3072,7 +3410,7 @@ static void resumable_websocket(crnet_wait_set set) {
 		crnet_websocket_destroy(socket);
 
 		socket = NULL;
-		desc   = websocket_desc(url, sizeof(url), "/echo", false, PATIENCE_MS, NULL);
+		desc   = websocket_desc(url, sizeof(url), "/echo", NULL, 0, false, PATIENCE_MS, NULL);
 		crnet_websocket_create(g_instance, &socket);
 		if (!CR_FAILED(crnet_websocket_connect(socket, &desc, &status))) {
 			crnet_websocket_send(socket, CRNET_WEBSOCKET_MESSAGE_TEXT, "pause:3000", 10, PATIENCE_MS);
@@ -6442,7 +6780,7 @@ static CR_RESULT ap_create_with(const CR_STRUCT_BASE *chain, CRNET_PROXY proxy_m
 	}
 #if CRNET_EXT_WEBSOCKET
 	char                         url[128];
-	crnet_websocket_connect_desc desc = websocket_desc(url, sizeof(url), "/echo", false, PATIENCE_MS, NULL);
+	crnet_websocket_connect_desc desc = websocket_desc(url, sizeof(url), "/echo", NULL, 0, false, PATIENCE_MS, NULL);
 	desc.base.next                    = chain;
 	desc.proxy.mode                   = proxy_mode;
 	if (proxy_mode == CRNET_PROXY_EXPLICIT)
@@ -7243,7 +7581,7 @@ struct ap_ws {
 static void ap_ws_connect(crnet_address_policy_desc *policy, const char *url, bool follow, crnet_wait_set set, struct ap_ws *out, crnet_websocket *keep) {
 	memset(out, 0, sizeof(*out));
 	char                         unused[64];
-	crnet_websocket_connect_desc desc = websocket_desc(unused, sizeof(unused), "/echo", false, set ? CRNET_NO_WAIT : PATIENCE_MS, NULL);
+	crnet_websocket_connect_desc desc = websocket_desc(unused, sizeof(unused), "/echo", NULL, 0, false, set ? CRNET_NO_WAIT : PATIENCE_MS, NULL);
 	desc.url                          = url;
 	desc.follow_redirects             = follow;
 	desc.base.next                    = policy ? &policy->base : NULL;
@@ -7698,9 +8036,692 @@ static void test_address_policy(void) {
 		g_no_check_ran = true;
 }
 
+// --------------------------------------------------------------------------
+// TLS floor (card S107; carrottus/drafts/built/crnet_tls_floor_draft.h,
+// "Tests", 1 to 10). Against the server's listeners pinned to TLS 1.2 and
+// 1.1 (tls12_*, tls11_*), its default ones (1.3 where the system allows)
+// and its plain ones.
+// --------------------------------------------------------------------------
+
+#define TF_NOT_FOUND    1u
+#define TF_NOT_MET      2u
+#define TF_SET_FAILS    4u
+#define TF_PREREQ_BELOW 8u
+#define TF_QUERY_FAILS  16u
+#define TF_SET_REFUSED  32u
+
+#if !defined(__APPLE__) && !defined(_WIN32) && _DEBUG
+#define TF_SEAMS 1
+void crnet_curl___testing_tls_floor_next_create(crnet_instance instance, uint32_t flags);
+void crnet_curl___testing_tls_floor_client(crnet_http_client client, uint32_t flags);
+#if CRNET_EXT_WEBSOCKET
+void crnet_curl___testing_tls_floor_websocket(crnet_websocket socket, uint32_t flags);
+#endif
+#elif defined(_WIN32) && _DEBUG
+#define TF_SEAMS 1
+void crnet_winhttp___testing_tls_floor_next_create(crnet_instance instance, uint32_t flags);
+#else
+#define TF_SEAMS 0
+#endif
+
+static crnet_tls_floor_desc tf_floor(CRNET_TLS_VERSION version) {
+	crnet_tls_floor_desc floor;
+	memset(&floor, 0, sizeof(floor));
+	floor.base.type       = CR_STRUCT_TYPE_NET_TLS_FLOOR_DESC;
+	floor.minimum_version = version;
+	return floor;
+}
+
+/* One pinned listener's counts after its handshakes: HTTP requests and
+ * WebSocket openings answered 101. */
+struct tf_counts {
+	long requests, upgrades;
+};
+
+static bool tf_counts_read(const char *name, struct tf_counts *out) {
+	char body[4096];
+	char key[64];
+	if (!server_stat_text(body, sizeof(body)))
+		return false;
+	snprintf(key, sizeof(key), "requests_%s", name);
+	out->requests = stat_value(body, key);
+	snprintf(key, sizeof(key), "ws_upgrades_%s", name);
+	out->upgrades = stat_value(body, key);
+	return out->requests >= 0 && out->upgrades >= 0;
+}
+
+/* An HTTP client on `instance` with the server's certificate as its one
+ * root (so only the floor can turn a pinned listener away), proxy NONE,
+ * and `chain` on its desc. */
+static CR_RESULT tf_client_on(crnet_instance instance, const CR_STRUCT_BASE *chain, crnet_http_client *out_client) {
+	crnet_tls_certificate  root = {g_server.cert_der, g_server.cert_der_size};
+	crnet_http_client_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type      = CR_STRUCT_TYPE_NET_HTTP_CLIENT_DESC;
+	desc.base.next      = chain;
+	desc.proxy.mode     = CRNET_PROXY_NONE;
+	desc.tls.trust      = CRNET_TLS_TRUST_ROOTS;
+	desc.tls.roots      = &root;
+	desc.tls.root_count = 1;
+	*out_client         = (crnet_http_client)(uintptr_t)1; // a refusal sets it NULL
+	return crnet_http_client_create(instance, &desc, out_client);
+}
+
+static CR_RESULT tf_client(const CR_STRUCT_BASE *chain, crnet_http_client *out_client) { return tf_client_on(g_instance, chain, out_client); }
+
+static void tf_url(char *out, size_t capacity, const char *scheme, int port, const char *path) {
+	const bool secure = strcmp(scheme, "https") == 0 || strcmp(scheme, "wss") == 0;
+	snprintf(out, capacity, "%s://%s:%d%s", scheme, secure ? "localhost" : "127.0.0.1", port, path);
+}
+
+/* What a GET came to: the failing call's result (or CR_SUCCESS), which
+ * call, the status and body, and the transfer's error. */
+struct tf_get {
+	CR_RESULT   result;
+	const char *failed_in;
+	uint32_t    status;
+	char        body[64];
+	crnet_error error;
+};
+
+/* A GET of `url` on `client`: a start with PATIENCE_MS, or with
+ * CRNET_NO_WAIT and then receive_response carrying it on. */
+static void tf_get_run(crnet_http_client client, const char *url, bool follow, bool no_wait, struct tf_get *out) {
+	memset(out, 0, sizeof(*out));
+	crnet_http_transfer_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type        = CR_STRUCT_TYPE_NET_HTTP_TRANSFER_DESC;
+	desc.method           = "GET";
+	desc.url              = url;
+	desc.follow_redirects = follow;
+	desc.timeout_ms       = no_wait ? CRNET_NO_WAIT : PATIENCE_MS;
+	crnet_http_transfer transfer = NULL;
+	out->failed_in               = "create";
+	out->result                  = crnet_http_transfer_create(client, &transfer);
+	if (!CR_FAILED(out->result)) {
+		out->failed_in = "start";
+		out->result    = crnet_http_transfer_start(transfer, &desc);
+		if (no_wait && out->result == CR_RESULT_NET_TIMED_OUT) {
+			out->failed_in = "receive_response";
+			out->result    = crnet_http_transfer_receive_response(transfer, PATIENCE_MS);
+		} else if (!CR_FAILED(out->result)) {
+			out->failed_in = "receive_response";
+			out->result    = crnet_http_transfer_receive_response(transfer, PATIENCE_MS);
+		}
+	}
+	if (!CR_FAILED(out->result)) {
+		out->failed_in = "recv";
+		out->status    = crnet_http_transfer_get_status(transfer);
+		size_t size    = 0;
+		for (;;) {
+			uint64_t got = 0;
+			out->result  = crnet_http_transfer_recv(transfer, out->body + size, sizeof(out->body) - 1 - size, PATIENCE_MS, &got);
+			if (CR_FAILED(out->result) || got == 0)
+				break;
+			size += (size_t)got;
+			if (size == sizeof(out->body) - 1)
+				break;
+		}
+		out->body[size] = '\0';
+	}
+	if (!CR_FAILED(out->result))
+		out->failed_in = NULL;
+	crnet_http_transfer_get_error(transfer, &out->error);
+	crnet_http_transfer_destroy(transfer);
+}
+
+/* A client with `chain`, one GET of `url`, the client destroyed. */
+static void tf_get_with(const CR_STRUCT_BASE *chain, const char *url, bool follow, bool no_wait, struct tf_get *out) {
+	crnet_http_client client = NULL;
+	CR_RESULT         made   = tf_client(chain, &client);
+	if (CR_FAILED(made)) {
+		memset(out, 0, sizeof(*out));
+		out->result    = made;
+		out->failed_in = "crnet_http_client_create";
+		return;
+	}
+	tf_get_run(client, url, follow, no_wait, out);
+	crnet_http_client_destroy(client);
+}
+
+static bool tf_get_ok(const struct tf_get *g, const char *what) {
+	const bool ok = g->result == CR_SUCCESS && g->status == 200 && strcmp(g->body, "hello") == 0;
+	check(ok, "%s: %s%s%s, status %u, \"%s\"", what, cr_result_str(g->result), g->failed_in ? " from " : "", g->failed_in ? g->failed_in : "", g->status, g->body);
+	if (!ok)
+		note_error(what, &g->error);
+	return ok;
+}
+
+static void tf_get_refused(const struct tf_get *g, CR_RESULT want, const char *what) {
+	check(g->result == want, "%s: %s from %s (want %s)", what, cr_result_str(g->result), g->failed_in ? g->failed_in : "-", cr_result_str(want));
+	note_error(what, &g->error);
+}
+
+#if CRNET_EXT_WEBSOCKET
+/* What a WebSocket opening came to. */
+struct tf_ws {
+	CR_RESULT   result;
+	uint32_t    status;
+	crnet_error error;
+};
+
+/* A connect of `url` with `chain` on a new socket (or `*io_socket` when it
+ * isn't NULL, which is then kept), with the server's certificate as its
+ * one root: blocking, or with CRNET_NO_WAIT and the continue carrying it
+ * on. */
+static void tf_ws_on(crnet_instance instance, crnet_websocket *io_socket, const CR_STRUCT_BASE *chain, const char *url, bool follow, bool no_wait, struct tf_ws *out) {
+	memset(out, 0, sizeof(*out));
+	crnet_tls_certificate        root = {g_server.cert_der, g_server.cert_der_size};
+	char                         unused[64];
+	crnet_websocket_connect_desc desc = websocket_desc(unused, sizeof(unused), "/echo", NULL, 0, true, no_wait ? CRNET_NO_WAIT : PATIENCE_MS, &root);
+	desc.url                          = url;
+	desc.follow_redirects             = follow;
+	desc.base.next                    = chain;
+	crnet_websocket socket            = io_socket ? *io_socket : NULL;
+	if (!socket) {
+		out->result = crnet_websocket_create(instance, &socket);
+		if (CR_FAILED(out->result))
+			return;
+	}
+	out->result = crnet_websocket_connect(socket, &desc, &out->status);
+	if (no_wait) {
+		const uint64_t until = now_ms() + PATIENCE_MS;
+		while (out->result == CR_RESULT_NET_TIMED_OUT && now_ms() < until) {
+			sleep_ms(5);
+			out->result = crnet_websocket_connect_continue(socket, CRNET_NO_WAIT, &out->status);
+		}
+	}
+	crnet_websocket_get_error(socket, CRNET_ERROR_SIDE_RECEIVING, &out->error);
+	if (io_socket)
+		*io_socket = socket;
+	else
+		crnet_websocket_destroy(socket);
+}
+
+static void tf_ws(const CR_STRUCT_BASE *chain, const char *url, bool follow, bool no_wait, struct tf_ws *out) { tf_ws_on(g_instance, NULL, chain, url, follow, no_wait, out); }
+
+static void tf_ws_expect(const struct tf_ws *w, CR_RESULT want, const char *what) {
+	check(w->result == want, "%s: %s, status %u (want %s)", what, cr_result_str(w->result), w->status, cr_result_str(want));
+	if (w->result != CR_SUCCESS)
+		note_error(what, &w->error);
+}
+#endif
+
+/* Test 1: floor 1.3 against the 1.2 listeners. */
+static void tf_below(void) {
+	crnet_tls_floor_desc floor = tf_floor(CRNET_TLS_VERSION_1_3);
+	struct tf_counts     before, after;
+	const bool           counted = tf_counts_read("tls12", &before);
+	char                 url[256];
+	struct tf_get        g;
+	tf_url(url, sizeof(url), "https", g_server.tls12_https_port, "/hello");
+	tf_get_with(&floor.base, url, false, false, &g);
+	tf_get_refused(&g, CR_RESULT_NET_TLS_FAILED, "1: floor 1.3, the 1.2 HTTPS listener");
+	check(g.failed_in && strcmp(g.failed_in, "start") == 0, "1: refused by crnet_http_transfer_start() (%s)", g.failed_in ? g.failed_in : "-");
+	check(g.error.result != CR_SUCCESS, "1: the stack's error is recorded (%s %lld)", source_name(g.error.source), (long long)g.error.code);
+	tf_get_with(&floor.base, url, false, true, &g);
+	tf_get_refused(&g, CR_RESULT_NET_TLS_FAILED, "1: the same, its start with CRNET_NO_WAIT");
+	check(g.failed_in && strcmp(g.failed_in, "receive_response") == 0, "1: refused by crnet_http_transfer_receive_response() (%s)", g.failed_in ? g.failed_in : "-");
+#if CRNET_EXT_WEBSOCKET
+	struct tf_ws w;
+	tf_url(url, sizeof(url), "wss", g_server.tls12_wss_port, "/echo");
+	tf_ws(&floor.base, url, false, false, &w);
+	tf_ws_expect(&w, CR_RESULT_NET_TLS_FAILED, "1: floor 1.3, the 1.2 WSS listener");
+	check(w.error.result != CR_SUCCESS, "1: the stack's error is recorded (%s %lld)", source_name(w.error.source), (long long)w.error.code);
+	tf_ws(&floor.base, url, false, true, &w);
+	tf_ws_expect(&w, CR_RESULT_NET_TLS_FAILED, "1: the same, connect with CRNET_NO_WAIT and continue");
+#endif
+	if (counted && tf_counts_read("tls12", &after))
+		check(after.requests == before.requests && after.upgrades == before.upgrades, "1: no request and no upgrade counted (%ld, %ld)", after.requests - before.requests,
+		      after.upgrades - before.upgrades);
+	else
+		check(false, "1: the server's counts");
+}
+
+/* Test 2: a floor the server meets, and a floor with nothing to act on. */
+static void tf_met(void) {
+	crnet_tls_floor_desc floor12 = tf_floor(CRNET_TLS_VERSION_1_2);
+	crnet_tls_floor_desc floor13 = tf_floor(CRNET_TLS_VERSION_1_3);
+	char                 url[256];
+	struct tf_get        g;
+	tf_url(url, sizeof(url), "https", g_server.tls12_https_port, "/hello");
+	tf_get_with(&floor12.base, url, false, false, &g);
+	tf_get_ok(&g, "2: floor 1.2, the 1.2 HTTPS listener");
+	tf_url(url, sizeof(url), "https", g_server.https_port, "/hello");
+	tf_get_with(&floor13.base, url, false, false, &g);
+	tf_get_ok(&g, "2: floor 1.3, the default HTTPS listener (1.3)");
+	tf_url(url, sizeof(url), "http", g_server.http_port, "/hello");
+	tf_get_with(&floor13.base, url, false, false, &g);
+	tf_get_ok(&g, "2: floor 1.3 on http://: nothing to act on");
+#if CRNET_EXT_WEBSOCKET
+	struct tf_ws w;
+	tf_url(url, sizeof(url), "wss", g_server.tls12_wss_port, "/echo");
+	tf_ws(&floor12.base, url, false, false, &w);
+	tf_ws_expect(&w, CR_SUCCESS, "2: floor 1.2, the 1.2 WSS listener");
+	tf_url(url, sizeof(url), "wss", g_server.wss_port, "/echo");
+	tf_ws(&floor13.base, url, false, false, &w);
+	tf_ws_expect(&w, CR_SUCCESS, "2: floor 1.3, the default WSS listener (1.3)");
+	tf_url(url, sizeof(url), "ws", g_server.ws_port, "/echo");
+	tf_ws(&floor13.base, url, false, false, &w);
+	tf_ws_expect(&w, CR_SUCCESS, "2: floor 1.3 on ws://: nothing to act on");
+#endif
+}
+
+/* Test 3: floor 1.2 against the 1.1 listeners. */
+static void tf_tls11(void) {
+	if (!g_server.tls11_https_port) {
+		note("3: skipped, not verified here: the server's Python and OpenSSL complete no TLS 1.1 handshake with themselves");
+		return;
+	}
+	crnet_tls_floor_desc floor = tf_floor(CRNET_TLS_VERSION_1_2);
+	char                 url[256];
+	struct tf_get        g;
+	tf_url(url, sizeof(url), "https", g_server.tls11_https_port, "/hello");
+	tf_get_with(NULL, url, false, false, &g);
+	const bool absent_reached = g.result == CR_SUCCESS;
+	note("3: no floor, the 1.1 HTTPS listener: %s (the stack's own floor%s)", cr_result_str(g.result), absent_reached ? " takes 1.1" : " refuses 1.1");
+	tf_get_with(&floor.base, url, false, false, &g);
+	tf_get_refused(&g, CR_RESULT_NET_TLS_FAILED, "3: floor 1.2, the 1.1 HTTPS listener");
+	if (absent_reached)
+		note("3: the floor turned away what the stack alone took: its effect seen");
+#if CRNET_EXT_WEBSOCKET
+	struct tf_ws w;
+	tf_url(url, sizeof(url), "wss", g_server.tls11_wss_port, "/echo");
+	tf_ws(NULL, url, false, false, &w);
+	note("3: no floor, the 1.1 WSS listener: %s", cr_result_str(w.result));
+	const bool ws_absent_reached = w.result == CR_SUCCESS;
+	tf_ws(&floor.base, url, false, false, &w);
+	tf_ws_expect(&w, CR_RESULT_NET_TLS_FAILED, "3: floor 1.2, the 1.1 WSS listener");
+	if (ws_absent_reached)
+		note("3: the WebSocket's floor's effect seen");
+#endif
+}
+
+/* Test 4's one case: `chain` on an HTTP client desc, then (`ws`) on a
+ * WebSocket connect desc with a ws:// URL; every refusal leaves the out
+ * handle NULL, and a refused connect leaves the socket connectable. */
+static void tf_case(const CR_STRUCT_BASE *chain, CR_RESULT want, const char *what) {
+	crnet_http_client client = NULL;
+	CR_RESULT         got    = tf_client(chain, &client);
+	check(got == want, "4: client, %s: %s (want %s)", what, cr_result_str(got), cr_result_str(want));
+	if (CR_FAILED(got))
+		check(client == NULL, "4: client, %s: no client handed out", what);
+	crnet_http_client_destroy(CR_FAILED(got) ? NULL : client);
+#if CRNET_EXT_WEBSOCKET
+	char            url[256];
+	struct tf_ws    w;
+	crnet_websocket socket = NULL;
+	tf_url(url, sizeof(url), "ws", g_server.ws_port, "/echo");
+	tf_ws_on(g_instance, &socket, chain, url, false, false, &w);
+	check(w.result == want, "4: WebSocket (ws://), %s: %s (want %s)", what, cr_result_str(w.result), cr_result_str(want));
+	if (CR_FAILED(want) && socket) {
+		tf_ws_on(g_instance, &socket, NULL, url, false, false, &w);
+		check(w.result == CR_SUCCESS, "4: WebSocket, %s: the refused connect didn't count, the socket connects after (%s)", what, cr_result_str(w.result));
+	}
+	crnet_websocket_destroy(socket);
+#endif
+}
+
+/* Test 4: the checks and their order. */
+static void tf_checks(void) {
+	static const uint32_t bad[] = {0, 0x0301, 0x0302, 0x0305, 2};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+		crnet_tls_floor_desc floor = tf_floor((CRNET_TLS_VERSION)bad[i]);
+		char                 what[64];
+		snprintf(what, sizeof(what), "minimum_version 0x%04x", (unsigned)bad[i]);
+		tf_case(&floor.base, CR_RESULT_DESC_INVALID_PARAMETERS, what);
+	}
+	{
+		crnet_tls_floor_desc first  = tf_floor(CRNET_TLS_VERSION_1_2);
+		crnet_tls_floor_desc second = tf_floor((CRNET_TLS_VERSION)2);
+		first.base.next             = &second.base;
+		tf_case(&first.base, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "two floors, the second bad");
+	}
+	{
+		crnet_tls_floor_desc floor = tf_floor(CRNET_TLS_VERSION_1_2);
+		CR_STRUCT_BASE       zero  = {(CR_STRUCT_TYPE)0, NULL};
+		floor.base.next            = &zero;
+		tf_case(&floor.base, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "a type-0 struct beside a floor");
+	}
+	if ((int)AP_EARLIEST > (int)CRNET_ADDRESS_CHECK_BEFORE_CONNECT) {
+		crnet_tls_floor_desc      floor  = tf_floor((CRNET_TLS_VERSION)2);
+		crnet_address_policy_desc policy = ap_policy(CRNET_ADDRESS_CLASS_PRIVATE, (CRNET_ADDRESS_CHECK)((int)AP_EARLIEST - 1));
+		floor.base.next                  = &policy.base;
+		tf_case(&floor.base, CR_RESULT_DESC_INVALID_PARAMETERS, "a bad floor beside a policy the stack can't check: DESC_INVALID_PARAMETERS first");
+	} else {
+		note("4: no policy %s can't check (its earliest is BEFORE_CONNECT): that case isn't made here", AP_STACK);
+	}
+	{
+		crnet_tls_floor_desc      floor  = tf_floor(CRNET_TLS_VERSION_1_2);
+		crnet_address_policy_desc policy = ap_policy(CRNET_ADDRESS_CLASS_PRIVATE, AP_EARLIEST);
+		floor.base.next                  = &policy.base;
+		tf_case(&floor.base, CR_SUCCESS, "a floor, then a policy");
+		floor.base.next  = NULL;
+		policy.base.next = &floor.base;
+		tf_case(&policy.base, CR_SUCCESS, "a policy, then a floor");
+		policy.base.next = NULL;
+		tf_case(&floor.base, CR_SUCCESS, "a floor alone, on http:// and ws://");
+	}
+}
+
+/* Test 5: a followed redirect's hop is held to the floor. */
+static void tf_redirects(void) {
+	crnet_tls_floor_desc floor = tf_floor(CRNET_TLS_VERSION_1_3);
+	struct tf_counts     before, after;
+	const bool           counted = tf_counts_read("tls12", &before);
+	char                 target[256], encoded[512], url[1024];
+	struct tf_get        g;
+	tf_url(target, sizeof(target), "https", g_server.tls12_https_port, "/hello");
+	ap_encode(encoded, sizeof(encoded), target);
+	snprintf(url, sizeof(url), "http://127.0.0.1:%d/redirect-to?u=%s", g_server.http_port, encoded);
+	tf_get_with(&floor.base, url, true, false, &g);
+	tf_get_refused(&g, CR_RESULT_NET_TLS_FAILED, "5: floor 1.3, http:// redirected to the 1.2 HTTPS listener");
+#if CRNET_EXT_WEBSOCKET
+	struct tf_ws w;
+	tf_url(target, sizeof(target), "wss", g_server.tls12_wss_port, "/echo");
+	ap_encode(encoded, sizeof(encoded), target);
+	snprintf(url, sizeof(url), "ws://127.0.0.1:%d/redirect-to?u=%s", g_server.ws_port, encoded);
+	tf_ws(&floor.base, url, true, false, &w);
+#if !defined(__APPLE__) && !defined(_WIN32)
+	// libcurl follows no WebSocket redirect (crnet.h): the 3xx comes back.
+	check(w.result == CR_RESULT_NET_WS_UPGRADE_REFUSED && w.status >= 300 && w.status < 400, "5: ws:// redirected, on libcurl: %s, status %u (the 3xx handed back)",
+	      cr_result_str(w.result), w.status);
+#else
+	tf_ws_expect(&w, CR_RESULT_NET_TLS_FAILED, "5: floor 1.3, ws:// redirected to the 1.2 WSS listener");
+#endif
+#endif
+	if (counted && tf_counts_read("tls12", &after))
+		check(after.requests == before.requests && after.upgrades == before.upgrades, "5: no request and no upgrade counted on the 1.2 listeners");
+	else
+		check(false, "5: the server's counts");
+}
+
+/* Test 6: a connection kept by a client without a floor is no use to one
+ * with a floor. */
+static void tf_pool(void) {
+	crnet_tls_floor_desc floor = tf_floor(CRNET_TLS_VERSION_1_3);
+	char                 url[256];
+	tf_url(url, sizeof(url), "https", g_server.tls12_https_port, "/hello");
+	crnet_http_client open_client = NULL;
+	if (!expect(tf_client(NULL, &open_client), CR_SUCCESS, "6: a client without a floor"))
+		return;
+	struct tf_get g;
+	tf_get_run(open_client, url, false, false, &g);
+	tf_get_ok(&g, "6: it reaches the 1.2 listener and keeps the connection");
+	tf_get_with(&floor.base, url, false, false, &g);
+	tf_get_refused(&g, CR_RESULT_NET_TLS_FAILED, "6: then one with floor 1.3 asks the same server");
+	crnet_http_client_destroy(open_client);
+}
+
+/* Test 8: an injected out-of-memory at each allocation in turn, until the
+ * call succeeds; with a floor and without, the same count. */
+static int tf_sweep(const char *what, bool floored, bool websocket) {
+	crtest_allocator    tracker;
+	CR_ALLOCATOR        allocator = crtest_allocator_make(&tracker);
+	crnet_instance_desc desc      = instance_desc(&allocator);
+	crnet_instance      instance  = NULL;
+	crnet_error         error;
+	if (!expect(crnet_instance_create(&desc, &instance, &error), CR_SUCCESS, "8: a tracked instance"))
+		return -1;
+	crnet_tls_floor_desc  floor   = tf_floor(CRNET_TLS_VERSION_1_2);
+	const CR_STRUCT_BASE *chain   = floored ? &floor.base : NULL;
+	int                   refused = 0;
+	bool                  handles_null = true;
+	for (size_t n = 1; n < 1000; ++n) {
+		CR_RESULT result;
+		if (!websocket) {
+			crnet_http_client client = NULL;
+			tracker.refuse_only      = tracker.asked + n;
+			result                   = tf_client_on(instance, chain, &client);
+			tracker.refuse_only      = 0;
+			if (CR_FAILED(result))
+				handles_null = handles_null && client == NULL;
+			crnet_http_client_destroy(CR_FAILED(result) ? NULL : client);
+		} else {
+#if CRNET_EXT_WEBSOCKET
+			crnet_websocket socket = NULL;
+			if (CR_FAILED(crnet_websocket_create(instance, &socket)))
+				break;
+			char          url[256];
+			struct tf_ws  w;
+			tf_url(url, sizeof(url), "wss", g_server.tls12_wss_port, "/echo");
+			tracker.refuse_only = tracker.asked + n;
+			tf_ws_on(instance, &socket, chain, url, false, false, &w);
+			tracker.refuse_only = 0;
+			result              = w.result;
+			crnet_websocket_destroy(socket);
+#else
+			result = CR_SUCCESS;
+#endif
+		}
+		if (result == CR_SUCCESS)
+			break;
+		if (result != CR_RESULT_OUT_OF_MEMORY) {
+			check(false, "8: %s: allocation %zu refused came back %s", what, n, cr_result_str(result));
+			break;
+		}
+		++refused;
+	}
+	check(handles_null, "8: %s: every refusal left the out handle NULL", what);
+	crnet_instance_destroy(instance);
+	check(crtest_allocator_clean(&tracker), "8: %s: everything allocated was freed, with its size and alignment", what);
+	note("8: %s: %d allocations refused in turn before it succeeded", what, refused);
+	return refused;
+}
+
+static void tf_allocations(void) {
+	const int plain   = tf_sweep("crnet_http_client_create, no floor", false, false);
+	const int floored = tf_sweep("crnet_http_client_create, floor 1.2", true, false);
+	check(plain >= 0 && plain == floored, "8: a client's floor allocates nothing (%d and %d refusals)", plain, floored);
+#if CRNET_EXT_WEBSOCKET
+	const int ws_plain   = tf_sweep("crnet_websocket_connect, no floor", false, true);
+	const int ws_floored = tf_sweep("crnet_websocket_connect, floor 1.2", true, true);
+	check(ws_plain >= 0 && ws_plain == ws_floored, "8: a connect's floor allocates nothing (%d and %d refusals)", ws_plain, ws_floored);
+#endif
+}
+
+/* Test 9: the Debug seams. */
+static void tf_seams(void) {
+#if TF_SEAMS && !defined(_WIN32)
+	crnet_tls_floor_desc floor = tf_floor(CRNET_TLS_VERSION_1_2);
+	static const struct {
+		uint32_t    flag;
+		const char *what;
+	} finding[] = {{TF_NOT_FOUND, "OpenSSL's functions not found"}, {TF_NOT_MET, "no version at or above the floor"}};
+	char url[256];
+	for (size_t i = 0; i < sizeof(finding) / sizeof(finding[0]); ++i) {
+		crnet_curl___testing_tls_floor_next_create(g_instance, finding[i].flag);
+		crnet_http_client client = NULL;
+		CR_RESULT         got    = tf_client(&floor.base, &client);
+		check(got == CR_RESULT_NET_UNSUPPORTED && client == NULL, "9: %s: crnet_http_client_create %s, nothing made", finding[i].what, cr_result_str(got));
+		crnet_http_client_destroy(CR_FAILED(got) ? NULL : client);
+		got = tf_client(&floor.base, &client);
+		check(got == CR_SUCCESS, "9: %s: the seam is cleared by that create (%s)", finding[i].what, cr_result_str(got));
+		crnet_http_client_destroy(CR_FAILED(got) ? NULL : client);
+#if CRNET_EXT_WEBSOCKET
+		crnet_websocket socket = NULL;
+		struct tf_ws    w;
+		tf_url(url, sizeof(url), "wss", g_server.tls12_wss_port, "/echo");
+		if (expect(crnet_websocket_create(g_instance, &socket), CR_SUCCESS, "9: a socket")) {
+			crnet_curl___testing_tls_floor_next_create(g_instance, finding[i].flag);
+			tf_ws_on(g_instance, &socket, &floor.base, url, false, false, &w);
+			check(w.result == CR_RESULT_NET_UNSUPPORTED, "9: %s: crnet_websocket_connect %s", finding[i].what, cr_result_str(w.result));
+			tf_ws_on(g_instance, &socket, &floor.base, url, false, false, &w);
+			check(w.result == CR_SUCCESS, "9: %s: the socket is unchanged and connects after (%s)", finding[i].what, cr_result_str(w.result));
+		}
+		crnet_websocket_destroy(socket);
+#endif
+	}
+	static const struct {
+		uint32_t    flag;
+		const char *what;
+	} guard[] = {{TF_SET_FAILS, "the SSL_CTX's SET returns 0"}, {TF_PREREQ_BELOW, "PREREQ reads a version below the floor"}};
+	for (size_t i = 0; i < sizeof(guard) / sizeof(guard[0]); ++i) {
+		struct tf_counts before, after;
+		const bool       counted = tf_counts_read("tls12", &before);
+		crnet_http_client client = NULL;
+		if (expect(tf_client(&floor.base, &client), CR_SUCCESS, "9: a client with floor 1.2")) {
+			crnet_curl___testing_tls_floor_client(client, guard[i].flag);
+			struct tf_get g;
+			tf_url(url, sizeof(url), "https", g_server.tls12_https_port, "/hello");
+			tf_get_run(client, url, false, false, &g);
+			check(g.result == CR_RESULT_NET_TLS_FAILED, "9: %s: the transfer %s", guard[i].what, cr_result_str(g.result));
+			check(error_is_empty(&g.error), "9: %s: nothing recorded", guard[i].what);
+			crnet_http_client_destroy(client);
+		}
+#if CRNET_EXT_WEBSOCKET
+		crnet_websocket socket = NULL;
+		if (expect(crnet_websocket_create(g_instance, &socket), CR_SUCCESS, "9: a socket")) {
+			struct tf_ws w;
+			crnet_curl___testing_tls_floor_websocket(socket, guard[i].flag);
+			tf_url(url, sizeof(url), "wss", g_server.tls12_wss_port, "/echo");
+			tf_ws_on(g_instance, &socket, &floor.base, url, false, false, &w);
+			check(w.result == CR_RESULT_NET_TLS_FAILED, "9: %s: the connect %s", guard[i].what, cr_result_str(w.result));
+			check(error_is_empty(&w.error), "9: %s: nothing recorded", guard[i].what);
+		}
+		crnet_websocket_destroy(socket);
+#endif
+		if (counted && tf_counts_read("tls12", &after))
+			check(after.requests == before.requests && after.upgrades == before.upgrades, "9: %s: no request and no upgrade counted", guard[i].what);
+		else
+			check(false, "9: the server's counts");
+	}
+	note("9: a MultiSSL or non-OpenSSL libcurl stays untested");
+#elif TF_SEAMS && defined(_WIN32)
+	crnet_tls_floor_desc floor = tf_floor(CRNET_TLS_VERSION_1_2);
+	crnet_http_client    client = NULL;
+	crnet_winhttp___testing_tls_floor_next_create(g_instance, TF_SET_REFUSED);
+	CR_RESULT got = tf_client(&floor.base, &client);
+	check(got == CR_RESULT_NET_UNSUPPORTED && client == NULL, "9: the narrowed set refused: crnet_http_client_create %s", cr_result_str(got));
+	crnet_http_client_destroy(CR_FAILED(got) ? NULL : client);
+	crnet_winhttp___testing_tls_floor_next_create(g_instance, TF_QUERY_FAILS);
+	got = tf_client(&floor.base, &client);
+	check(CR_FAILED(got) && got != CR_RESULT_NET_UNSUPPORTED && client == NULL, "9: the session's set not read: the session's failure code (%s)", cr_result_str(got));
+	crnet_http_client_destroy(CR_FAILED(got) ? NULL : client);
+#else
+	note("9: no Debug seams in this build");
+#endif
+}
+
+static void test_tls_floor(void) {
+	part("TLS floor (card S107)");
+	if (!g_server.tls12_https_port || !g_server.tls12_wss_port) {
+		check(false, "the server's TLS 1.2 listeners");
+		return;
+	}
+	tf_below();
+	tf_met();
+	tf_tls11();
+	tf_checks();
+	tf_redirects();
+	tf_pool();
+	tf_allocations();
+	tf_seams();
+}
+
+/* Whether OPENSSL_CONF names this part's file; the part reports itself not
+ * run otherwise (tests/run_crnet_test.sh sets it, on Linux). */
+static bool tf_configured(const char *part_name) {
+	const char *conf = getenv("OPENSSL_CONF");
+	char        want[64];
+	snprintf(want, sizeof(want), "crnet_%s.cnf", part_name);
+	const size_t length = conf ? strlen(conf) : 0;
+	if (length >= strlen(want) && strcmp(conf + length - strlen(want), want) == 0)
+		return true;
+	note("%s: not run: needs OPENSSL_CONF naming tests/%s (tests/run_crnet_test.sh; Linux only)", part_name, want);
+	return false;
+}
+
+/* Test 7: MinProtocol TLSv1.3 in the configuration: the stack's own floor
+ * stays above a lower one. */
+static void test_tls_floor_min13(void) {
+#if !defined(__APPLE__) && !defined(_WIN32)
+	if (!tf_configured("tls_floor_min13"))
+		return;
+	part("TLS floor: OpenSSL's MinProtocol TLSv1.3 (card S107, test 7)");
+	crnet_tls_floor_desc floor = tf_floor(CRNET_TLS_VERSION_1_2);
+	char                 url[256];
+	struct tf_get        g;
+	tf_url(url, sizeof(url), "https", g_server.tls12_https_port, "/hello");
+	tf_get_with(NULL, url, false, false, &g);
+	tf_get_refused(&g, CR_RESULT_NET_TLS_FAILED, "7: no floor, the 1.2 HTTPS listener: the configuration's 1.3 kept");
+	tf_get_with(&floor.base, url, false, false, &g);
+	tf_get_refused(&g, CR_RESULT_NET_TLS_FAILED, "7: floor 1.2, the same: the floor doesn't lower it");
+#if CRNET_EXT_WEBSOCKET
+	struct tf_ws w;
+	tf_url(url, sizeof(url), "wss", g_server.tls12_wss_port, "/echo");
+	tf_ws(NULL, url, false, false, &w);
+	tf_ws_expect(&w, CR_RESULT_NET_TLS_FAILED, "7: no floor, the 1.2 WSS listener");
+	tf_ws(&floor.base, url, false, false, &w);
+	tf_ws_expect(&w, CR_RESULT_NET_TLS_FAILED, "7: floor 1.2, the 1.2 WSS listener");
+#endif
+#else
+	note("tls_floor_min13: Linux only");
+#endif
+}
+
+/* Test 10, first half: "Protocol = -TLSv1.3": a floor of 1.3 can't be
+ * kept. */
+static void test_tls_floor_no13(void) {
+#if !defined(__APPLE__) && !defined(_WIN32)
+	if (!tf_configured("tls_floor_no13"))
+		return;
+	part("TLS floor: OpenSSL's Protocol -TLSv1.3 (card S107, test 10)");
+	crnet_tls_floor_desc floor = tf_floor(CRNET_TLS_VERSION_1_3);
+	crnet_http_client    client = NULL;
+	CR_RESULT            got    = tf_client(&floor.base, &client);
+	check(got == CR_RESULT_NET_UNSUPPORTED && client == NULL, "10: floor 1.3: crnet_http_client_create %s", cr_result_str(got));
+	crnet_http_client_destroy(CR_FAILED(got) ? NULL : client);
+	char          url[256];
+	struct tf_get g;
+	tf_url(url, sizeof(url), "https", g_server.tls12_https_port, "/hello");
+	tf_get_with(NULL, url, false, false, &g);
+	tf_get_ok(&g, "10: no floor, the 1.2 HTTPS listener");
+#if CRNET_EXT_WEBSOCKET
+	crnet_websocket socket = NULL;
+	if (expect(crnet_websocket_create(g_instance, &socket), CR_SUCCESS, "10: a socket")) {
+		struct tf_ws w;
+		tf_url(url, sizeof(url), "wss", g_server.tls12_wss_port, "/echo");
+		tf_ws_on(g_instance, &socket, &floor.base, url, false, false, &w);
+		check(w.result == CR_RESULT_NET_UNSUPPORTED, "10: floor 1.3: crnet_websocket_connect %s", cr_result_str(w.result));
+		tf_url(url, sizeof(url), "ws", g_server.ws_port, "/echo");
+		tf_ws_on(g_instance, &socket, NULL, url, false, false, &w);
+		check(w.result == CR_SUCCESS, "10: the socket is still connectable (%s)", cr_result_str(w.result));
+	}
+	crnet_websocket_destroy(socket);
+#endif
+#else
+	note("tls_floor_no13: Linux only");
+#endif
+}
+
+/* Test 10, second half: MaxProtocol TLSv1.2: libcurl replaces the maximum
+ * with OpenSSL's own, so the create's finding reads none. */
+static void test_tls_floor_max12(void) {
+#if !defined(__APPLE__) && !defined(_WIN32)
+	if (!tf_configured("tls_floor_max12"))
+		return;
+	part("TLS floor: OpenSSL's MaxProtocol TLSv1.2 (card S107, test 10)");
+	crnet_tls_floor_desc floor = tf_floor(CRNET_TLS_VERSION_1_3);
+	char                 url[256];
+	struct tf_get        g;
+	tf_url(url, sizeof(url), "https", g_server.https_port, "/hello");
+	tf_get_with(&floor.base, url, false, false, &g);
+	tf_get_ok(&g, "10: floor 1.3, the default HTTPS listener: 1.3, libcurl's own maximum");
+#if CRNET_EXT_WEBSOCKET
+	struct tf_ws w;
+	tf_url(url, sizeof(url), "wss", g_server.wss_port, "/echo");
+	tf_ws(&floor.base, url, false, false, &w);
+	tf_ws_expect(&w, CR_SUCCESS, "10: floor 1.3, the default WSS listener");
+#endif
+#else
+	note("tls_floor_max12: Linux only");
+#endif
+}
+
 int main(int argc, char **argv) {
 	if (argc < 2) {
-		fprintf(stderr, "usage: crnet_test <info file> [instance|bases|records|tcp|wait|resolver|http|tls|proxy|websocket|resumable|address_policy|interfaces|tcp_addresses|udp|discovery|internet]\n"
+		fprintf(stderr, "usage: crnet_test <info file> [instance|bases|records|tcp|wait|resolver|http|tls|proxy|websocket|resumable|address_policy|tls_floor|tls_floor_min13|tls_floor_no13|tls_floor_max12|interfaces|tcp_addresses|udp|discovery|internet]\n"
 		                "       crnet_test - interfaces|tcp_addresses|udp|discovery\n");
 		return 2;
 	}
@@ -7718,6 +8739,7 @@ int main(int argc, char **argv) {
 	const char *only = argc > 2 ? argv[2] : NULL;
 	// A part named that this build doesn't have runs nothing: 2, not a pass.
 	static const char *const parts[] = {"internet", "instance", "bases", "records", "http", "tls", "proxy", "resumable", "address_policy",
+	                                    "tls_floor", "tls_floor_min13", "tls_floor_no13", "tls_floor_max12",
 #if CRNET_EXT_TCP
 	                                    "tcp", "wait", "resolver", "interfaces", "tcp_addresses",
 #endif
@@ -7769,6 +8791,10 @@ int main(int argc, char **argv) {
 #endif
 	RUN("resumable", test_resumable);
 	RUN("address_policy", test_address_policy);
+	RUN("tls_floor", test_tls_floor);
+	RUN("tls_floor_min13", test_tls_floor_min13);
+	RUN("tls_floor_no13", test_tls_floor_no13);
+	RUN("tls_floor_max12", test_tls_floor_max12);
 #if CRNET_EXT_TCP
 	RUN("interfaces", test_interfaces);
 	RUN("tcp_addresses", test_tcp_addresses);

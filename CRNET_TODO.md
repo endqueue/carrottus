@@ -766,8 +766,8 @@ Carrottus's rule is that it never decides on the caller's behalf. These do:
 
 ## Missing pieces
 
-- **WebSocket:** negotiated subprotocol, the opening response's headers, the close
-  reason (only the code is kept), sending a ping.
+- **WebSocket:** the opening response's headers, the close reason (only the code
+  is kept), sending a ping. The negotiated subprotocol is built (below).
   **Decided 2026-12-16 with you** (card N61, 2 a): the negotiated subprotocol
   first, as a read-only query, `crnet_websocket_get_protocol()` (card S111:
   the subprotocol the server chose, empty for none; no refusal of Carrottus's
@@ -782,6 +782,34 @@ Carrottus's rule is that it never decides on the caller's behalf. These do:
   carriage returns removed (card X23):
   `5ecba742b4c68dd0321cd9b6212ee61fbcd05f4367e404b5822fb7bf8a38d91c`.
   Every session building it checks this first and stops on a mismatch.
+  **Built on the Fedora desktop 2026-12-17** (`prompts/owed_builds_01_s111_record.md`):
+  `crnet_websocket_get_protocol()` and the [CHANGED] texts in `crnet.h`; the
+  join and the cut in `src/crnet.c` (`crnet_header_join()`,
+  `crnet_string_out()`); libcurl's half built and run (crnet_test's
+  "websocket" part, tests 1 to 7, 9 and 11, ws:// and wss://, Debug and
+  Release, ASan, TSan; `cr_noalloc_tests` test 10; `cr_misuse_tests` test
+  8). libcurl 8.15.0 makes no refusal of its own: an answer not offered,
+  or one with none offered, connects and is handed over. Draft moved to
+  `drafts/built/crnet_websocket_protocol_draft.h`.
+  **Not verified yet:**
+  - WinHTTP (`crnetwinhttp.c`, written, not compiled): the 101's lines by
+    `WINHTTP_QUERY_CUSTOM` before the upgrade, through a UTF-16 scratch
+    buffer of the instance's allocator. A Windows pass, at your call (X65),
+    runs `crnet_test websocket` and records: whether WinHTTP refuses an
+    unoffered answer itself (tests 3 and 4: CONNECT_FAILED with 101), what
+    it hands over for two lines, an empty line and a byte past 0x7E (test
+    5, 6's cut), and test 9's count (one allocation more than libcurl's:
+    the scratch).
+  - NSURLSession (`crneturlsession.m`, written, not compiled): the
+    response's header, copied at didOpenWithProtocol. The Mac's port pass
+    runs the same and records: whether `webSocketTask.response` is ever
+    unset there (test 1 would read "" for an accepted offer; if so, a
+    card), whether it agrees with the delegate's `protocol` argument (a
+    temporary log in the delegate for that pass), whether NSURLSession
+    refuses an unoffered answer (tests 3 and 4), and Foundation's join
+    (test 5). The iOS simulator the same.
+  - Test 11 on TSan at the Mac (the NSURLSession publish is the one that
+    matters).
 - **TLS floor** (card S107, decided 2026-12-16 with you, a′): a struct chained
   onto the HTTP client and WebSocket connect descs (`crnet_tls_desc` is
   frozen) naming TLS 1.2 or 1.3, refused below it on every stack (WinHTTP's
@@ -811,6 +839,54 @@ Carrottus's rule is that it never decides on the caller's behalf. These do:
   carriage returns removed (card X23):
   `a854f37e76dfcc64e6fbc966a71ba0ee8c5ee23492b0f96bb60d5736799c7985`.
   Every session building it checks this first and stops on a mismatch.
+  **Built on the Fedora desktop 2026-12-17** (`prompts/owed_builds_03_s107_record.md`
+  in the workspace): `crnet_tls_floor_desc`, `CRNET_TLS_VERSION` and
+  `CR_STRUCT_TYPE_NET_TLS_FLOOR_DESC` (3019), the [CHANGED] texts in
+  `crnet.h`; one chain walk for the policy and the floor
+  (`crnet_desc_chain_find()`), the floor's check after the TLS desc's on
+  every stack. libcurl's half built and run (`crnet_test`'s `tls_floor`
+  part, tests 1 to 6, 8 and 9, and the runner's three OPENSSL_CONF parts,
+  7 and 10; Debug and Release, ASan, TSan). The test server's 1.1
+  listeners serve 1.1 here only with `AES128-SHA:@SECLEVEL=0` on their own
+  context; libcurl refuses them with or without a floor (Fedora's policy),
+  so test 3's floor isn't told apart from the stack's own on Linux. Q3 a:
+  libcurl's TLS options are set on a throwaway handle at
+  `crnet_http_client_create()`. Draft moved to
+  `drafts/built/crnet_tls_floor_draft.h`.
+  **Code changes for callers without a floor** (the approval's Q2 a and
+  Q5 a; the draft's ABI sentence "for an object without a floor, every
+  code [unchanged]" holds but for these two, both on Windows):
+  - WinHTTP's ERROR_WINHTTP_SECURE_CHANNEL_ERROR (12157) is
+    `CR_RESULT_NET_TLS_FAILED` for every caller (it was the calling part's
+    catch-all). 12030 is `CR_RESULT_NET_TLS_FAILED` only under a floor, on
+    an https:// or wss:// hop before its request is sent; otherwise as
+    before. (The draft's "Each stack" line said 12157 under a floor only.)
+  - WinHTTP's WebSocket under an address policy whose session WinHTTP
+    won't keep out of the process-wide pool returns
+    `CR_RESULT_NET_UNSUPPORTED` with the socket unchanged (was
+    `CR_RESULT_NET_CONNECT_FAILED`, the socket spent): the session is now
+    made before the socket counts as connect-called under a policy or a
+    floor.
+  **Not verified yet:**
+  - WinHTTP (`crnetwinhttp.c`, written, not compiled): the registry's
+    `DefaultSecureProtocols`, else `WinHttpQueryOption` of
+    `WINHTTP_OPTION_SECURE_PROTOCOLS` (whether WinHTTP answers that query
+    at all is unknown), narrowed to the floor and to Schannel's
+    `SECPKG_ATTR_SUPPORTED_PROTOCOLS` on an `SCH_CREDENTIALS` credential
+    (`secur32`, `SCHANNEL_USE_BLACKLISTS`, `subauth.h`), then the pool
+    switch; the staged 12030; 12157 for all; Q2 a's reorder. A Windows
+    pass, at your call (X65), compiles it and runs `crnet_test tls_floor`
+    (tests 1 to 6, 8, 9's WinHTTP seams), recording which code a server
+    below the floor gives (12030, 12157 or 12175), whether test 3's
+    chain-absent half reaches the 1.1 listener (Windows 10), and whether
+    test 6 discriminates (the pool).
+  - NSURLSession (`crneturlsession.m`, written, not compiled):
+    `TLSMinimumSupportedProtocolVersion` in `crnet_apple_configuration()`.
+    The Mac's port pass runs `crnet_test tls_floor` (tests 1 to 6 and 8;
+    no seams there), on macOS and the iOS simulator, and records whether
+    ATS changes any result.
+  - A MultiSSL or non-OpenSSL libcurl: untested anywhere (it refuses the
+    floor with `CR_RESULT_NET_UNSUPPORTED`).
 - **TCP:** keep-alive option, a local address for outgoing connections, a
   local-address query, UDP.
 - **TCP abortive close** (noted 2026-11-24 with the user, from the account

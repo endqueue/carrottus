@@ -4745,6 +4745,17 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crnet_websocket dead = dead_crnet_websocket();
 		if (dead) {
+			expect_refused("crnet_websocket_get_protocol", crnet_websocket_get_protocol(dead, (char *){0}, (uint32_t){0}, (uint32_t *){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+#endif
+#if CRNET_EXT_WEBSOCKET
+	{
+		crnet_websocket dead = dead_crnet_websocket();
+		if (dead) {
 			expect_refused("crnet_websocket_recv", crnet_websocket_recv(dead, (void *){0}, (uint64_t){0}, (uint32_t){0}, (uint64_t *){0}, (CRNET_WEBSOCKET_MESSAGE *){0}, (_Bool *){0}));
 			calls++;
 		} else {
@@ -5586,6 +5597,10 @@ int main(void)
 #endif
 #if CRNET_EXT_WEBSOCKET
 	expect_error("crnet_websocket_get_peer_address", crnet_websocket_get_peer_address((crnet_websocket){0}, (crnet_address *){0}));
+	calls++;
+#endif
+#if CRNET_EXT_WEBSOCKET
+	expect_error("crnet_websocket_get_protocol", crnet_websocket_get_protocol((crnet_websocket){0}, (char *){0}, (uint32_t){0}, (uint32_t *){0}));
 	calls++;
 #endif
 #if CRNET_EXT_WEBSOCKET
