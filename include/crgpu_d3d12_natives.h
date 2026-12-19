@@ -91,6 +91,10 @@ crgpu_get_d3d12_graphics_command_list(crgpu_command_list cmd);
 /**
  * @brief Returns the ID3D12Resource2 behind @p buffer.
  *
+ * Carrottus GPU moves buffers with enhanced barriers only
+ * (ID3D12GraphicsCommandList7::Barrier) and keeps no state; a caller's own
+ * barrier on it is an enhanced one.
+ *
  * @param[in] buffer The Carrottus GPU buffer.
  *
  * @return Its ID3D12Resource2, or NULL if @p buffer is NULL.
@@ -135,6 +139,13 @@ bool crgpu_get_d3d12_buffer_view(
 
 /**
  * @brief Returns the ID3D12Resource2 behind @p image.
+ *
+ * Carrottus GPU moves images with enhanced barriers
+ * (ID3D12GraphicsCommandList7::Barrier) and D3D12 layouts only, never a
+ * legacy ResourceBarrier, and keeps no record of its layout. A caller
+ * moving it through crgpu_get_d3d12_graphics_command_list() does the same,
+ * and leaves it, before Carrottus GPU's next barrier of it, in the D3D12
+ * layout that barrier's `old_layout` translates to.
  *
  * @param[in] image The Carrottus GPU image.
  *
@@ -213,16 +224,6 @@ ID3D12PipelineState *crgpu_get_d3d12_pipeline_state(crgpu_graphics_pipeline pipe
  * @return Its ID3D12Fence1, or NULL if @p fence is NULL.
  */
 ID3D12Fence1 *crgpu_get_d3d12_fence(crgpu_fence fence);
-/**
- * @brief Returns the ID3D12Fence1 behind @p semaphore.
- *
- * A Carrottus GPU semaphore is a Direct3D 12 fence too.
- *
- * @param[in] semaphore The Carrottus GPU semaphore.
- *
- * @return Its ID3D12Fence1, or NULL if @p semaphore is NULL.
- */
-ID3D12Fence1 *crgpu_get_d3d12_fence_from_semaphore(crgpu_semaphore semaphore);
 
 #if __cplusplus
 }

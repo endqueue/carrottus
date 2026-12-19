@@ -1318,68 +1318,62 @@ CR_RESULT crgpu_command_queue_submit(
 		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (desc->cmd_list_count == 0)
 		return CR_RESULT_ZERO_SIZE;
+	const CR_RESULT waits_sr = crgpu___internal_check_submit_waits(desc);
+	if (waits_sr != CR_SUCCESS)
+		return waits_sr;
 	crgpu_device_metal *device = ((crgpu_command_queue_metal *)queue)->_parent_device;
 	if (atomic_load(&device->_lost))
 		return CR_RESULT_GPU_DEVICE_LOST;
+	crgpu_command_queue_metal *queue_metal = (crgpu_command_queue_metal *)queue;
 
-	// With a swap chain, its own events join the caller's: a wait on
-	// image_available, and signals of render_finished and of its in-flight
-	// fence, each of which counts its own submissions.
+	// With a swap chain, its in-flight fence is signaled too, counting its
+	// own submissions, the value kept in its current frame slot for acquire
+	// to wait on; nextDrawable waits for an image itself, and present is
+	// ordered by the queue.
 	crgpu_swap_chain_metal *swap_chain_metal = (crgpu_swap_chain_metal *)desc->swap_chain;
-	crgpu_semaphore_metal *image_available   = swap_chain_metal ? swap_chain_metal->_image_available_semaphore : NULL;
-	crgpu_semaphore_metal *render_finished   = swap_chain_metal ? swap_chain_metal->_render_finished_semaphore : NULL;
 	crgpu_fence_metal *in_flight             = swap_chain_metal ? swap_chain_metal->_in_flight_fence : NULL;
 
-	// Semaphores are plain id<MTLEvent> timelines and a fence is an
-	// id<MTLSharedEvent> (see crgpumetal.h) - not Vulkan-style binary
-	// semaphores. wait_stage_masks is accepted for API symmetry with
-	// Vulkan/D3D12 and unused - Metal has no separate wait-stage-mask
-	// concept, only a value to wait for. There is no single batch submit
-	// call spanning multiple command buffers on Metal, so the waits are
-	// encoded on the first buffer (nothing in the batch starts before
-	// they're satisfied) and the signals on the last (they fire only once
-	// every buffer in the batch has run, since a queue executes committed
-	// buffers in commit order) to match Vulkan/D3D12's single-submit
-	// semantics.
+	// There is no single batch submit call spanning multiple command buffers
+	// on Metal. The fence waits (card S11 f) go in a command buffer of their
+	// own, holding nothing else, committed ahead of the lists' on the same
+	// queue: a list's buffer holds its commands from the moment they were
+	// recorded, and encodeWaitForEvent:value: holds back only what is
+	// encoded after it. The signals go on the last list's buffer: they fire
+	// only once every buffer in the batch has run, since a queue executes
+	// committed buffers in commit order, to match Vulkan/D3D12's
+	// single-submit semantics. Whether Metal holds a queue's later buffers
+	// behind a waiting one is confirmed by crgpu_objects_test's fence waits
+	// on the Mac (the draft's fallback: each list's buffer waits at its
+	// start).
 	//
-	// The batch's commits, and the semaphore counts it bumps, are one use of
-	// the queue (crgpu.h).
-	crgpumetal___queue_enter((crgpu_command_queue_metal *)queue);
+	// The batch's commits are one use of the queue (crgpu.h).
+	crgpumetal___queue_enter(queue_metal);
+	if (desc->wait_fence_count) {
+		// The buffer is autoreleased: a pool of its own frees it here.
+		@autoreleasepool {
+			id<MTLCommandBuffer> waits = [queue_metal->_command_queue_mtl commandBuffer];
+			for (uint32_t w = 0; w < desc->wait_fence_count; w++) {
+				const crgpu_fence_metal *fence = (const crgpu_fence_metal *)desc->wait_fences[w];
+				[waits encodeWaitForEvent:fence->_shared_event_mtl value:desc->wait_fence_values[w]];
+			}
+			crgpumetal___internal_watch_commit(device, waits);
+			[waits commit];
+		}
+	}
 	for (uint32_t i = 0; i < desc->cmd_list_count; i++) {
 		crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)desc->cmd_lists[i];
 		if (!cmd_list_metal || !cmd_list_metal->_command_buffer_mtl)
 			continue;
 		id<MTLCommandBuffer> cmd_buffer = cmd_list_metal->_command_buffer_mtl;
 
-		if (i == 0) {
-			for (uint32_t w = 0; w < desc->wait_semaphore_count; w++) {
-				crgpu_semaphore_metal *sem = (crgpu_semaphore_metal *)desc->wait_semaphores[w];
-				if (sem && sem->_event_mtl) {
-					[cmd_buffer encodeWaitForEvent:sem->_event_mtl value:sem->_signal_value];
-				}
-			}
-			if (image_available && image_available->_event_mtl) {
-				[cmd_buffer encodeWaitForEvent:image_available->_event_mtl
-				                          value:image_available->_signal_value];
-			}
-		}
 		if (i == desc->cmd_list_count - 1) {
-			for (uint32_t s = 0; s < desc->signal_semaphore_count; s++) {
-				crgpu_semaphore_metal *sem = (crgpu_semaphore_metal *)desc->signal_semaphores[s];
-				if (sem && sem->_event_mtl) {
-					sem->_signal_value += 1;
-					[cmd_buffer encodeSignalEvent:sem->_event_mtl value:sem->_signal_value];
-				}
-			}
-			if (render_finished && render_finished->_event_mtl) {
-				render_finished->_signal_value += 1;
-				[cmd_buffer encodeSignalEvent:render_finished->_event_mtl
-				                         value:render_finished->_signal_value];
-			}
 			if (in_flight && in_flight->_shared_event_mtl) {
 				in_flight->_signal_value += 1;
 				[cmd_buffer encodeSignalEvent:in_flight->_shared_event_mtl
 				                         value:in_flight->_signal_value];
+				// The current frame slot's value, which the acquire reusing
+				// the slot waits for (card S95).
+				swap_chain_metal->_slot_values[swap_chain_metal->_current_frame] = in_flight->_signal_value;
 			}
 			if (desc->signal_fence) {
 				// The caller's fence, signaled to the caller's value.
@@ -1391,7 +1385,7 @@ CR_RESULT crgpu_command_queue_submit(
 		crgpumetal___internal_watch_commit(device, cmd_buffer);
 		[cmd_buffer commit];
 	}
-	crgpumetal___queue_leave((crgpu_command_queue_metal *)queue);
+	crgpumetal___queue_leave(queue_metal);
 
 	return CR_SUCCESS;
 }

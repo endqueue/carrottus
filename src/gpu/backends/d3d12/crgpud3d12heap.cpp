@@ -8,7 +8,8 @@
 // Carrottus GPU heaps on D3D12.
 //
 // A heap is an ID3D12Heap, and a placed buffer or image is a resource made
-// in it with CreatePlacedResource. The heap's properties are the ones a
+// in it with CreatePlacedResource2, in an initial layout (an image's
+// COMMON, card S108; a buffer's UNDEFINED, card S109). The heap's properties are the ones a
 // committed buffer of its kind gets (crgpu_d3d12_get_heap_properties_from_memory_kind),
 // and its flags are those of every buffer and image
 // (crgpu_d3d12_get_heap_flags) plus the ALLOW_ONLY_ flag of its class. The
@@ -17,7 +18,8 @@
 // CRGPU_HEAP_RESOURCE_CLASS).
 //
 // A resource's size and alignment are GetResourceAllocationInfo's for the
-// D3D12_RESOURCE_DESC the committed path builds, with D3D12 choosing the
+// D3D12_RESOURCE_DESC the committed path builds (GetResourceAllocationInfo3's
+// for an image, over the same desc as a D3D12_RESOURCE_DESC1), with D3D12 choosing the
 // alignment: 64 KiB for every buffer and every texture. Textures could ask
 // for D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT (4 KiB) when they are small
 // enough, but asking for it for one that isn't is a debug layer error, and
@@ -80,6 +82,24 @@ static CR_RESULT crgpu_d3d12_placement_requirements(
     crgpu_placement_requirements *out_requirements) {
 	const D3D12_RESOURCE_ALLOCATION_INFO info =
 	    heap->_device->_d3d_device->GetResourceAllocationInfo(0, 1, d3d_desc);
+	if (info.SizeInBytes == UINT64_MAX)
+		return CR_RESULT_API_SPECIFIC_FAILURE;
+	out_requirements->size      = info.SizeInBytes;
+	out_requirements->alignment = info.Alignment;
+	return CR_SUCCESS;
+}
+
+// The size and alignment of an image of [d3d_desc] (card S108: images are
+// created as a D3D12_RESOURCE_DESC1, CreatePlacedResource2's, so sized by
+// GetResourceAllocationInfo3 over the same desc; no castable formats).
+static CR_RESULT crgpu_d3d12_image_placement_requirements(
+    crgpu_heap heap,
+    const D3D12_RESOURCE_DESC *d3d_desc,
+    crgpu_placement_requirements *out_requirements) {
+	const D3D12_RESOURCE_DESC1 desc1 = crgpu_d3d12_resource_desc1(*d3d_desc);
+	const UINT32 castable            = 0;
+	const D3D12_RESOURCE_ALLOCATION_INFO info =
+	    heap->_device->_d3d_device->GetResourceAllocationInfo3(0, 1, &desc1, &castable, nullptr, nullptr);
 	if (info.SizeInBytes == UINT64_MAX)
 		return CR_RESULT_API_SPECIFIC_FAILURE;
 	out_requirements->size      = info.SizeInBytes;
@@ -250,7 +270,7 @@ CR_RESULT crgpu_heap_get_image_placement_requirements(
 	sr = crgpu_d3d12_create_resource_desc_from_image(desc, sample_count, &d3dDesc);
 	if (sr != CR_SUCCESS)
 		return sr;
-	return crgpu_d3d12_placement_requirements(heap, &d3dDesc, out_requirements);
+	return crgpu_d3d12_image_placement_requirements(heap, &d3dDesc, out_requirements);
 }
 
 CR_RESULT crgpu_buffer_create_placed(
@@ -291,9 +311,11 @@ CR_RESULT crgpu_buffer_create_placed(
 	buffer->_device            = heap->_device;
 	buffer->_desc              = *desc;
 	buffer->_d3d_resource_desc = d3dDesc;
-	if (FAILED(heap->_device->_d3d_device->CreatePlacedResource(
-	        heap->_d3d_heap.Get(), offset, &buffer->_d3d_resource_desc,
-	        crgpu_d3d12_get_initial_buffer_state(desc->memory_kind), nullptr,
+	// In layout UNDEFINED, as a committed buffer (crgpu_buffer_create, card
+	// S109).
+	const D3D12_RESOURCE_DESC1 d3dDesc1 = crgpu_d3d12_resource_desc1(buffer->_d3d_resource_desc);
+	if (FAILED(heap->_device->_d3d_device->CreatePlacedResource2(
+	        heap->_d3d_heap.Get(), offset, &d3dDesc1, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
 	        IID_PPV_ARGS(&buffer->_d3d_resource)))) {
 		buffer->~crgpu_buffer_d3d12();
 		CR_DELETE(&heap->_device->head.allocator, crgpu_buffer_d3d12, buffer);
@@ -347,7 +369,7 @@ CR_RESULT crgpu_image_create_placed(
 	if (sr != CR_SUCCESS)
 		return sr;
 	crgpu_placement_requirements placement;
-	sr = crgpu_d3d12_placement_requirements(heap, &d3dDesc, &placement);
+	sr = crgpu_d3d12_image_placement_requirements(heap, &d3dDesc, &placement);
 	if (sr != CR_SUCCESS)
 		return sr;
 	sr = crgpu_d3d12_check_placement(heap, offset, &placement);
@@ -360,28 +382,26 @@ CR_RESULT crgpu_image_create_placed(
 	image                      = new (image) crgpu_image_d3d12();
 	image->head.allocator      = heap->_device->head.allocator;
 	CR_BIRTH_IN(image, &heap->_device->_quarantine);
-	image->_subresource_states = eq::array<D3D12_RESOURCE_STATES>(&heap->_device->_eq_allocator);
 	image->_device            = heap->_device;
 	image->_desc              = *desc;
 	image->_desc.base         = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_DESC);
 	image->_sample_count      = sample_count;
 	image->_d3d_resource_desc = d3dDesc;
 
-	// The initial state and optimized clear value of a committed image of
-	// the same desc.
-	const D3D12_RESOURCE_STATES initialState = crgpu_d3d12_get_initial_image_state(desc->usage);
-	D3D12_CLEAR_VALUE clearValue             = {};
-	const bool hasClearValue                 = crgpu_d3d12_get_image_clear_value(desc, &clearValue);
-	if (FAILED(heap->_device->_d3d_device->CreatePlacedResource(
-	        heap->_d3d_heap.Get(), offset, &image->_d3d_resource_desc,
-	        initialState, hasClearValue ? &clearValue : nullptr,
+	// The initial layout (COMMON: see crgpu_image_create) and optimized
+	// clear value of a committed image of the same desc.
+	D3D12_CLEAR_VALUE clearValue        = {};
+	const bool hasClearValue            = crgpu_d3d12_get_image_clear_value(desc, &clearValue);
+	const D3D12_RESOURCE_DESC1 d3dDesc1 = crgpu_d3d12_resource_desc1(image->_d3d_resource_desc);
+	if (FAILED(heap->_device->_d3d_device->CreatePlacedResource2(
+	        heap->_d3d_heap.Get(), offset, &d3dDesc1, D3D12_BARRIER_LAYOUT_COMMON,
+	        hasClearValue ? &clearValue : nullptr, 0, nullptr,
 	        IID_PPV_ARGS(&image->_d3d_resource)))) {
 		image->~crgpu_image_d3d12();
 		CR_DELETE(&heap->_device->head.allocator, crgpu_image_d3d12, image);
 		return CR_RESULT_API_SPECIFIC_FAILURE;
 	}
-	image->_current_state = initialState;
-	image->_heap          = heap;
+	image->_heap = heap;
 	CRGPU___LIVE_ADD(&heap->_device->_live, CRGPU___OBJECT_IMAGE);
 
 #if _DEBUG

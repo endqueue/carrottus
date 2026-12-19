@@ -145,8 +145,14 @@ static CR_RESULT crgpu_d3d12___rq_create(
 		return CR_RESULT_OUT_OF_MEMORY;
 	}
 
-	const CD3DX12_RESOURCE_DESC resourceDesc =
-	    CD3DX12_RESOURCE_DESC::Buffer(desc->size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	// A structure's buffer is flagged as one (card S109): with enhanced
+	// barriers it is created in layout UNDEFINED, as every buffer, and
+	// D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE takes the place
+	// of the legacy RAYTRACING_ACCELERATION_STRUCTURE state it was created
+	// in before. Not verified yet (card X64).
+	const CD3DX12_RESOURCE_DESC resourceDesc = CD3DX12_RESOURCE_DESC::Buffer(
+	    desc->size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE);
+	const D3D12_RESOURCE_DESC1 resourceDesc1 = crgpu_d3d12_resource_desc1(resourceDesc);
 	HRESULT hr = S_OK;
 	if (heap) {
 		// D3D12's own alignment and size, where it asks more than the
@@ -168,14 +174,13 @@ static CR_RESULT crgpu_d3d12___rq_create(
 			crgpu_d3d12___rq_release(structure);
 			return CR_RESULT_GPU_PLACEMENT_OUT_OF_RANGE;
 		}
-		hr = device->_d3d_device->CreatePlacedResource(
-		    heap->_d3d_heap.Get(), offset, &resourceDesc, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr,
-		    IID_PPV_ARGS(&structure->_d3d_resource));
+		hr = device->_d3d_device->CreatePlacedResource2(heap->_d3d_heap.Get(), offset, &resourceDesc1, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0,
+		                                                 nullptr, IID_PPV_ARGS(&structure->_d3d_resource));
 	} else {
 		const D3D12_HEAP_PROPERTIES heapProperties = crgpu_d3d12_get_heap_properties_from_memory_kind(CRGPU_MEMORY_KIND_DEVICE);
-		hr = device->_d3d_device->CreateCommittedResource(
-		    &heapProperties, crgpu_d3d12_get_heap_flags(), &resourceDesc, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-		    nullptr, IID_PPV_ARGS(&structure->_d3d_resource));
+		hr = device->_d3d_device->CreateCommittedResource3(&heapProperties, crgpu_d3d12_get_heap_flags(), &resourceDesc1,
+		                                                   D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0, nullptr,
+		                                                   IID_PPV_ARGS(&structure->_d3d_resource));
 	}
 	if (FAILED(hr)) {
 		crgpu_d3d12___rq_release(structure);
@@ -479,6 +484,40 @@ CR_RESULT crgpu_command_list_write_acceleration_structure_compacted_sizes(
 	return CR_SUCCESS;
 }
 
+} // extern "C"
+
+// One side of a structure's buffer barrier (card S109), as Vulkan's
+// crgpuvulkan___rq_access(): a build's write, a build's, copy's or size
+// write's read (the after side also the writes of the build that reads),
+// a trace by compute (and, on a direct list, pixel) shaders. NONE, on the
+// after side only (a barrier out of it is never recorded): nothing waits.
+static void crgpu_d3d12___rq_side(CRGPU_ACCELERATION_STRUCTURE_ACCESS access, bool before, bool compute, D3D12_BARRIER_SYNC *sync,
+                                  D3D12_BARRIER_ACCESS *accesses) {
+	switch (access) {
+	case CRGPU_ACCELERATION_STRUCTURE_ACCESS_BUILD_WRITE:
+		*sync     = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
+		*accesses = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+		break;
+	case CRGPU_ACCELERATION_STRUCTURE_ACCESS_BUILD_READ:
+		*sync = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE |
+		        D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO;
+		*accesses = before ? D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+		                   : D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+		break;
+	case CRGPU_ACCELERATION_STRUCTURE_ACCESS_TRACE:
+		*sync     = compute ? D3D12_BARRIER_SYNC_COMPUTE_SHADING : D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING;
+		*accesses = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ;
+		break;
+	case CRGPU_ACCELERATION_STRUCTURE_ACCESS_NONE:
+	default:
+		*sync     = D3D12_BARRIER_SYNC_NONE;
+		*accesses = D3D12_BARRIER_ACCESS_NO_ACCESS;
+		break;
+	}
+}
+
+extern "C" {
+
 void crgpu_command_list_acceleration_structure_barrier(
     crgpu_command_list cmd,
     const crgpu_acceleration_structure_barrier *barriers,
@@ -491,20 +530,34 @@ void crgpu_command_list_acceleration_structure_barrier(
 		return;
 	if (!crgpu___internal_check_acceleration_structure_barriers(barriers, count))
 		return;
-	// A UAV barrier on each structure used before in this submission: D3D12
-	// orders a structure's accesses by UAV barriers, whatever the pair. One
+	// An enhanced buffer barrier on each structure used before in this
+	// submission (card S109): the accesses and syncs of its two uses. One
 	// out of NONE needs none: D3D12 orders submissions on a queue.
-	eq::array<D3D12_RESOURCE_BARRIER> &d3d = cmd->_scratch_barriers;
+	eq::array<D3D12_BUFFER_BARRIER> &d3d = cmd->_scratch_buffer_barriers;
 	d3d.clear();
 	if (d3d.reserve(count) != EQ_SUCCESS) {
 		printf("crgpu: crgpu_command_list_acceleration_structure_barrier - out of memory building barriers; nothing recorded\n");
 		return;
 	}
-	for (uint32_t i = 0; i < count; ++i)
-		if (barriers[i].access_before != CRGPU_ACCELERATION_STRUCTURE_ACCESS_NONE)
-			(void)d3d.push(CD3DX12_RESOURCE_BARRIER::UAV(barriers[i].structure->_d3d_resource.Get()));
-	if (!d3d.empty())
-		cmd->_d3d_cmd_list->ResourceBarrier(static_cast<UINT>(d3d.size()), d3d.data);
+	const bool compute = cmd->_allocator->_type == CRGPU_COMMAND_LIST_TYPE_COMPUTE;
+	for (uint32_t i = 0; i < count; ++i) {
+		if (barriers[i].access_before == CRGPU_ACCELERATION_STRUCTURE_ACCESS_NONE)
+			continue;
+		D3D12_BUFFER_BARRIER b = {};
+		crgpu_d3d12___rq_side(barriers[i].access_before, true, compute, &b.SyncBefore, &b.AccessBefore);
+		crgpu_d3d12___rq_side(barriers[i].access_after, false, compute, &b.SyncAfter, &b.AccessAfter);
+		b.pResource = barriers[i].structure->_d3d_resource.Get();
+		b.Offset    = 0;
+		b.Size      = UINT64_MAX;
+		(void)d3d.push(b);
+	}
+	if (!d3d.empty()) {
+		D3D12_BARRIER_GROUP group = {};
+		group.Type                = D3D12_BARRIER_TYPE_BUFFER;
+		group.NumBarriers         = (UINT)d3d.size();
+		group.pBufferBarriers     = d3d.data;
+		cmd->_d3d_cmd_list->Barrier(1, &group);
+	}
 }
 
 } // extern "C"

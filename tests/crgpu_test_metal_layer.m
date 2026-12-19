@@ -36,3 +36,23 @@ const char *crgpu_test_metal_layer_gravity(void *layer) {
 void crgpu_test_metal_layer_set_gravity_other(void *layer) {
 	((CAMetalLayer *)layer).contentsGravity = kCAGravityCenter;
 }
+
+const char *crgpu_test_metal_layer_colorspace(void *layer) {
+	CGColorSpaceRef space = ((CAMetalLayer *)layer).colorspace;
+	if (!space)
+		return "none";
+	CFStringRef name = CGColorSpaceGetName(space);
+	if (!name)
+		return "other";
+	if (CFEqual(name, kCGColorSpaceSRGB))
+		return "sRGB";
+	if (CFEqual(name, kCGColorSpaceExtendedLinearSRGB))
+		return "extendedLinearSRGB";
+	if (CFEqual(name, kCGColorSpaceITUR_2100_PQ))
+		return "PQ";
+	return "other";
+}
+
+bool crgpu_test_metal_layer_wants_edr(void *layer) {
+	return ((CAMetalLayer *)layer).wantsExtendedDynamicRangeContent ? true : false;
+}

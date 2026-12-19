@@ -1,6 +1,8 @@
 # The messages tests/run_validated.sh requires of a test made to provoke
 # one: "<ctest name> <message id>", one a line. That test passes only if its
-# layer log names the id and every message in it is that one.
+# layer log names the id and every message in it is that one. A third word
+# names the one mode the message is provoked in; in the others the test is
+# silent.
 #
 # A depth-writing pipeline drawn in a read-only depth pass (card A11):
 # undefined by crgpu.h until card S2's message callback; Vulkan's layer
@@ -10,3 +12,30 @@ crgpu_read_only_depth_misuse VUID-vkCmdDraw-None-06886
 # A pipeline of one sample drawn in a pass of four (card A4): undefined by
 # crgpu.h until card S2; Vulkan's layer reports the draw.
 crgpu_sample_count_misuse VUID-vkCmdDraw-multisampledRenderToSingleSampled-07285
+#
+# A draw with no viewport set since its pass began, and one with no scissor
+# rectangle (card S110): undefined by crgpu.h
+# (crgpu_command_list_set_viewports()); Vulkan's layer reports the draw.
+# Each list is recorded and dropped without a submit.
+crgpu_viewport_unset_misuse VUID-vkCmdDraw-None-07831
+crgpu_scissor_unset_misuse VUID-vkCmdDraw-None-07832
+#
+# A barrier naming an old layout the image isn't in (card S108, T6):
+# undefined by crgpu.h (crgpu_command_list_image_barrier()); the layer must
+# still see it, so the other tests' silence means something. Recorded and
+# dropped without a submit.
+crgpu_wrong_old_layout_misuse VUID-VkImageMemoryBarrier-oldLayout-01197
+#
+# Two copies into the same bytes of a buffer with no barrier between them
+# (card S109): undefined by crgpu.h (crgpu_command_list_pipeline_barrier(),
+# COPY_DEST to COPY_DEST); only synchronization validation sees it, so the
+# other tests' silence in that mode means something. Recorded and dropped
+# without a submit.
+crgpu_unordered_copies_misuse SYNC-HAZARD-WRITE-AFTER-WRITE sync
+#
+# Attachment images naming no clear value, cleared (card S118): D3D12's
+# debug layer is expected to warn of each clear call, [820] for a colour
+# target and [821] for a depth one (Not verified yet, card S117; read at a
+# Windows pass, X65). Vulkan and Metal don't read the value: silent there.
+crgpu_clear_without_value D3D12-820 d3d12
+crgpu_clear_without_value D3D12-821 d3d12

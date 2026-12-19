@@ -64,7 +64,9 @@ CR_RESULT crgpu_timestamp_set_create(
 	bufferDesc.Format                    = DXGI_FORMAT_UNKNOWN;
 	bufferDesc.SampleDesc.Count          = 1;
 	bufferDesc.Layout                    = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-	// Contents undefined until written, as every buffer's (crgpu.h).
+	// Contents undefined until written, as every buffer's (crgpu.h). Legacy,
+	// in COPY_DEST, unlike the caller's buffers (card S109): nothing ever
+	// barriers it, which the enhanced barriers' interop rule allows.
 	if (FAILED(device->_d3d_device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &bufferDesc,
 	                                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&set->_d3d_readback)))) {
 		set->~crgpu_timestamp_set_d3d12();

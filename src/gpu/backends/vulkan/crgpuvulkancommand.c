@@ -475,7 +475,8 @@ void crgpu_command_list_draw_indexed_instanced(
 }
 
 // One vkQueueSubmit carrying everything the desc asks for:
-// - the caller's binary semaphores;
+// - the caller's fence waits: each fence a timeline semaphore, waited on at
+//   its value at every stage (card S11 f);
 // - with a swap chain: a wait on its image_available semaphore, a signal of
 //   its render_finished semaphore, and its in-flight VkFence, which is the
 //   one VkFence a submit can take;
@@ -489,12 +490,14 @@ CR_RESULT crgpu_command_queue_submit(crgpu_command_queue queue, const crgpu_subm
     if (base_sr != CR_SUCCESS) return base_sr;
     if (!desc->cmd_lists) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
     if (desc->cmd_list_count == 0) return CR_RESULT_ZERO_SIZE;
+    const CR_RESULT waits_sr = crgpu___internal_check_submit_waits(desc);
+    if (waits_sr != CR_SUCCESS) return waits_sr;
 
     crgpu_swap_chain_vulkan *swap_chain = (crgpu_swap_chain_vulkan *) desc->swap_chain;
     crgpu_fence_vulkan *fence           = (crgpu_fence_vulkan *) desc->signal_fence;
 
-    uint32_t wait_count   = desc->wait_semaphore_count + (swap_chain ? 1 : 0);
-    uint32_t signal_count = desc->signal_semaphore_count + (swap_chain ? 1 : 0) + (fence ? 1 : 0);
+    uint32_t wait_count   = desc->wait_fence_count + (swap_chain ? 1 : 0);
+    uint32_t signal_count = (swap_chain ? 1 : 0) + (fence ? 1 : 0);
 
     // The six arrays, carved from the queue's block, zeroed; a count may be
     // 0. A binary semaphore's value entry is ignored.
@@ -520,22 +523,19 @@ CR_RESULT crgpu_command_queue_submit(crgpu_command_queue queue, const crgpu_subm
     }
 
     uint32_t wait_index = 0;
-    for (uint32_t i = 0; i < desc->wait_semaphore_count; i++) {
-        crgpu_semaphore_vulkan *sem = (crgpu_semaphore_vulkan *) desc->wait_semaphores[i];
-        wait_sems[wait_index]   = sem->_semaphore_vk;
-        wait_stages[wait_index] = (VkPipelineStageFlags) desc->wait_stage_masks[i];
+    for (uint32_t i = 0; i < desc->wait_fence_count; i++) {
+        const crgpu_fence_vulkan *wait = (const crgpu_fence_vulkan *) desc->wait_fences[i];
+        wait_sems[wait_index]   = wait->_semaphore_vk;
+        wait_stages[wait_index] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        wait_values[wait_index] = desc->wait_fence_values[i];
         wait_index++;
     }
     uint32_t signal_index = 0;
-    for (uint32_t i = 0; i < desc->signal_semaphore_count; i++) {
-        crgpu_semaphore_vulkan *sem = (crgpu_semaphore_vulkan *) desc->signal_semaphores[i];
-        signal_sems[signal_index++] = sem->_semaphore_vk;
-    }
 
     VkFence in_flight_fence = VK_NULL_HANDLE;
     if (swap_chain) {
         uint32_t frame = swap_chain->_current_frame;
-        wait_sems[wait_index]   = swap_chain->_image_available_semaphores[frame]._semaphore_vk;
+        wait_sems[wait_index]   = swap_chain->_image_available_semaphores[frame];
         wait_stages[wait_index] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         wait_index++;
         // render_finished_semaphores is indexed by swapchain IMAGE index, not
@@ -544,7 +544,7 @@ CR_RESULT crgpu_command_queue_submit(crgpu_command_queue queue, const crgpu_subm
         // crgpu_swap_chain_present, which waits on this same array using
         // _current_image_index).
         signal_sems[signal_index++] =
-            swap_chain->_render_finished_semaphores[swap_chain->_current_image_index]._semaphore_vk;
+            swap_chain->_render_finished_semaphores[swap_chain->_current_image_index];
         in_flight_fence = swap_chain->_in_flight_fences_vk[frame];
     }
     if (fence) {
@@ -562,7 +562,9 @@ CR_RESULT crgpu_command_queue_submit(crgpu_command_queue queue, const crgpu_subm
 
     VkSubmitInfo submit = {0};
     submit.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit.pNext                = fence ? &timeline : NULL;
+    // A binary semaphore's value entry is ignored; the struct is chained
+    // wherever a timeline semaphore is waited on or signaled.
+    submit.pNext                = (fence || desc->wait_fence_count) ? &timeline : NULL;
     submit.waitSemaphoreCount   = wait_count;
     submit.pWaitSemaphores      = wait_sems;
     submit.pWaitDstStageMask    = wait_stages;
@@ -954,12 +956,12 @@ void crgpu_command_list_pipeline_barrier(
         vk_buffer_barriers[i].offset = 0;
         vk_buffer_barriers[i].size = VK_WHOLE_SIZE;
 
-        // Out of COMMON, a buffer may have been used in any way before: in
-        // an earlier submission, and on D3D12 every buffer is back in
-        // COMMON once a submission has run (the buffer state decays). D3D12
-        // orders a submission after the one before it; Vulkan doesn't, so
-        // the barrier waits for every earlier command and makes every write
-        // available, and the same calls are ordered on both.
+        // Out of COMMON, a buffer may have been used in any way before, in
+        // an earlier submission (crgpu_buffer_barrier). Vulkan doesn't order
+        // a submission after the one before it, so the barrier waits for
+        // every earlier command and makes every write available, as D3D12's
+        // does (SyncBefore ALL, card S109); a buffer copied into in COMMON
+        // is then ordered before a later submission's copy over it.
         if (b->state_before == CRGPU_RESOURCE_STATE_COMMON) {
             vk_buffer_barriers[i].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             src_stage |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;

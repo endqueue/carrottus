@@ -15,5 +15,10 @@ const char *crgpu_test_metal_layer_gravity(void *layer);
 /* Sets a gravity no present scaling uses (center), so a test can see that
  * swap chain creation replaced it. */
 void crgpu_test_metal_layer_set_gravity_other(void *layer);
+/* The layer's colorspace: "sRGB", "extendedLinearSRGB", "PQ", "none" for
+ * nil, or "other" (card S11 c). */
+const char *crgpu_test_metal_layer_colorspace(void *layer);
+/* Whether the layer asks for extended dynamic range content. */
+bool crgpu_test_metal_layer_wants_edr(void *layer);
 
 #endif

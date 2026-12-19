@@ -70,9 +70,6 @@ ID3D12PipelineState *crgpu_get_d3d12_pipeline_state(crgpu_graphics_pipeline pipe
 ID3D12Fence1 *crgpu_get_d3d12_fence(crgpu_fence fence) {
     return fence ? fence->_d3d_fence.Get() : nullptr;
 }
-ID3D12Fence1 *crgpu_get_d3d12_fence_from_semaphore(crgpu_semaphore semaphore) {
-    return semaphore ? semaphore->_d3d_fence.Get() : nullptr;
-}
 
 } // extern "C"
 

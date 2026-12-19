@@ -176,6 +176,12 @@ static bool crgpu_d3d12___read_adapter_facts(crgpu_adapter_d3d12 *adapter) {
 	Microsoft::WRL::ComPtr<ID3D12Device> probe;
 	if (FAILED(D3D12CreateDevice(adapter->_dxgi_adapter.Get(), crgpu_d3d12___minimum_feature_level, IID_PPV_ARGS(&probe))))
 		return false;
+	// Image barriers are enhanced barriers (card S108): an adapter whose
+	// driver doesn't take them isn't listed, as one below 12_0 isn't, until
+	// the card's (c) is drafted for one. Not verified yet (card X64).
+	D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12 = {};
+	if (FAILED(probe->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options12, sizeof(options12))) || !options12.EnhancedBarriersSupported)
+		return false;
 
 	WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, properties->description, (int)sizeof(properties->description), NULL, NULL);
 	properties->description[sizeof(properties->description) - 1] = '\0';
@@ -232,13 +238,15 @@ static bool crgpu_d3d12___read_adapter_facts(crgpu_adapter_d3d12 *adapter) {
 
 	// A device makes as many queues of each type as asked, and D3D12 says
 	// nothing about where they run.
-	properties->queue_pool_count     = 3;
-	properties->queue_pools[0].kinds = CRGPU_QUEUE_KIND_DIRECT;
-	properties->queue_pools[1].kinds = CRGPU_QUEUE_KIND_COMPUTE;
-	properties->queue_pools[2].kinds = CRGPU_QUEUE_KIND_COPY;
+	// Into the adapter's own array, which the properties point at (card
+	// S11 a).
+	properties->queue_pool_count  = 3;
+	facts->queue_pools[0].kinds = CRGPU_QUEUE_KIND_DIRECT;
+	facts->queue_pools[1].kinds = CRGPU_QUEUE_KIND_COMPUTE;
+	facts->queue_pools[2].kinds = CRGPU_QUEUE_KIND_COPY;
 	for (uint32_t i = 0; i < 3; ++i) {
-		properties->queue_pools[i].max_queues = UINT32_MAX;
-		properties->queue_pools[i].engine     = CRGPU_QUEUE_POOL_ENGINE_UNKNOWN;
+		facts->queue_pools[i].max_queues = UINT32_MAX;
+		facts->queue_pools[i].engine     = CRGPU_QUEUE_POOL_ENGINE_UNKNOWN;
 	}
 
 	CRGPU_FEATURES features = 0;

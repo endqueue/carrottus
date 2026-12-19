@@ -563,6 +563,14 @@ if(NOT TARGET carrottus)
                 "-framework QuartzCore"
                 "-framework Foundation"
             )
+            # The screen's EDR headroom, for the HDR colour spaces a surface
+            # reports (crgpu_surface_get_formats, card S11 c): NSScreen on
+            # macOS, UIScreen on iOS.
+            if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+                target_link_libraries(carrottus PRIVATE "-framework UIKit")
+            else()
+                target_link_libraries(carrottus PRIVATE "-framework AppKit")
+            endif()
 
             # CrGPU takes a .metallib and compiles nothing (card A9,
             # revised): no SPIRV-Cross here since 2026-10-31; the caller's
@@ -707,6 +715,9 @@ if(NOT TARGET carrottus)
             # whose Metal writes it as [[color(1)]]).
             "crgpu_test_objects_dual_source_frag|objects_dual_source_frag|ps_6_0|"
             "crgpu_test_objects_draw_mesh|objects_draw_mesh|ms_6_5|spvMeshShadingEXT"
+            # A pass's viewport and scissor (card S110): a quad over the whole
+            # clip volume, for objects_clip_frag.
+            "crgpu_test_objects_clip_mesh|objects_clip_mesh|ms_6_5|spvMeshShadingEXT"
             "crgpu_test_objects_double_comp|objects_double_comp|cs_6_0|"
             # An attachment image cleared first, then written by compute (card S38).
             "crgpu_test_objects_first_use_comp|objects_first_use_comp|cs_6_0|"
@@ -801,6 +812,15 @@ if(NOT TARGET carrottus)
             target_sources(crgpu_objects_test PRIVATE tests/crgpu_test_metal_layer.m)
             target_link_libraries(crgpu_objects_test PRIVATE "-framework QuartzCore" "-framework Foundation")
         endif()
+        # On Linux a window never shown (a wl_surface with no role, an X11
+        # window never mapped) is a surface, so the test makes swap chains on
+        # one where a display is (card S11 c, d).
+        if(GRAPHICS_BACKEND STREQUAL "Vulkan" AND CRGPU_LINUX_WSI STREQUAL "Wayland")
+            target_link_libraries(crgpu_objects_test PRIVATE ${WAYLAND_LIBRARIES})
+            target_include_directories(crgpu_objects_test PRIVATE ${WAYLAND_INCLUDE_DIRS})
+        elseif(GRAPHICS_BACKEND STREQUAL "Vulkan" AND CRGPU_LINUX_WSI STREQUAL "Xlib")
+            target_link_libraries(crgpu_objects_test PRIVATE X11)
+        endif()
         # The begun-again test's watchdog shares an atomic flag (C11's
         # <stdatomic.h>, which MSVC's C compiler gives only from C11 and
         # behind /experimental:c11atomics, as craudio_test's).
@@ -818,11 +838,37 @@ if(NOT TARGET carrottus)
         # The same for card A4: a pipeline of one sample in a pass of four.
         add_test(NAME crgpu_sample_count_misuse COMMAND crgpu_objects_test --provoke-sample-count-mismatch)
         set_tests_properties(crgpu_sample_count_misuse PROPERTIES SKIP_RETURN_CODE 77)
+        # The same for card S110: a draw with no viewport set since its pass
+        # began, and one with no scissor rectangle; each recorded and dropped
+        # without a submit.
+        add_test(NAME crgpu_viewport_unset_misuse COMMAND crgpu_objects_test --provoke-viewport-unset)
+        set_tests_properties(crgpu_viewport_unset_misuse PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME crgpu_scissor_unset_misuse COMMAND crgpu_objects_test --provoke-scissor-unset)
+        set_tests_properties(crgpu_scissor_unset_misuse PROPERTIES SKIP_RETURN_CODE 77)
+        # And card S108: a barrier naming an old layout the image isn't in,
+        # recorded and dropped without a submit.
+        add_test(NAME crgpu_wrong_old_layout_misuse COMMAND crgpu_objects_test --provoke-wrong-old-layout)
+        set_tests_properties(crgpu_wrong_old_layout_misuse PROPERTIES SKIP_RETURN_CODE 77)
+        # And card S109: two copies into one buffer's bytes with no barrier
+        # between, which synchronization validation alone reports.
+        add_test(NAME crgpu_unordered_copies_misuse COMMAND crgpu_objects_test --provoke-unordered-copies)
+        set_tests_properties(crgpu_unordered_copies_misuse PROPERTIES SKIP_RETURN_CODE 77)
+        # And card S118: attachment images naming no clear value, cleared.
+        # Silent on Vulkan and Metal, which don't read the value; on D3D12
+        # each clear call is expected to store [820] / [821] (Not verified
+        # yet, card S117), read through the info queue (dxguid's IID).
+        add_test(NAME crgpu_clear_without_value COMMAND crgpu_objects_test --provoke-clear-without-value)
+        set_tests_properties(crgpu_clear_without_value PROPERTIES SKIP_RETURN_CODE 77)
+        if(GRAPHICS_BACKEND STREQUAL "D3D12")
+            target_link_libraries(crgpu_objects_test PRIVATE dxguid)
+        endif()
         if(UNIX AND NOT APPLE)
             # Under the -asan presets: what Mesa's drivers keep once per
             # load and lose at the loader's unload, third-party code, its
             # entry with its reason in the file (tests/sanitizers/).
-            foreach(_test crgpu_device_test crgpu_objects_test crgpu_read_only_depth_misuse crgpu_sample_count_misuse)
+            foreach(_test crgpu_device_test crgpu_objects_test crgpu_read_only_depth_misuse crgpu_sample_count_misuse
+                    crgpu_viewport_unset_misuse crgpu_scissor_unset_misuse crgpu_wrong_old_layout_misuse
+                    crgpu_unordered_copies_misuse crgpu_clear_without_value)
                 set_tests_properties(${_test} PROPERTIES ENVIRONMENT_MODIFICATION
                     "LSAN_OPTIONS=string_append::suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/sanitizers/linux-lsan.supp")
             endforeach()

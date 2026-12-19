@@ -93,13 +93,15 @@ static void crgpumetal___internal_read_adapter_facts(crgpu_adapter_metal *adapte
 
 	// Any MTLCommandQueue encodes any work: one pool per kind, as many as
 	// asked.
-	properties->queue_pool_count           = 3;
-	properties->queue_pools[0].kinds       = CRGPU_QUEUE_KIND_DIRECT;
-	properties->queue_pools[1].kinds       = CRGPU_QUEUE_KIND_COMPUTE;
-	properties->queue_pools[2].kinds       = CRGPU_QUEUE_KIND_COPY;
+	// Into the adapter's own array, which the properties point at (card
+	// S11 a).
+	properties->queue_pool_count      = 3;
+	facts->queue_pools[0].kinds       = CRGPU_QUEUE_KIND_DIRECT;
+	facts->queue_pools[1].kinds       = CRGPU_QUEUE_KIND_COMPUTE;
+	facts->queue_pools[2].kinds       = CRGPU_QUEUE_KIND_COPY;
 	for (uint32_t i = 0; i < 3; i++) {
-		properties->queue_pools[i].max_queues = UINT32_MAX;
-		properties->queue_pools[i].engine     = CRGPU_QUEUE_POOL_ENGINE_UNKNOWN;
+		facts->queue_pools[i].max_queues = UINT32_MAX;
+		facts->queue_pools[i].engine     = CRGPU_QUEUE_POOL_ENGINE_UNKNOWN;
 	}
 
 	CRGPU_FEATURES features = 0;

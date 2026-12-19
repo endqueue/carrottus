@@ -291,6 +291,11 @@ static CR_RESULT crgpuvulkan__determine_vulkan_extensions(
     names[count++] = "VK_KHR_wayland_surface";
     names[count++] = "VK_KHR_xlib_surface";
 #endif
+    // The colour spaces past SRGB_NONLINEAR a surface may report (card S11 c),
+    // enabled where the loader has it; without it a surface reports
+    // SRGB_NONLINEAR only.
+    if (crgpuvulkan___extension_listed(&available, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+        names[count++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
     // Debug labels (crgpu_command_list_begin_debug_label) and object names: only
     // read by tools, and enabled wherever the loader has them.
     if (crgpuvulkan___extension_listed(&available, VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
@@ -366,7 +371,10 @@ static CR_RESULT crgpuvulkan___read_queue_families(
     adapter->_family_copy    = copy;
 
     // One pool per family the rule picked, its kinds the ones made from it.
+    // Into the adapter's own array, which the properties point at (card
+    // S11 a).
     CRGPU_ADAPTER_PROPERTIES *properties = &adapter->_facts.properties;
+    CRGPU_QUEUE_POOL *pools              = adapter->_facts.queue_pools;
     const uint32_t kind_family[3]          = {direct, compute, copy};
     const CRGPU_QUEUE_KINDS kind_bit[3]  = {CRGPU_QUEUE_KIND_DIRECT, CRGPU_QUEUE_KIND_COMPUTE, CRGPU_QUEUE_KIND_COPY};
     uint32_t pool_family[3]                = {0};
@@ -378,14 +386,14 @@ static CR_RESULT crgpuvulkan___read_queue_families(
         if (pool == properties->queue_pool_count) {
             pool_family[pool] = kind_family[k];
             const VkQueueFamilyProperties *family    = &families[kind_family[k]];
-            properties->queue_pools[pool].kinds      = 0;
-            properties->queue_pools[pool].max_queues = family->queueCount;
-            properties->queue_pools[pool].engine     = (family->queueFlags & VK_QUEUE_GRAPHICS_BIT)
+            pools[pool].kinds      = 0;
+            pools[pool].max_queues = family->queueCount;
+            pools[pool].engine     = (family->queueFlags & VK_QUEUE_GRAPHICS_BIT)
                                                            ? CRGPU_QUEUE_POOL_ENGINE_GRAPHICS
                                                            : CRGPU_QUEUE_POOL_ENGINE_SEPARATE;
             properties->queue_pool_count++;
         }
-        properties->queue_pools[pool].kinds |= kind_bit[k];
+        pools[pool].kinds |= kind_bit[k];
     }
 
     // Timestamps are written by command lists on the direct queues, whose
@@ -900,7 +908,9 @@ CR_RESULT crgpu_instance_create(
     createInfo.pNext = NULL;
     createInfo.flags = 0;
     createInfo.pApplicationInfo = &appInfo;
-    const char *extensionNames[8] = {0};
+    // At most eight: two or three surface ones, the colour spaces, debug
+    // utils, and three for surface maintenance.
+    const char *extensionNames[9] = {0};
     bool surfaceMaintenance1Khr = false;
     bool surfaceMaintenance1Ext = false;
     const CR_RESULT extensions_sr = crgpuvulkan__determine_vulkan_extensions(

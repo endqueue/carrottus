@@ -75,11 +75,19 @@
  * by the CPU call and by a compute shader, rq_shadow.slang drawn, a placed
  * structure, and each call's refusals in order (test_ray_queries).
  *
+ * And a clear value (card A100 c, S118): R8G8B8A8, D32 (and sampled, D3D12's
+ * typeless branch) and a stencil format the adapter has, each committed and
+ * placed, naming the value it is cleared to, cleared by a pass and by the
+ * clear calls and read back where it copies; D3D12 silent
+ * (test_clear_value). --provoke-clear-without-value runs the same images
+ * naming none, its own ctest: on D3D12 each clear call is expected to store
+ * [820] / [821] (Not verified yet, card S117); elsewhere it only draws.
+ *
  * Not here, because they can't run on every backend: the storage-buffer and
  * storage-image bindless calls and crgpu_command_list_bind_compute_bindless_resources
  * (CRGPU_EXT_BINDLESS, 0 on Metal).
  *
- *   crgpu_objects_test [--adapter N]
+ *   crgpu_objects_test [--adapter N] [--provoke-clear-without-value]
  *
  * --adapter picks the adapter, by its index in crgpu_adapter_enumerate();
  * 0 by default. Exits 0 when every check passes, 1 when one fails, 77
@@ -110,9 +118,21 @@
 #include "crgpu_test_metal_layer.h"
 #endif
 
+#if defined(CRGPU_PLATFORM_WAYLAND)
+#include <wayland-client.h>
+#elif defined(CRGPU_PLATFORM_XLIB)
+#include <X11/Xlib.h>
+#endif
+
 #define SKIPPED 77
 
 static int failures = 0;
+
+// --without-transfer-order (card S109): the tests of two copies into the
+// same bytes leave out the barrier between them and check no bytes, for a
+// run by hand under synchronization validation that must report each
+// write after write. See "Equal transfer states order transfers".
+static bool transfer_unordered = false;
 
 #define CHECK(cond)                                                              \
 	do {                                                                         \
@@ -154,15 +174,6 @@ static void test_fence_signal(crgpu_device device) {
 	crgpu_fence_destroy(fence);
 }
 
-static void test_semaphore(crgpu_device device) {
-	crgpu_semaphore semaphore = NULL;
-	CHECK(crgpu_semaphore_create(NULL, &semaphore) == CR_RESULT_GPU_INVALID_DEVICE);
-	CHECK(crgpu_semaphore_create(device, NULL) == CR_RESULT_NULL_OUTPUT_PARAMETER);
-	CHECK(crgpu_semaphore_create(device, &semaphore) == CR_SUCCESS);
-	CHECK(semaphore != NULL);
-	crgpu_semaphore_destroy(semaphore);
-	crgpu_semaphore_destroy(NULL);
-}
 
 static void test_buffer_and_view(crgpu_device device) {
 	char name[32];
@@ -347,21 +358,40 @@ static void test_descriptor_pool_reset(crgpu_device device) {
 }
 
 // A swap chain desc with every field but the scaling set to what any
-// backend takes; the queue is the device's first direct one.
-static crgpu_swap_chain_desc swap_chain_desc_for(crgpu_device device, crgpu_surface surface, CRGPU_PRESENT_SCALING scaling) {
+// backend takes; the queue is the device's first direct one. The buffer
+// count is the fewest the surface takes (card S95 c) where the surface is
+// a real one ([real]); 1 otherwise, for the checks that come before a
+// surface is read.
+static crgpu_swap_chain_desc swap_chain_desc_of(crgpu_device device, crgpu_surface surface, CRGPU_PRESENT_SCALING scaling, bool real) {
 	crgpu_swap_chain_desc desc;
 	memset(&desc, 0, sizeof(desc));
 	desc.base.type = CR_STRUCT_TYPE_GPU_SWAP_CHAIN_DESC;
 	desc.surface   = surface;
 	crgpu_command_queue_get(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &desc.queue);
-	desc.width           = 64;
-	desc.height          = 64;
-	desc.buffer_count    = 1;
-	desc.format          = CRGPU_FORMAT_B8G8R8A8_UNORM;
-	desc.present_mode    = CRGPU_PRESENT_MODE_FIFO;
-	desc.present_scaling = scaling;
-	desc.fullscreen_mode = CRGPU_FULLSCREEN_MODE_WINDOWED;
+	desc.width        = 64;
+	desc.height       = 64;
+	desc.buffer_count = 1;
+	if (real) {
+		uint32_t most = 0;
+		CHECK(crgpu_surface_get_image_count_range(device, surface, &desc.buffer_count, &most) == CR_SUCCESS);
+	}
+	desc.format               = CRGPU_FORMAT_B8G8R8A8_UNORM;
+	desc.color_space          = CRGPU_COLOR_SPACE_SRGB_NONLINEAR;
+	desc.present_mode         = CRGPU_PRESENT_MODE_FIFO;
+	desc.present_scaling      = scaling;
+	desc.fullscreen_mode      = CRGPU_FULLSCREEN_MODE_WINDOWED;
+	desc.max_frames_in_flight = 1;
 	return desc;
+}
+
+// swap_chain_desc_of() for a surface Carrottus GPU may not read.
+static crgpu_swap_chain_desc swap_chain_desc_for(crgpu_device device, crgpu_surface surface, CRGPU_PRESENT_SCALING scaling) {
+	return swap_chain_desc_of(device, surface, scaling, false);
+}
+
+// swap_chain_desc_of() for a real surface.
+static crgpu_swap_chain_desc real_swap_chain_desc(crgpu_device device, crgpu_surface surface, CRGPU_PRESENT_SCALING scaling) {
+	return swap_chain_desc_of(device, surface, scaling, true);
 }
 
 // A surface Carrottus GPU never made, for the checks that come before a surface
@@ -380,6 +410,15 @@ static void test_present_scaling_without_present(crgpu_device device) {
 	crgpu_surface surface = not_a_surface();
 	uint32_t scalings       = 0;
 	CHECK(crgpu_surface_get_present_scalings(device, surface, &scalings) == CR_RESULT_GPU_FEATURE_NOT_SUPPORTED);
+	uint32_t count = 7;
+	CHECK(crgpu_surface_get_formats(device, surface, 0, NULL, &count) == CR_RESULT_GPU_FEATURE_NOT_SUPPORTED);
+	CHECK(count == 7);
+	CRGPU_PRESENT_MODES modes = 7;
+	CHECK(crgpu_surface_get_present_modes(device, surface, &modes) == CR_RESULT_GPU_FEATURE_NOT_SUPPORTED);
+	CHECK(modes == 7);
+	uint32_t least = 7, most = 7;
+	CHECK(crgpu_surface_get_image_count_range(device, surface, &least, &most) == CR_RESULT_GPU_FEATURE_NOT_SUPPORTED);
+	CHECK(least == 7 && most == 7);
 	crgpu_swap_chain_desc desc = swap_chain_desc_for(device, surface, CRGPU_PRESENT_SCALING_NONE);
 	crgpu_swap_chain swap_chain = NULL;
 	// The feature is checked before the scaling.
@@ -422,8 +461,78 @@ static void test_present_scaling_checks(crgpu_device device) {
 	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_INVALID_COMMAND_QUEUE);
 	CHECK(swap_chain == NULL);
 
+	// The colour space (card S11 c): required, exactly one value, checked
+	// after the scaling and before the surface is read.
+	desc               = swap_chain_desc_for(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+	desc.color_space   = CRGPU_COLOR_SPACE_NONE;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_INVALID_COLOR_SPACE);
+	desc.color_space = CRGPU_COLOR_SPACE_HDR10_ST2084 + 1;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_INVALID_COLOR_SPACE);
+	desc.color_space = 0xffffffffu;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_INVALID_COLOR_SPACE);
+	desc.present_scaling = CRGPU_PRESENT_SCALING_NONE;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_INVALID_PRESENT_SCALING);
+	CHECK(swap_chain == NULL);
+
+	// crgpu_surface_get_formats' checks, none of which reads the surface.
+	CRGPU_SURFACE_FORMAT formats[2];
+	memset(formats, 0xab, sizeof(formats));
+	uint32_t count = 0xdeadu;
+	CHECK(crgpu_surface_get_formats(NULL, surface, 0, NULL, &count) == CR_RESULT_GPU_INVALID_DEVICE);
+	CHECK(crgpu_surface_get_formats(device, NULL, 0, NULL, &count) == CR_RESULT_GPU_INVALID_SURFACE);
+	CHECK(crgpu_surface_get_formats(device, surface, 0, NULL, NULL) == CR_RESULT_NULL_OUTPUT_PARAMETER);
+	CHECK(crgpu_surface_get_formats(device, surface, 2, NULL, &count) == CR_RESULT_NULL_OUTPUT_PARAMETER);
+	CHECK(crgpu_surface_get_formats(device, NULL, 2, NULL, NULL) == CR_RESULT_GPU_INVALID_SURFACE);
+	CHECK(count == 0xdeadu);
+	CHECK(formats[0].format == 0xababababu);
+
+	// The present mode and the frames in flight (card S95): required,
+	// checked after the colour space and before the surface is read.
+	desc              = swap_chain_desc_for(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+	desc.present_mode = CRGPU_PRESENT_MODE_NONE;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_INVALID_PRESENT_MODE);
+	desc.present_mode = CRGPU_PRESENT_MODE_IMMEDIATE + 1;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_INVALID_PRESENT_MODE);
+	desc.present_mode = 0xffffffffu;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_INVALID_PRESENT_MODE);
+	desc.color_space = CRGPU_COLOR_SPACE_NONE;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_INVALID_COLOR_SPACE);
+	desc                      = swap_chain_desc_for(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+	desc.max_frames_in_flight = 0;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_DESC_INVALID_PARAMETERS);
+	desc.max_frames_in_flight = 17;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_DESC_INVALID_PARAMETERS);
+	desc.present_mode = CRGPU_PRESENT_MODE_NONE;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_INVALID_PRESENT_MODE);
+	CHECK(swap_chain == NULL);
+	CHECK(CRGPU_PRESENT_MODES_FIFO == (1u << CRGPU_PRESENT_MODE_FIFO));
+	CHECK(CRGPU_PRESENT_MODES_MAILBOX == (1u << CRGPU_PRESENT_MODE_MAILBOX));
+	CHECK(CRGPU_PRESENT_MODES_IMMEDIATE == (1u << CRGPU_PRESENT_MODE_IMMEDIATE));
+
+	// The two queries' checks (card S95), none of which reads the surface.
+	CRGPU_PRESENT_MODES modes = 0xdeadu;
+	CHECK(crgpu_surface_get_present_modes(NULL, surface, &modes) == CR_RESULT_GPU_INVALID_DEVICE);
+	CHECK(crgpu_surface_get_present_modes(device, NULL, &modes) == CR_RESULT_GPU_INVALID_SURFACE);
+	CHECK(crgpu_surface_get_present_modes(device, surface, NULL) == CR_RESULT_NULL_OUTPUT_PARAMETER);
+	CHECK(crgpu_surface_get_present_modes(device, NULL, NULL) == CR_RESULT_GPU_INVALID_SURFACE);
+	CHECK(modes == 0xdeadu);
+	uint32_t least = 0xdeadu, most = 0xdeadu;
+	CHECK(crgpu_surface_get_image_count_range(NULL, surface, &least, &most) == CR_RESULT_GPU_INVALID_DEVICE);
+	CHECK(crgpu_surface_get_image_count_range(device, NULL, &least, &most) == CR_RESULT_GPU_INVALID_SURFACE);
+	CHECK(crgpu_surface_get_image_count_range(device, surface, NULL, &most) == CR_RESULT_NULL_OUTPUT_PARAMETER);
+	CHECK(crgpu_surface_get_image_count_range(device, surface, &least, NULL) == CR_RESULT_NULL_OUTPUT_PARAMETER);
+	CHECK(crgpu_surface_get_image_count_range(device, NULL, NULL, NULL) == CR_RESULT_GPU_INVALID_SURFACE);
+	CHECK(least == 0xdeadu && most == 0xdeadu);
+
+	CHECK(strcmp(cr_result_str(CR_RESULT_GPU_INVALID_PRESENT_MODE), "CR_RESULT_GPU_INVALID_PRESENT_MODE") == 0);
+	CHECK(strcmp(cr_result_str(CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED), "CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED") == 0);
 	CHECK(strcmp(cr_result_str(CR_RESULT_GPU_INVALID_PRESENT_SCALING), "CR_RESULT_GPU_INVALID_PRESENT_SCALING") == 0);
 	CHECK(strcmp(cr_result_str(CR_RESULT_GPU_PRESENT_SCALING_NOT_SUPPORTED), "CR_RESULT_GPU_PRESENT_SCALING_NOT_SUPPORTED") == 0);
+	CHECK(strcmp(cr_result_str(CR_RESULT_GPU_INVALID_COLOR_SPACE), "CR_RESULT_GPU_INVALID_COLOR_SPACE") == 0);
+	CHECK(strcmp(cr_result_str(CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED), "CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED") == 0);
+	CHECK(strcmp(cr_result_str(CR_RESULT_GPU_SWAP_CHAIN_OUT_OF_DATE), "CR_RESULT_GPU_SWAP_CHAIN_OUT_OF_DATE") == 0);
+	CHECK(strcmp(cr_result_str(CR_RESULT_GPU_SURFACE_LOST), "CR_RESULT_GPU_SURFACE_LOST") == 0);
+	CHECK(crgpu_swap_chain_present(NULL, NULL) == CR_RESULT_GPU_INVALID_SWAP_CHAIN);
 }
 
 #if CRGPU_COMPILE_METAL_API
@@ -431,7 +540,7 @@ static void test_present_scaling_checks(crgpu_device device) {
 // [gravity] and reads its scaling back.
 static void check_metal_swap_chain(crgpu_device device, crgpu_surface surface, void *layer, CRGPU_PRESENT_SCALING scaling, const char *gravity) {
 	crgpu_test_metal_layer_set_gravity_other(layer);
-	crgpu_swap_chain_desc desc  = swap_chain_desc_for(device, surface, scaling);
+	crgpu_swap_chain_desc desc  = real_swap_chain_desc(device, surface, scaling);
 	crgpu_swap_chain swap_chain = NULL;
 	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_SUCCESS);
 	CHECK(swap_chain != NULL);
@@ -950,6 +1059,82 @@ static void run_once(crgpu_command_queue queue, crgpu_command_allocator allocato
 	crgpu_command_queue_wait_idle(queue);
 }
 
+// Card S108: crgpu_command_list_pipeline_barrier() out of memory records
+// nothing. A new list's barrier scratch is empty, so its first image entry
+// asks for memory, which the allocator refuses. The entry names a state the
+// image isn't in (it is in TRANSFER_DST, the entry says SHADER_RESOURCE):
+// recorded, the layer would report it; nothing is, so it is silent. The
+// list is dropped without a submit.
+static void test_pipeline_barrier_out_of_memory(crgpu_adapter adapter, crtest_allocator *tracker) {
+	crgpu_device_desc device_desc;
+	memset(&device_desc, 0, sizeof(device_desc));
+	device_desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	device_desc.direct_queue_count = 1;
+	device_desc.debug_name         = "crgpu_objects_test barrier out of memory";
+	crgpu_device device            = NULL;
+	CHECK(crgpu_device_create(adapter, &device_desc, &device) == CR_SUCCESS);
+	if (!device)
+		return;
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type          = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type               = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator allocator = NULL;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+	crgpu_command_list cmd = NULL;
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &cmd) == CR_SUCCESS);
+	crgpu_image image = make_image(device, NULL, CRGPU_IMAGE_USAGE_SAMPLED | CRGPU_IMAGE_USAGE_TRANSFER_DST, CRGPU_FORMAT_R8G8B8A8_UNORM, 4, 4,
+	                               "barrier out of memory");
+	if (cmd && image) {
+		crgpu_command_list_begin(cmd);
+		crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		crgpu_image_barrier entry;
+		memset(&entry, 0, sizeof(entry));
+		entry.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_BARRIER;
+		entry.image        = image;
+		entry.state_before = CRGPU_RESOURCE_STATE_SHADER_RESOURCE;
+		entry.state_after  = CRGPU_RESOURCE_STATE_COPY_DEST;
+		const size_t asked_before = tracker->asked;
+		tracker->refuse_after     = tracker->given;
+		crgpu_command_list_pipeline_barrier(cmd, NULL, 0, &entry, 1);
+		tracker->refuse_after = SIZE_MAX;
+		// The barrier asked for its scratch and was refused.
+		CHECK(tracker->asked > asked_before);
+		crgpu_command_list_end(cmd);
+		printf("crgpu_objects_test: a pipeline barrier's image entry refused its memory, nothing recorded (card S108)\n");
+	}
+	// Card S109: a new list's first entry, COPY_DEST to COPY_DEST on a
+	// READBACK buffer that was never copied into (no write to order),
+	// refused its memory: nothing recorded.
+	crgpu_command_list second = NULL;
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &second) == CR_SUCCESS);
+	crgpu_buffer back = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, 256, NULL);
+	if (second && back) {
+		crgpu_command_list_begin(second);
+		crgpu_buffer_barrier entry;
+		memset(&entry, 0, sizeof(entry));
+		entry.base.type           = CR_STRUCT_TYPE_GPU_BUFFER_BARRIER;
+		entry.buffer              = back;
+		entry.state_before        = CRGPU_RESOURCE_STATE_COPY_DEST;
+		entry.state_after         = CRGPU_RESOURCE_STATE_COPY_DEST;
+		const size_t asked_before = tracker->asked;
+		tracker->refuse_after     = tracker->given;
+		crgpu_command_list_pipeline_barrier(second, &entry, 1, NULL, 0);
+		tracker->refuse_after = SIZE_MAX;
+		CHECK(tracker->asked > asked_before);
+		crgpu_command_list_end(second);
+		printf("crgpu_objects_test: a pipeline barrier's buffer entry, COPY_DEST to COPY_DEST, refused its memory, nothing recorded (card S109)\n");
+	}
+	crgpu_buffer_destroy(back);
+	crgpu_command_list_destroy(second);
+	crgpu_image_destroy(image);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+	crgpu_device_destroy(device);
+}
+
 // ---- A list begun again without a submit (card S53) ------------------------
 
 // A recording that is never submitted is dropped when its list is begun
@@ -1090,6 +1275,10 @@ typedef struct draw_frame {
 	crgpu_image target, copy, depth, texture;
 	crgpu_image_view target_view, depth_view;
 	crgpu_buffer vertex_upload, vertices, texel_upload, indirect, readback_target, readback_copy;
+	// The texels with their rows swapped, which the out-of-order run (card
+	// S108, T3) uploads, and whether the texture holds them.
+	crgpu_buffer texel_upload_swapped;
+	bool texels_swapped;
 	crgpu_vertex_buffer_binding corners, instances[8];
 	crgpu_buffer indices;
 	uint64_t texel_row_pitch, row_pitch;
@@ -1307,6 +1496,31 @@ static void record_pass_left_open(crgpu_command_list cmd, void *context) {
 	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
 }
 
+// Card S108, T3: list A, the texture from UNDEFINED to TRANSFER_DST and the
+// swapped texels copied in. Recorded after list B and submitted before it.
+static void record_texture_upload(crgpu_command_list cmd, void *context) {
+	draw_frame *f = (draw_frame *)context;
+	crgpu_command_list_image_barrier(cmd, f->texture, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(f->texel_row_pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = 2;
+	copy.height            = 2;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_buffer_to_image(cmd, f->texel_upload_swapped, f->texture, &copy) == CR_SUCCESS);
+}
+
+// List B: the texture from TRANSFER_DST to SHADER_READ_ONLY, then the frame
+// that samples it. Recorded first: when it is recorded the texture was
+// last moved, by the frame before, to SHADER_READ_ONLY, and only list A,
+// recorded after it and run before it, leaves it in TRANSFER_DST.
+static void record_texture_then_frame(crgpu_command_list cmd, void *context) {
+	draw_frame *f = (draw_frame *)context;
+	crgpu_command_list_image_barrier(cmd, f->texture, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
+	record_frame(cmd, context);
+}
+
 static void check_frame(const draw_frame *f, const uint8_t *pixels, const char *which) {
 	const uint32_t pitch = (uint32_t)f->row_pitch;
 	const int tint       = 51; // the uniform buffer's blue, added to every draw
@@ -1321,11 +1535,13 @@ static void check_frame(const draw_frame *f, const uint8_t *pixels, const char *
 	CHECK(cell_is(pixels, pitch, 7, 0, 0, 255, 255, 255));
 	CHECK(cell_is(pixels, pitch, 0, 1, 153, 51, tint, 255));  // draw_indexed_indirect, both draws
 	CHECK(cell_is(pixels, pitch, 1, 1, 153, 51, tint, 255));
-	// The texture: red, green above; blue, white below; nearest texels.
-	CHECK(pixel_is(pixels, pitch, 2 * DRAW_CELL + 2, 1 * DRAW_CELL + 2, 255, 0, tint, 255));
-	CHECK(pixel_is(pixels, pitch, 2 * DRAW_CELL + 6, 1 * DRAW_CELL + 2, 0, 255, tint, 255));
-	CHECK(pixel_is(pixels, pitch, 2 * DRAW_CELL + 2, 1 * DRAW_CELL + 6, 0, 0, 255, 255));
-	CHECK(pixel_is(pixels, pitch, 2 * DRAW_CELL + 6, 1 * DRAW_CELL + 6, 255, 255, 255, 255));
+	// The texture: red, green above; blue, white below; nearest texels
+	// (the rows the other way round once the swapped texels are uploaded).
+	const uint32_t above = f->texels_swapped ? 6 : 2, below = f->texels_swapped ? 2 : 6;
+	CHECK(pixel_is(pixels, pitch, 2 * DRAW_CELL + 2, 1 * DRAW_CELL + above, 255, 0, tint, 255));
+	CHECK(pixel_is(pixels, pitch, 2 * DRAW_CELL + 6, 1 * DRAW_CELL + above, 0, 255, tint, 255));
+	CHECK(pixel_is(pixels, pitch, 2 * DRAW_CELL + 2, 1 * DRAW_CELL + below, 0, 0, 255, 255));
+	CHECK(pixel_is(pixels, pitch, 2 * DRAW_CELL + 6, 1 * DRAW_CELL + below, 255, 255, 255, 255));
 	// Depth: (3, 1) drawn, then drawn over within the bounds where they are
 	// tested; (4, 1) not drawn; (5, 1) drawn; (6, 1) outside the bounds.
 	if (f->depth_bounded)
@@ -1352,6 +1568,32 @@ static void read_back(const draw_frame *f, crgpu_buffer buffer, uint64_t size, c
 	CHECK(crgpu_buffer_invalidate(buffer, 0, size) == CR_SUCCESS);
 	check_frame(f, (const uint8_t *)mapped, which);
 	crgpu_buffer_unmap(buffer);
+}
+
+// Card S108, T3: two lists of one allocator, B recorded and ended before A,
+// submitted together as {A, B}. Each barrier names the layout the texture is
+// in when the GPU runs it, not when it was recorded: B's names TRANSFER_DST,
+// which only A, run before it, leaves. A backend that took the layout from
+// the order of recording named SHADER_READ_ONLY in A's barrier (D3D12's
+// debug layer: [527]). Silent under the layer, and the swapped texels drawn.
+static void test_frame_out_of_order(draw_frame *f, crgpu_command_queue queue, crgpu_command_allocator allocator, crgpu_command_list cmd) {
+	crgpu_command_list first = NULL;
+	CHECK(crgpu_command_list_create(allocator, &first) == CR_SUCCESS);
+	if (!first || !f->texel_upload_swapped)
+		return;
+	CHECK(crgpu_command_allocator_reset(allocator) == CR_SUCCESS);
+	crgpu_command_list_begin(cmd);
+	record_texture_then_frame(cmd, f);
+	crgpu_command_list_end(cmd);
+	crgpu_command_list_begin(first);
+	record_texture_upload(first, f);
+	crgpu_command_list_end(first);
+	crgpu_command_list lists[2] = {first, cmd};
+	CHECK(crgpu_command_queue_submit_lists(queue, lists, 2) == CR_SUCCESS);
+	crgpu_command_queue_wait_idle(queue);
+	f->texels_swapped = true;
+	crgpu_command_list_destroy(first);
+	printf("crgpu_objects_test: a texture's upload and its sampling recorded in the other order from their run (card S108)\n");
 }
 
 static void test_draw_frame(crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator, crgpu_command_list cmd) {
@@ -1552,6 +1794,9 @@ static void test_draw_frame(crgpu_device device, crgpu_command_queue queue, crgp
 		memcpy(texels, top, 8);
 		memcpy(texels + f.texel_row_pitch, bottom, 8);
 		f.texel_upload = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, texel_total, texels);
+		memcpy(texels, bottom, 8);
+		memcpy(texels + f.texel_row_pitch, top, 8);
+		f.texel_upload_swapped = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, texel_total, texels);
 	}
 	uint64_t total = 0;
 	crgpu_image_get_buffer_copy_size(f.target, 0, &f.row_pitch, &total);
@@ -1601,6 +1846,8 @@ static void test_draw_frame(crgpu_device device, crgpu_command_queue queue, crgp
 			CHECK(ns[1] >= ns[0]);
 			printf("crgpu_objects_test: the pass took %llu ns on the GPU\n", (unsigned long long)(ns[1] - ns[0]));
 		}
+		test_frame_out_of_order(&f, queue, allocator, cmd);
+		read_back(&f, f.readback_target, total, "target, its lists recorded out of order");
 	}
 
 	crgpu_timestamp_set_destroy(f.timestamps);
@@ -1615,6 +1862,7 @@ static void test_draw_frame(crgpu_device device, crgpu_command_queue queue, crgp
 	crgpu_heap_destroy(image_heap);
 	crgpu_buffer_destroy(f.readback_copy);
 	crgpu_buffer_destroy(f.readback_target);
+	crgpu_buffer_destroy(f.texel_upload_swapped);
 	crgpu_buffer_destroy(f.texel_upload);
 	crgpu_buffer_destroy(uniform);
 	crgpu_buffer_destroy(f.indirect);
@@ -2423,6 +2671,331 @@ static void test_clip_depth(crgpu_device device, crgpu_command_queue queue, crgp
 	crgpu_image_destroy(r.depth);
 	crgpu_image_destroy(r.target);
 	crgpu_buffer_destroy(vertex_buffer);
+	crgpu_shader_module_destroy(fragment);
+	crgpu_shader_module_destroy(vertex);
+}
+
+// ---- A pass's viewport and scissor (card S110) ------------------------------
+
+// A pass starts with no viewport and no scissor rectangle, and nothing set in
+// an earlier pass, or outside one, is carried into it
+// (crgpu_command_list_set_viewports()). A target of VS_COLUMNS columns,
+// VS_CELL pixels each; every draw is a quad over the whole clip volume, so
+// only the viewport and the scissor rectangle bound it, and both are set to
+// the same columns. Vulkan and D3D12 keep both across passes, so these can't
+// fail there: they guard Metal's new encoder per pass.
+#define VS_CELL 8u
+#define VS_COLUMNS 8u
+#define VS_WIDTH (VS_CELL * VS_COLUMNS)
+
+enum {
+	VS_ACROSS,      // T1a: pass 1 the left half, pass 2 the right half (and the indexed indirect draw and the mesh dispatch)
+	VS_SAME,        // T1b: pass 2 sets the same left half as pass 1
+	VS_OUTSIDE,     // T1c: the whole target set outside any pass, the right half inside pass 2
+	VS_BUNDLES,     // T2: two bundles, each executed after its half is set
+	VS_NO_VIEWPORT, // the provoked misuse: the scissor set, no viewport
+	VS_NO_SCISSOR,  // the provoked misuse: the viewport set, no scissor
+};
+
+typedef struct vs_run {
+	crgpu_graphics_pipeline pipeline, meshed;
+	crgpu_image target;
+	crgpu_image_view target_view;
+	crgpu_vertex_buffer_binding vertices;
+	crgpu_buffer vertex_buffer, indices, indirect, readback;
+	uint64_t row_pitch, total;
+	crgpu_command_allocator bundle_allocator;
+	crgpu_command_list bundles[2];
+	uint32_t which;
+} vs_run;
+
+// The colours: A, B, C (the indexed indirect draw), D (the mesh dispatch).
+static const float vs_colors[4][4] = {{1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 0.0f, 1.0f}};
+
+static void vs_set(crgpu_command_list cmd, uint32_t first_column, uint32_t columns, bool viewport, bool scissor) {
+	if (viewport) {
+		CRGPU_VIEWPORT v = {(float)(first_column * VS_CELL), 0.0f, (float)(columns * VS_CELL), (float)VS_CELL, 0.0f, 1.0f};
+		crgpu_command_list_set_viewports(cmd, 0, 1, &v);
+	}
+	if (scissor) {
+		CRGPU_SCISSOR_RECT s = {(float)(first_column * VS_CELL), 0.0f, (float)(columns * VS_CELL), (float)VS_CELL};
+		crgpu_command_list_set_scissor_rects(cmd, 0, 1, &s);
+	}
+}
+
+static void vs_draw(vs_run *r, crgpu_command_list cmd, uint32_t color) {
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->pipeline);
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &r->vertices);
+	crgpu_command_list_push_graphics_constants(cmd, r->pipeline, 0, sizeof(vs_colors[color]), vs_colors[color]);
+	crgpu_command_list_draw(cmd, 6, 0);
+}
+
+static void vs_begin(vs_run *r, crgpu_command_list cmd, bool clear, bool bundles) {
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                           = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.color_attachments[0].image_view     = r->target_view;
+	pass.color_attachments[0].load_op        = clear ? CRGPU_LOAD_OP_CLEAR : CRGPU_LOAD_OP_LOAD;
+	pass.color_attachments[0].store_op       = CRGPU_STORE_OP_STORE;
+	pass.color_attachments[0].clear_color[0] = 0.4f;
+	pass.color_attachments[0].clear_color[1] = 0.4f;
+	pass.color_attachments[0].clear_color[2] = 0.4f;
+	pass.color_attachments[0].clear_color[3] = 1.0f;
+	pass.color_attachment_count              = 1;
+	pass.width                               = VS_WIDTH;
+	pass.height                              = VS_CELL;
+	pass.will_execute_bundles                = bundles;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+}
+
+static void record_viewport_scissor(crgpu_command_list cmd, void *context) {
+	vs_run *r = (vs_run *)context;
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	switch (r->which) {
+	case VS_ACROSS:
+		vs_begin(r, cmd, true, false);
+		vs_set(cmd, 0, VS_COLUMNS / 2, true, true);
+		vs_draw(r, cmd, 0);
+		crgpu_command_list_end_rendering(cmd);
+		vs_begin(r, cmd, false, false);
+		vs_set(cmd, VS_COLUMNS / 2, VS_COLUMNS / 2, true, true);
+		vs_draw(r, cmd, 1);
+		// Column 6: an indexed indirect draw; column 7: a mesh dispatch.
+		vs_set(cmd, 6, 1, true, true);
+		crgpu_command_list_set_index_buffer(cmd, r->indices, 0, 6 * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT);
+		crgpu_command_list_push_graphics_constants(cmd, r->pipeline, 0, sizeof(vs_colors[2]), vs_colors[2]);
+		crgpu_command_list_draw_indexed_indirect(cmd, r->indirect, 0, 1, sizeof(crgpu_draw_indexed_indirect_args));
+		if (r->meshed) {
+			vs_set(cmd, 7, 1, true, true);
+			crgpu_command_list_bind_graphics_pipeline(cmd, r->meshed);
+			crgpu_command_list_push_graphics_constants(cmd, r->meshed, 0, sizeof(vs_colors[3]), vs_colors[3]);
+			crgpu_command_list_dispatch_mesh(cmd, 1, 1, 1);
+		}
+		crgpu_command_list_end_rendering(cmd);
+		break;
+	case VS_SAME:
+		vs_begin(r, cmd, true, false);
+		vs_set(cmd, 0, VS_COLUMNS / 2, true, true);
+		vs_draw(r, cmd, 0);
+		crgpu_command_list_end_rendering(cmd);
+		vs_begin(r, cmd, false, false);
+		vs_set(cmd, 0, VS_COLUMNS / 2, true, true);
+		vs_draw(r, cmd, 1);
+		crgpu_command_list_end_rendering(cmd);
+		break;
+	case VS_OUTSIDE:
+		vs_begin(r, cmd, true, false);
+		crgpu_command_list_end_rendering(cmd);
+		vs_set(cmd, 0, VS_COLUMNS, true, true);
+		vs_begin(r, cmd, false, false);
+		vs_set(cmd, VS_COLUMNS / 2, VS_COLUMNS / 2, true, true);
+		vs_draw(r, cmd, 1);
+		crgpu_command_list_end_rendering(cmd);
+		break;
+	case VS_BUNDLES:
+#if CRGPU_EXT_BUNDLES
+		vs_begin(r, cmd, true, true);
+		vs_set(cmd, 0, VS_COLUMNS / 2, true, true);
+		crgpu_command_list_execute_bundle(cmd, r->bundles[0]);
+		vs_set(cmd, VS_COLUMNS / 2, VS_COLUMNS / 2, true, true);
+		crgpu_command_list_execute_bundle(cmd, r->bundles[1]);
+		crgpu_command_list_end_rendering(cmd);
+#endif
+		break;
+	case VS_NO_VIEWPORT:
+	case VS_NO_SCISSOR:
+		vs_begin(r, cmd, true, false);
+		vs_set(cmd, 0, VS_COLUMNS, r->which == VS_NO_SCISSOR, r->which == VS_NO_VIEWPORT);
+		vs_draw(r, cmd, 0);
+		crgpu_command_list_end_rendering(cmd);
+		return; // never submitted: nothing to copy out
+	}
+	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(r->row_pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = VS_WIDTH;
+	copy.height            = VS_CELL;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_image_to_buffer(cmd, r->target, r->readback, &copy) == CR_SUCCESS);
+}
+
+static crgpu_graphics_pipeline vs_pipeline(crgpu_device device, crgpu_shader_module vertex, crgpu_shader_module mesh, crgpu_shader_module fragment) {
+	crgpu_graphics_pipeline_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type       = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC;
+	desc.debug_name      = mesh ? "viewport scissor meshed" : "viewport scissor";
+	desc.fragment_module = fragment;
+	if (mesh) {
+		desc.mesh_module = mesh;
+	} else {
+		desc.vertex_module                 = vertex;
+		desc.vertex_attributes[0].location = 0;
+		desc.vertex_attributes[0].binding  = 0;
+		desc.vertex_attributes[0].format   = CRGPU_FORMAT_R32G32B32A32_FLOAT;
+		desc.vertex_attribute_count        = 1;
+		desc.vertex_bindings[0].binding    = 0;
+		desc.vertex_bindings[0].stride     = 4 * sizeof(float);
+		desc.vertex_binding_count          = 1;
+	}
+	desc.primitive_topology                  = CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	desc.cull_mode                           = CRGPU_CULL_MODE_NONE;
+	desc.depth_compare_op                    = CRGPU_COMPARE_OP_ALWAYS;
+	desc.color_attachment_formats[0]         = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	desc.color_attachment_count              = 1;
+	desc.depth_format                        = CRGPU_FORMAT_UNKNOWN;
+	desc.push_constant_ranges[0].stage_flags = CRGPU_SHADER_STAGE_FRAGMENT;
+	desc.push_constant_ranges[0].size        = 4 * sizeof(float);
+	desc.push_constant_range_count           = 1;
+	crgpu_graphics_pipeline pipeline         = NULL;
+	CHECK(crgpu_graphics_pipeline_create(device, &desc, &pipeline) == CR_SUCCESS);
+	return pipeline;
+}
+
+// Everything but the mesh pipeline and the bundles; true when all of it was
+// made.
+static bool vs_setup(vs_run *r, crgpu_device device, crgpu_shader_module vertex, crgpu_shader_module fragment) {
+	// A quad over the whole clip volume, at depth 0.5, as six corners, then
+	// the six indices of its two triangles.
+	static const float corners[6][4] = {{-1, -1, 0.5f, 1}, {1, -1, 0.5f, 1}, {-1, 1, 0.5f, 1}, {-1, 1, 0.5f, 1}, {1, -1, 0.5f, 1}, {1, 1, 0.5f, 1}};
+	static const uint16_t indices[6] = {0, 1, 2, 3, 4, 5};
+	const crgpu_draw_indexed_indirect_args indexed = {6, 1, 0, 0, 0};
+	r->vertex_buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(corners), corners);
+	r->vertices      = make_binding(r->vertex_buffer, 0, sizeof(corners));
+	r->indices       = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_INDEX, sizeof(indices), indices);
+	r->indirect      = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_INDIRECT, sizeof(indexed), &indexed);
+	r->target        = make_image(device, NULL, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC, CRGPU_FORMAT_R8G8B8A8_UNORM,
+	                              VS_WIDTH, VS_CELL, "viewport scissor target");
+	r->target_view   = make_image_view(r->target, CRGPU_IMAGE_ASPECT_COLOR);
+	if (r->target) {
+		crgpu_image_get_buffer_copy_size(r->target, 0, &r->row_pitch, &r->total);
+		r->readback = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, r->total, NULL);
+	}
+	if (vertex && fragment)
+		r->pipeline = vs_pipeline(device, vertex, NULL, fragment);
+	return r->vertex_buffer && r->indices && r->indirect && r->target_view && r->readback && r->pipeline;
+}
+
+static void vs_teardown(vs_run *r) {
+	crgpu_command_list_destroy(r->bundles[1]);
+	crgpu_command_list_destroy(r->bundles[0]);
+	crgpu_command_allocator_destroy(r->bundle_allocator);
+	crgpu_graphics_pipeline_destroy(r->meshed);
+	crgpu_graphics_pipeline_destroy(r->pipeline);
+	crgpu_buffer_destroy(r->readback);
+	crgpu_image_view_destroy(r->target_view);
+	crgpu_image_destroy(r->target);
+	crgpu_buffer_destroy(r->indirect);
+	crgpu_buffer_destroy(r->indices);
+	crgpu_buffer_destroy(r->vertex_buffer);
+}
+
+#if CRGPU_EXT_BUNDLES
+// Bundle i draws colour i, recorded under the half it will be executed in.
+static bool vs_record_bundles(vs_run *r, crgpu_device device) {
+	crgpu_command_allocator_desc ad;
+	memset(&ad, 0, sizeof(ad));
+	ad.base.type = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	ad.type      = CRGPU_COMMAND_LIST_TYPE_BUNDLE;
+	CHECK(crgpu_command_allocator_create(device, &ad, &r->bundle_allocator) == CR_SUCCESS);
+	if (!r->bundle_allocator)
+		return false;
+	for (uint32_t i = 0; i < 2; ++i) {
+		CHECK(crgpu_command_list_create(r->bundle_allocator, &r->bundles[i]) == CR_SUCCESS);
+		if (!r->bundles[i])
+			return false;
+		const float x = (float)(i * (VS_COLUMNS / 2) * VS_CELL);
+		const float w = (float)((VS_COLUMNS / 2) * VS_CELL);
+		crgpu_bundle_inheritance_desc inherit;
+		memset(&inherit, 0, sizeof(inherit));
+		inherit.base.type                   = CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC;
+		inherit.color_attachment_formats[0] = CRGPU_FORMAT_R8G8B8A8_UNORM;
+		inherit.color_attachment_count      = 1;
+		inherit.depth_format                = CRGPU_FORMAT_UNKNOWN;
+		inherit.viewport                    = (CRGPU_VIEWPORT){x, 0.0f, w, (float)VS_CELL, 0.0f, 1.0f};
+		inherit.scissor_rect                = (CRGPU_SCISSOR_RECT){x, 0.0f, w, (float)VS_CELL};
+		crgpu_command_list_begin_bundle(r->bundles[i], &inherit);
+		vs_draw(r, r->bundles[i], i);
+		crgpu_command_list_end(r->bundles[i]);
+	}
+	return true;
+}
+#endif
+
+// Each column's middle is its expected colour: 0 to 3 a colour of
+// vs_colors, -1 the clear grey.
+static uint32_t vs_check(vs_run *r, const int want[VS_COLUMNS], const char *what) {
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(r->readback, 0, r->total, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return 1;
+	CHECK(crgpu_buffer_invalidate(r->readback, 0, r->total) == CR_SUCCESS);
+	uint32_t wrong = 0;
+	for (uint32_t c = 0; c < VS_COLUMNS; ++c) {
+		const int k = want[c];
+		const int red = k < 0 ? 102 : (int)(vs_colors[k][0] * 255.0f), green = k < 0 ? 102 : (int)(vs_colors[k][1] * 255.0f);
+		const int blue = k < 0 ? 102 : (int)(vs_colors[k][2] * 255.0f);
+		if (!pixel_is((const uint8_t *)mapped, (uint32_t)r->row_pitch, c * VS_CELL + VS_CELL / 2, VS_CELL / 2, red, green, blue, 255)) {
+			fprintf(stderr, "  %s: column %u wrong\n", what, c);
+			++wrong;
+		}
+	}
+	crgpu_buffer_unmap(r->readback);
+	return wrong;
+}
+
+static void test_viewport_scissor(crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator, crgpu_command_list cmd) {
+	vs_run r;
+	memset(&r, 0, sizeof(r));
+	crgpu_shader_module vertex   = make_module(device, &crgpu_test_objects_clip_vert, "viewport scissor vertex");
+	crgpu_shader_module fragment = make_module(device, &crgpu_test_objects_clip_frag, "viewport scissor fragment");
+	crgpu_shader_module mesh     = NULL;
+	if (crgpu_device_get_features(device) & CRGPU_FEATURE_MESH_SHADING)
+		mesh = make_module(device, &crgpu_test_objects_clip_mesh, "viewport scissor mesh");
+	else
+		printf("crgpu_objects_test: a pass's viewport and scissor: no mesh shading, its mesh dispatch not run\n");
+	if (vs_setup(&r, device, vertex, fragment)) {
+		if (mesh && fragment)
+			r.meshed = vs_pipeline(device, NULL, mesh, fragment);
+		uint32_t wrong = 0;
+		// T1a: A | B, then C in column 6 and D in column 7 (B where no mesh
+		// dispatch ran).
+		const int across[VS_COLUMNS] = {0, 0, 0, 0, 1, 1, 2, r.meshed ? 3 : 1};
+		r.which = VS_ACROSS;
+		run_once(queue, allocator, cmd, record_viewport_scissor, &r);
+		wrong += vs_check(&r, across, "T1a, each pass its own half");
+		// T1b: B | clear.
+		const int same[VS_COLUMNS] = {1, 1, 1, 1, -1, -1, -1, -1};
+		r.which = VS_SAME;
+		run_once(queue, allocator, cmd, record_viewport_scissor, &r);
+		wrong += vs_check(&r, same, "T1b, the same half set again in pass 2");
+		// T1c: clear | B.
+		const int outside[VS_COLUMNS] = {-1, -1, -1, -1, 1, 1, 1, 1};
+		r.which = VS_OUTSIDE;
+		run_once(queue, allocator, cmd, record_viewport_scissor, &r);
+		wrong += vs_check(&r, outside, "T1c, the whole target set outside a pass");
+#if CRGPU_EXT_BUNDLES
+		// T2: A | B, each from its bundle.
+		if (vs_record_bundles(&r, device)) {
+			const int bundled[VS_COLUMNS] = {0, 0, 0, 0, 1, 1, 1, 1};
+			r.which = VS_BUNDLES;
+			run_once(queue, allocator, cmd, record_viewport_scissor, &r);
+			wrong += vs_check(&r, bundled, "T2, two bundles, each half set before it");
+		} else {
+			CHECK(!"the viewport and scissor bundles were recorded");
+		}
+#else
+		printf("crgpu_objects_test: a pass's viewport and scissor: no bundles in this build, T2 not run\n");
+#endif
+		CHECK(wrong == 0);
+		printf("crgpu_objects_test: a pass's viewport and scissor: T1a (indexed indirect%s), T1b, T1c%s, %u columns wrong\n",
+		       r.meshed ? " and mesh" : "", CRGPU_EXT_BUNDLES ? ", T2" : "", wrong);
+	} else {
+		CHECK(!"the viewport and scissor tests' objects were made");
+	}
+	vs_teardown(&r);
+	crgpu_shader_module_destroy(mesh);
 	crgpu_shader_module_destroy(fragment);
 	crgpu_shader_module_destroy(vertex);
 }
@@ -4257,6 +4830,1207 @@ static void test_multisample(crgpu_adapter adapter, crgpu_device device, crgpu_c
 	crgpu_shader_module_destroy(m.vertex);
 }
 
+// ---- Image barriers from the caller's old layout (card S108) ----------------
+
+// Each barrier names the layout the image is in when the GPU runs it, and no
+// backend keeps a layout of its own (crgpu_command_list_image_barrier()). On
+// Vulkan these pass already: its backend always took the caller's layouts.
+// They were written for D3D12's backend, which tracked its own until card
+// S108, and are its guards from then on (silent under its debug layer).
+#define OL_SIZE 8u
+
+typedef struct ol_run {
+	crgpu_device device;
+	crgpu_command_queue direct, compute, copy;
+	crgpu_command_allocator direct_allocator, compute_allocator, copy_allocator;
+	crgpu_command_list direct_cmd, compute_cmd, copy_cmd;
+	crgpu_buffer upload, readback;
+	uint64_t row_pitch, total;
+	CRGPU_FORMAT_CAPABILITIES color_caps;
+} ol_run;
+
+// [cmd] ended, submitted on [queue] and waited for.
+static void ol_submit(crgpu_command_queue queue, crgpu_command_list cmd) {
+	crgpu_command_list_end(cmd);
+	CHECK(crgpu_command_queue_submit_lists(queue, &cmd, 1) == CR_SUCCESS);
+	crgpu_command_queue_wait_idle(queue);
+}
+
+static crgpu_image_buffer_copy_desc ol_copy_desc(const ol_run *r) {
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(r->row_pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = OL_SIZE;
+	copy.height            = OL_SIZE;
+	copy.depth             = 1;
+	return copy;
+}
+
+// Every texel of the readback is (r, g, b, a).
+static bool ol_read_back_is(const ol_run *r, int red, int green, int blue, int alpha, const char *what) {
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(r->readback, 0, r->total, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return false;
+	CHECK(crgpu_buffer_invalidate(r->readback, 0, r->total) == CR_SUCCESS);
+	bool all = true;
+	for (uint32_t y = 0; y < OL_SIZE && all; ++y)
+		for (uint32_t x = 0; x < OL_SIZE && all; ++x)
+			all = pixel_is((const uint8_t *)mapped, (uint32_t)r->row_pitch, x, y, red, green, blue, alpha);
+	crgpu_buffer_unmap(r->readback);
+	if (!all)
+		fprintf(stderr, "crgpu_objects_test: %s: read back wrong\n", what);
+	return all;
+}
+
+// A pass over [color] (cleared to make_image's 0.4 grey) or [depth] (cleared
+// to its 0.25), or both, with no draw.
+static void ol_clear_pass(crgpu_command_list cmd, crgpu_image_view color, crgpu_image_view depth) {
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	if (color) {
+		pass.color_attachments[0].image_view     = color;
+		pass.color_attachments[0].load_op        = CRGPU_LOAD_OP_CLEAR;
+		pass.color_attachments[0].store_op       = CRGPU_STORE_OP_STORE;
+		pass.color_attachments[0].clear_color[0] = 0.4f;
+		pass.color_attachments[0].clear_color[1] = 0.4f;
+		pass.color_attachments[0].clear_color[2] = 0.4f;
+		pass.color_attachments[0].clear_color[3] = 1.0f;
+		pass.color_attachment_count              = 1;
+	}
+	if (depth) {
+		pass.depth_attachment.image_view       = depth;
+		pass.depth_attachment.depth_load_op    = CRGPU_LOAD_OP_CLEAR;
+		pass.depth_attachment.depth_store_op   = CRGPU_STORE_OP_STORE;
+		pass.depth_attachment.stencil_load_op  = CRGPU_LOAD_OP_DONT_CARE;
+		pass.depth_attachment.stencil_store_op = CRGPU_STORE_OP_DONT_CARE;
+		pass.depth_attachment.clear_depth      = 0.25f;
+	}
+	pass.width  = OL_SIZE;
+	pass.height = OL_SIZE;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	crgpu_command_list_end_rendering(cmd);
+}
+
+// T4: a depth image moved by crgpu_command_list_pipeline_barrier() from
+// DEPTH_WRITE to DEPTH_READ, then by crgpu_command_list_image_barrier() from
+// that state's layout, DEPTH_STENCIL_READ_ONLY (crgpu_image_barrier): the
+// two calls move one image, and each takes the other's word. D3D12's
+// tracking never saw the first and named DEPTH_WRITE in the second ([527]).
+static void test_state_then_layout(ol_run *r) {
+	crgpu_image depth      = make_image(r->device, NULL, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT | CRGPU_IMAGE_USAGE_SAMPLED, CRGPU_FORMAT_D32_FLOAT,
+	                                    OL_SIZE, OL_SIZE, "old layout depth");
+	crgpu_image_view view  = make_image_view(depth, CRGPU_IMAGE_ASPECT_DEPTH);
+	if (view) {
+		crgpu_command_list cmd = r->direct_cmd;
+		CHECK(crgpu_command_allocator_reset(r->direct_allocator) == CR_SUCCESS);
+		crgpu_command_list_begin(cmd);
+		crgpu_command_list_image_barrier(cmd, depth, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+		ol_clear_pass(cmd, NULL, view);
+		crgpu_image_barrier state;
+		memset(&state, 0, sizeof(state));
+		state.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_BARRIER;
+		state.image        = depth;
+		state.state_before = CRGPU_RESOURCE_STATE_DEPTH_WRITE;
+		state.state_after  = CRGPU_RESOURCE_STATE_DEPTH_READ;
+		crgpu_command_list_pipeline_barrier(cmd, NULL, 0, &state, 1);
+		crgpu_command_list_image_barrier(cmd, depth, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
+		crgpu_command_list_image_barrier(cmd, depth, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+		ol_submit(r->direct, cmd);
+		printf("crgpu_objects_test: a depth image moved by a state, then from that state's layout (card S108)\n");
+	}
+	crgpu_image_view_destroy(view);
+	crgpu_image_destroy(depth);
+}
+
+// T5, a guard: an image of each attachment usage, and a storage image,
+// committed and then placed in an attachment-images heap (one at a time, at
+// its start), each moved from UNDEFINED and used: the colour images cleared
+// by a pass and read back, the depth image cleared. D3D12 discards out of
+// UNDEFINED, which initialises an attachment's or storage image's
+// compression metadata (card S108).
+static void test_first_use_from_undefined(ol_run *r) {
+	crgpu_heap heap = make_heap(r->device, CRGPU_HEAP_RESOURCE_CLASS_ATTACHMENT_IMAGES, "old layout attachments");
+	const bool storage = (r->color_caps & CRGPU_FORMAT_CAPABILITY_STORAGE) != 0;
+	if (!storage)
+		printf("crgpu_objects_test: R8G8B8A8_UNORM isn't a storage format here, the storage image's first use not run\n");
+	crgpu_command_list cmd = r->direct_cmd;
+	for (int placed = 0; placed < 2; ++placed) {
+		crgpu_heap where = placed ? heap : NULL;
+		if (placed && !heap)
+			break;
+		for (int kind = 0; kind < 3; ++kind) {
+			if (kind == 2 && !storage)
+				continue;
+			const bool depth_kind = kind == 1;
+			const CRGPU_IMAGE_USAGE usage =
+			    depth_kind ? CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT
+			               : (CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC | (kind == 2 ? CRGPU_IMAGE_USAGE_STORAGE : 0));
+			crgpu_image image     = make_image(r->device, where, usage, depth_kind ? CRGPU_FORMAT_D32_FLOAT : CRGPU_FORMAT_R8G8B8A8_UNORM, OL_SIZE,
+			                                   OL_SIZE, "old layout first use");
+			crgpu_image_view view = make_image_view(image, depth_kind ? CRGPU_IMAGE_ASPECT_DEPTH : CRGPU_IMAGE_ASPECT_COLOR);
+			if (view) {
+				CHECK(crgpu_command_allocator_reset(r->direct_allocator) == CR_SUCCESS);
+				crgpu_command_list_begin(cmd);
+				if (depth_kind) {
+					crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+					ol_clear_pass(cmd, NULL, view);
+				} else {
+					if (kind == 2) {
+						// The storage layout first, and its ordering barrier.
+						crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_GENERAL);
+						crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_GENERAL, CRGPU_IMAGE_LAYOUT_GENERAL);
+						crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_GENERAL, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+					} else {
+						crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+					}
+					ol_clear_pass(cmd, view, NULL);
+					crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+					const crgpu_image_buffer_copy_desc copy = ol_copy_desc(r);
+					CHECK(crgpu_command_list_copy_image_to_buffer(cmd, image, r->readback, &copy) == CR_SUCCESS);
+				}
+				ol_submit(r->direct, cmd);
+				if (!depth_kind)
+					CHECK(ol_read_back_is(r, 102, 102, 102, 255, placed ? "a placed image's first use" : "an image's first use"));
+			}
+			crgpu_image_view_destroy(view);
+			crgpu_image_destroy(image);
+		}
+	}
+	crgpu_heap_destroy(heap);
+	printf("crgpu_objects_test: attachment and storage images, committed and placed, first moved from UNDEFINED (card S108)\n");
+}
+
+// T7: image barriers on a copy list (UNDEFINED to TRANSFER_DST, a copy in,
+// TRANSFER_DST to TRANSFER_SRC, a copy out, read back), the image then moved
+// from TRANSFER_SRC on a direct list; on a compute list (GENERAL, its
+// ordering barrier, SHADER_READ_ONLY and back); crgpu_command_list_pipeline_barrier()
+// with COMMON as an image's state before. Each queue type the device has.
+static void test_barriers_on_list_types(ol_run *r) {
+	crgpu_image image = make_image(r->device, NULL, CRGPU_IMAGE_USAGE_SAMPLED | CRGPU_IMAGE_USAGE_TRANSFER_DST | CRGPU_IMAGE_USAGE_TRANSFER_SRC,
+	                               CRGPU_FORMAT_R8G8B8A8_UNORM, OL_SIZE, OL_SIZE, "old layout list types");
+	if (!image)
+		return;
+	const crgpu_image_buffer_copy_desc copy = ol_copy_desc(r);
+	if (r->copy_cmd) {
+		CHECK(crgpu_command_allocator_reset(r->copy_allocator) == CR_SUCCESS);
+		crgpu_command_list_begin(r->copy_cmd);
+		crgpu_command_list_image_barrier(r->copy_cmd, image, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		CHECK(crgpu_command_list_copy_buffer_to_image(r->copy_cmd, r->upload, image, &copy) == CR_SUCCESS);
+		crgpu_command_list_image_barrier(r->copy_cmd, image, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		CHECK(crgpu_command_list_copy_image_to_buffer(r->copy_cmd, image, r->readback, &copy) == CR_SUCCESS);
+		ol_submit(r->copy, r->copy_cmd);
+		CHECK(ol_read_back_is(r, 10, 20, 30, 40, "a copy list's copies"));
+		CHECK(crgpu_command_allocator_reset(r->direct_allocator) == CR_SUCCESS);
+		crgpu_command_list_begin(r->direct_cmd);
+		crgpu_command_list_image_barrier(r->direct_cmd, image, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
+		ol_submit(r->direct, r->direct_cmd);
+		printf("crgpu_objects_test: image barriers on a copy list, the image then moved on a direct list (card S108)\n");
+	} else {
+		printf("crgpu_objects_test: the device has no copy queue, image barriers on a copy list not run\n");
+	}
+
+	crgpu_image storage = NULL;
+	if (r->color_caps & CRGPU_FORMAT_CAPABILITY_STORAGE)
+		storage = make_image(r->device, NULL, CRGPU_IMAGE_USAGE_STORAGE | CRGPU_IMAGE_USAGE_SAMPLED, CRGPU_FORMAT_R8G8B8A8_UNORM, OL_SIZE, OL_SIZE,
+		                     "old layout compute");
+	if (r->compute_cmd && storage) {
+		CHECK(crgpu_command_allocator_reset(r->compute_allocator) == CR_SUCCESS);
+		crgpu_command_list_begin(r->compute_cmd);
+		crgpu_command_list_image_barrier(r->compute_cmd, storage, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_GENERAL);
+		crgpu_command_list_image_barrier(r->compute_cmd, storage, CRGPU_IMAGE_LAYOUT_GENERAL, CRGPU_IMAGE_LAYOUT_GENERAL);
+		crgpu_command_list_image_barrier(r->compute_cmd, storage, CRGPU_IMAGE_LAYOUT_GENERAL, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
+		crgpu_command_list_image_barrier(r->compute_cmd, storage, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, CRGPU_IMAGE_LAYOUT_GENERAL);
+		ol_submit(r->compute, r->compute_cmd);
+		printf("crgpu_objects_test: image barriers on a compute list (card S108)\n");
+	} else {
+		printf("crgpu_objects_test: no compute queue or no storage format, image barriers on a compute list not run\n");
+	}
+	crgpu_image_destroy(storage);
+
+	// COMMON as an image's state before: its contents need not be kept
+	// (crgpu_image_barrier), then the copy in, then sampled.
+	CHECK(crgpu_command_allocator_reset(r->direct_allocator) == CR_SUCCESS);
+	crgpu_command_list_begin(r->direct_cmd);
+	crgpu_image_barrier entry;
+	memset(&entry, 0, sizeof(entry));
+	entry.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_BARRIER;
+	entry.image        = image;
+	entry.state_before = CRGPU_RESOURCE_STATE_COMMON;
+	entry.state_after  = CRGPU_RESOURCE_STATE_COPY_DEST;
+	crgpu_command_list_pipeline_barrier(r->direct_cmd, NULL, 0, &entry, 1);
+	CHECK(crgpu_command_list_copy_buffer_to_image(r->direct_cmd, r->upload, image, &copy) == CR_SUCCESS);
+	entry.state_before = CRGPU_RESOURCE_STATE_COPY_DEST;
+	entry.state_after  = CRGPU_RESOURCE_STATE_SHADER_RESOURCE;
+	crgpu_command_list_pipeline_barrier(r->direct_cmd, NULL, 0, &entry, 1);
+#if CRGPU_COMPILE_D3D12_API
+	// A range of no mip levels records nothing on D3D12. Vulkan's backend
+	// records it (an invalid VkImageSubresourceRange): card S115's Q4,
+	// answered for a later card with Q2's, which adds Vulkan's check.
+	crgpu_image_view_desc_subresource_range none;
+	memset(&none, 0, sizeof(none));
+	none.aspect_mask       = CRGPU_IMAGE_ASPECT_COLOR;
+	none.mip_level_count   = 0;
+	none.array_layer_count = 1;
+	crgpu_command_list_image_barrier_subresource(r->direct_cmd, image, &none, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+#endif
+	ol_submit(r->direct, r->direct_cmd);
+	printf("crgpu_objects_test: an image moved from COMMON by a state (card S108)\n");
+	crgpu_image_destroy(image);
+}
+
+// A device of a direct queue and, where it can have them, a compute and a
+// copy queue; NULL for neither.
+static crgpu_device ol_device(crgpu_adapter adapter, uint32_t compute, uint32_t copy) {
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type           = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.direct_queue_count  = 1;
+	desc.compute_queue_count = compute;
+	desc.copy_queue_count    = copy;
+	desc.max_descriptors     = 4;
+	desc.max_samplers        = 1;
+	desc.debug_name          = "crgpu_objects_test old layout";
+	crgpu_device device      = NULL;
+	if (crgpu_device_create(adapter, &desc, &device) != CR_SUCCESS)
+		return NULL;
+	return device;
+}
+
+static void ol_list(crgpu_device device, CRGPU_COMMAND_LIST_TYPE type, crgpu_command_queue *queue, crgpu_command_allocator *allocator,
+                    crgpu_command_list *cmd) {
+	CHECK(crgpu_command_queue_get(device, type, 0, queue) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type      = type;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, allocator) == CR_SUCCESS);
+	if (*allocator)
+		CHECK(crgpu_command_list_create(*allocator, cmd) == CR_SUCCESS);
+}
+
+static void test_barrier_old_layout(crgpu_adapter adapter) {
+	ol_run r;
+	memset(&r, 0, sizeof(r));
+	uint32_t compute = 1, copy = 1;
+	r.device = ol_device(adapter, 1, 1);
+	if (!r.device) {
+		copy     = 0;
+		r.device = ol_device(adapter, 1, 0);
+	}
+	if (!r.device) {
+		compute  = 0;
+		r.device = ol_device(adapter, 0, 0);
+	}
+	CHECK(r.device != NULL);
+	if (!r.device)
+		return;
+	printf("crgpu_objects_test: old layout: a device of a direct queue%s%s\n", compute ? ", a compute queue" : "", copy ? ", a copy queue" : "");
+	ol_list(r.device, CRGPU_COMMAND_LIST_TYPE_DIRECT, &r.direct, &r.direct_allocator, &r.direct_cmd);
+	if (compute)
+		ol_list(r.device, CRGPU_COMMAND_LIST_TYPE_COMPUTE, &r.compute, &r.compute_allocator, &r.compute_cmd);
+	if (copy)
+		ol_list(r.device, CRGPU_COMMAND_LIST_TYPE_COPY, &r.copy, &r.copy_allocator, &r.copy_cmd);
+	CHECK(crgpu_adapter_get_format_capabilities(adapter, CRGPU_FORMAT_R8G8B8A8_UNORM, &r.color_caps) == CR_SUCCESS);
+
+	// The upload's texels are (10, 20, 30, 40), every row at a copy's pitch.
+	crgpu_image probe = make_image(r.device, NULL, CRGPU_IMAGE_USAGE_TRANSFER_DST, CRGPU_FORMAT_R8G8B8A8_UNORM, OL_SIZE, OL_SIZE, "old layout probe");
+	if (probe)
+		crgpu_image_get_buffer_copy_size(probe, 0, &r.row_pitch, &r.total);
+	crgpu_image_destroy(probe);
+	uint8_t texels[OL_SIZE * 256];
+	if (r.total && r.total <= sizeof(texels)) {
+		memset(texels, 0, sizeof(texels));
+		for (uint32_t y = 0; y < OL_SIZE; ++y)
+			for (uint32_t x = 0; x < OL_SIZE; ++x) {
+				uint8_t *p = texels + y * r.row_pitch + x * 4;
+				p[0]       = 10;
+				p[1]       = 20;
+				p[2]       = 30;
+				p[3]       = 40;
+			}
+		r.upload   = make_buffer(r.device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, r.total, texels);
+		r.readback = make_buffer(r.device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, r.total, NULL);
+	}
+	CHECK(r.direct_cmd && r.upload && r.readback);
+	if (r.direct_cmd && r.upload && r.readback) {
+		test_state_then_layout(&r);
+		test_first_use_from_undefined(&r);
+		test_barriers_on_list_types(&r);
+	}
+	crgpu_buffer_destroy(r.readback);
+	crgpu_buffer_destroy(r.upload);
+	crgpu_command_list_destroy(r.copy_cmd);
+	crgpu_command_allocator_destroy(r.copy_allocator);
+	crgpu_command_list_destroy(r.compute_cmd);
+	crgpu_command_allocator_destroy(r.compute_allocator);
+	crgpu_command_list_destroy(r.direct_cmd);
+	crgpu_command_allocator_destroy(r.direct_allocator);
+	crgpu_device_destroy(r.device);
+}
+
+// A misuse made on purpose for tests/run_validated.sh (card S108, T6): a
+// barrier naming an old layout the image isn't in (it is in TRANSFER_DST;
+// the barrier says SHADER_READ_ONLY), which crgpu.h leaves undefined
+// (crgpu_command_list_image_barrier()). It proves the layer still sees a
+// wrong old layout, so that the other tests' silence means something. The
+// list is recorded and dropped without a submit: a GPU fault is risked
+// otherwise.
+static int provoke_wrong_old_layout(crgpu_adapter adapter) {
+	crgpu_device device = ol_device(adapter, 0, 0);
+	CHECK(device != NULL);
+	if (!device)
+		return 1;
+	crgpu_command_queue queue         = NULL;
+	crgpu_command_allocator allocator = NULL;
+	crgpu_command_list cmd            = NULL;
+	ol_list(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, &queue, &allocator, &cmd);
+	crgpu_image image = make_image(device, NULL, CRGPU_IMAGE_USAGE_SAMPLED | CRGPU_IMAGE_USAGE_TRANSFER_DST | CRGPU_IMAGE_USAGE_TRANSFER_SRC,
+	                               CRGPU_FORMAT_R8G8B8A8_UNORM, OL_SIZE, OL_SIZE, "provoke old layout");
+	if (cmd && image) {
+		crgpu_command_list_begin(cmd);
+		crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		crgpu_command_list_end(cmd);
+		printf("crgpu_objects_test: provoked: a barrier from a layout the image isn't in, recorded and not submitted\n");
+	}
+	crgpu_image_destroy(image);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+	crgpu_device_destroy(device);
+	return failures ? 1 : 0;
+}
+
+// ---- Equal transfer states order transfers (card S109) ----------------------
+
+// Two copies or blits writing the same bytes are ordered only by the barrier
+// the caller records between them (crgpu_command_list_pipeline_barrier():
+// COPY_DEST to COPY_DEST; crgpu_command_list_image_barrier(): TRANSFER_DST to
+// TRANSFER_DST), unless the caller waited for the first. Vulkan's backend has
+// always recorded that barrier, so these pass there at once; what is seen
+// failing is each test's variant without it (--without-transfer-order, run
+// by hand under tests/run_validated.sh's environment with
+// VK_LAYER_VALIDATE_SYNC=1): the layer's SYNC-HAZARD-WRITE-AFTER-WRITE. That
+// variant checks no bytes, which are undefined without the barrier. On D3D12
+// (enhanced barriers, COPY to COPY) and Metal (the blit encoder ended) they
+// are the half's guards.
+#define TO_UPLOAD 4096u
+#define TO_BYTES  256u
+#define TO_A      0xA1u
+#define TO_B      0xB2u
+
+typedef struct to_run {
+	crgpu_device device;
+	crgpu_command_queue queue;
+	crgpu_command_allocator allocator;
+	crgpu_command_list cmd, second;
+	crgpu_buffer a, b; // UPLOAD, TO_UPLOAD bytes each of TO_A and TO_B
+	uint64_t row_pitch, total; // an OL_SIZE square R8G8B8A8 image's copy
+	const char *list;
+} to_run;
+
+static void to_buffer_state(crgpu_command_list cmd, crgpu_buffer buffer, CRGPU_RESOURCE_STATE before, CRGPU_RESOURCE_STATE after) {
+	crgpu_buffer_barrier entry;
+	memset(&entry, 0, sizeof(entry));
+	entry.base.type    = CR_STRUCT_TYPE_GPU_BUFFER_BARRIER;
+	entry.buffer       = buffer;
+	entry.state_before = before;
+	entry.state_after  = after;
+	crgpu_command_list_pipeline_barrier(cmd, &entry, 1, NULL, 0);
+}
+
+static void to_image_state(crgpu_command_list cmd, crgpu_image image, CRGPU_RESOURCE_STATE before, CRGPU_RESOURCE_STATE after) {
+	crgpu_image_barrier entry;
+	memset(&entry, 0, sizeof(entry));
+	entry.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_BARRIER;
+	entry.image        = image;
+	entry.state_before = before;
+	entry.state_after  = after;
+	crgpu_command_list_pipeline_barrier(cmd, NULL, 0, &entry, 1);
+}
+
+// The barrier under test, left out by the variant without it.
+static void to_order_buffer(crgpu_command_list cmd, crgpu_buffer buffer) {
+	if (!transfer_unordered)
+		to_buffer_state(cmd, buffer, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COPY_DEST);
+}
+
+static void to_order_image_by_state(crgpu_command_list cmd, crgpu_image image) {
+	if (!transfer_unordered)
+		to_image_state(cmd, image, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COPY_DEST);
+}
+
+static void to_order_image(crgpu_command_list cmd, crgpu_image image) {
+	if (!transfer_unordered)
+		crgpu_command_list_image_barrier(cmd, image, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+}
+
+// [cmd] begun; the allocator is reset only by to_fresh(), after a wait.
+static void to_begin(crgpu_command_list cmd) { crgpu_command_list_begin(cmd); }
+
+static void to_fresh(to_run *r) { CHECK(crgpu_command_allocator_reset(r->allocator) == CR_SUCCESS); }
+
+// [cmd] ended and submitted, with no wait; [fence] signalled to [value]
+// where given.
+static void to_submit(to_run *r, crgpu_command_list cmd, crgpu_fence fence, uint64_t value) {
+	crgpu_command_list_end(cmd);
+	crgpu_submit_desc submit;
+	memset(&submit, 0, sizeof(submit));
+	submit.base.type          = CR_STRUCT_TYPE_GPU_SUBMIT_DESC;
+	submit.cmd_lists          = &cmd;
+	submit.cmd_list_count     = 1;
+	submit.signal_fence       = fence;
+	submit.signal_fence_value = value;
+	CHECK(crgpu_command_queue_submit(r->queue, &submit) == CR_SUCCESS);
+}
+
+static void to_wait(to_run *r) { crgpu_command_queue_wait_idle(r->queue); }
+
+// [buffer]'s first [size] bytes are [first], but [from, to), which are
+// [second]. Checked only in the run with the barriers.
+static void to_bytes_are(crgpu_buffer buffer, uint64_t size, uint8_t first, uint64_t from, uint64_t to, uint8_t second, const char *what) {
+	if (transfer_unordered)
+		return;
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(buffer, 0, size, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return;
+	CHECK(crgpu_buffer_invalidate(buffer, 0, size) == CR_SUCCESS);
+	uint64_t wrong = 0;
+	for (uint64_t i = 0; i < size; ++i)
+		wrong += ((const uint8_t *)mapped)[i] != (i >= from && i < to ? second : first);
+	crgpu_buffer_unmap(buffer);
+	if (wrong)
+		fprintf(stderr, "crgpu_objects_test: %s: %llu bytes wrong\n", what, (unsigned long long)wrong);
+	CHECK(wrong == 0);
+}
+
+// An OL_SIZE square image read back at [r]'s pitch: its first [rows_b] rows
+// TO_B, the rest TO_A.
+static void to_image_rows_are(to_run *r, crgpu_buffer readback, uint32_t rows_b, const char *what) {
+	if (transfer_unordered)
+		return;
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(readback, 0, r->total, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return;
+	CHECK(crgpu_buffer_invalidate(readback, 0, r->total) == CR_SUCCESS);
+	bool all = true;
+	for (uint32_t y = 0; y < OL_SIZE && all; ++y) {
+		const int v = y < rows_b ? (int)TO_B : (int)TO_A;
+		for (uint32_t x = 0; x < OL_SIZE && all; ++x)
+			all = pixel_is((const uint8_t *)mapped, (uint32_t)r->row_pitch, x, y, v, v, v, v);
+	}
+	crgpu_buffer_unmap(readback);
+	if (!all)
+		fprintf(stderr, "crgpu_objects_test: %s: read back wrong\n", what);
+	CHECK(all);
+}
+
+static crgpu_image_buffer_copy_desc to_rows(const to_run *r, uint32_t height) {
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(r->row_pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = OL_SIZE;
+	copy.height            = height;
+	copy.depth             = 1;
+	return copy;
+}
+
+static crgpu_image to_image(to_run *r, uint32_t size, uint32_t levels, const char *name) {
+	crgpu_image_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	desc.usage              = CRGPU_IMAGE_USAGE_SAMPLED | CRGPU_IMAGE_USAGE_TRANSFER_DST | CRGPU_IMAGE_USAGE_TRANSFER_SRC;
+	desc.type               = CRGPU_IMAGE_TYPE_2D;
+	desc.format             = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	desc.clear_value.format = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	desc.width              = size;
+	desc.height             = size;
+	desc.depth              = 1;
+	desc.array_layers       = 1;
+	desc.mip_levels         = levels;
+	desc.debug_name         = name;
+	crgpu_image image       = NULL;
+	CHECK(crgpu_image_create(r->device, &desc, &image) == CR_SUCCESS);
+	return image;
+}
+
+// T2 (and T6 on a copy list): two copy_buffer calls into overlapping bytes
+// of a DEVICE buffer, the entry between.
+static void test_buffer_copies_ordered(to_run *r) {
+	crgpu_buffer target = make_buffer(r->device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_TRANSFER_DST | CRGPU_BUFFER_USAGE_TRANSFER_SRC,
+	                                  TO_BYTES, NULL);
+	crgpu_buffer back   = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, TO_BYTES, NULL);
+	if (target && back) {
+		to_fresh(r);
+		to_begin(r->cmd);
+		to_buffer_state(r->cmd, target, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(r->cmd, r->a, target, 0, 0, TO_BYTES);
+		to_order_buffer(r->cmd, target);
+		crgpu_command_list_copy_buffer(r->cmd, r->b, target, 0, 64, 128);
+		to_buffer_state(r->cmd, target, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+		crgpu_command_list_copy_buffer(r->cmd, target, back, 0, 0, TO_BYTES);
+		to_submit(r, r->cmd, NULL, 0);
+		to_wait(r);
+		to_bytes_are(back, TO_BYTES, TO_A, 64, 192, TO_B, "T2, a DEVICE buffer copied into twice");
+		printf("crgpu_objects_test: two copies into one DEVICE buffer on %s, COPY_DEST to COPY_DEST between (card S109)\n", r->list);
+	}
+	crgpu_buffer_destroy(back);
+	crgpu_buffer_destroy(target);
+}
+
+// T3: two readbacks into one READBACK buffer: in one submission; in two,
+// with no wait, the entry at the second's start; and in two with a fence
+// waited for between them, no entry (silent in both runs).
+static void test_readback_copies_ordered(to_run *r) {
+	crgpu_buffer back = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, TO_BYTES, NULL);
+	crgpu_fence fence = NULL;
+	CHECK(crgpu_fence_create(r->device, CRGPU_FENCE_FLAG_NONE, 0, &fence) == CR_SUCCESS);
+	if (back && fence) {
+		to_fresh(r);
+		to_begin(r->cmd);
+		crgpu_command_list_copy_buffer(r->cmd, r->a, back, 0, 0, TO_BYTES);
+		to_order_buffer(r->cmd, back);
+		crgpu_command_list_copy_buffer(r->cmd, r->b, back, 0, 64, 128);
+		to_submit(r, r->cmd, NULL, 0);
+		to_wait(r);
+		to_bytes_are(back, TO_BYTES, TO_A, 64, 192, TO_B, "T3, two readbacks in one submission");
+
+		to_fresh(r);
+		to_begin(r->cmd);
+		crgpu_command_list_copy_buffer(r->cmd, r->a, back, 0, 0, TO_BYTES);
+		to_submit(r, r->cmd, NULL, 0);
+		to_begin(r->second);
+		to_order_buffer(r->second, back);
+		crgpu_command_list_copy_buffer(r->second, r->b, back, 0, 0, 128);
+		to_submit(r, r->second, NULL, 0);
+		to_wait(r);
+		to_bytes_are(back, TO_BYTES, TO_A, 0, 128, TO_B, "T3, two readbacks in two submissions, not waited for");
+
+		to_fresh(r);
+		to_begin(r->cmd);
+		crgpu_command_list_copy_buffer(r->cmd, r->b, back, 0, 0, TO_BYTES);
+		to_submit(r, r->cmd, fence, 1);
+		uint64_t value = 1;
+		CHECK(crgpu_fence_wait(r->device, &fence, &value, 1, true, 10000000000ull) == CR_SUCCESS);
+		to_begin(r->second);
+		crgpu_command_list_copy_buffer(r->second, r->a, back, 0, 128, 128);
+		to_submit(r, r->second, NULL, 0);
+		to_wait(r);
+		to_bytes_are(back, TO_BYTES, TO_B, 128, 256, TO_A, "T3, two readbacks, the first waited for");
+		printf("crgpu_objects_test: two readbacks into one READBACK buffer, in one submission, in two, and waited for (card S109)\n");
+	}
+	crgpu_fence_destroy(fence);
+	crgpu_buffer_destroy(back);
+}
+
+#if CRGPU_COMPILE_VULKAN_API
+// T4, Vulkan only (no blit on Metal; D3D12 refuses scaling): two blits into
+// level 1 of a mip chain, the subresource call between, over that level.
+static void test_blits_ordered(to_run *r) {
+	crgpu_image from_a = to_image(r, OL_SIZE, 1, "transfer order blit a");
+	crgpu_image from_b = to_image(r, OL_SIZE, 1, "transfer order blit b");
+	crgpu_image chain  = to_image(r, OL_SIZE * 2, 2, "transfer order chain");
+	crgpu_buffer back  = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, r->total, NULL);
+	if (from_a && from_b && chain && back) {
+		const crgpu_image_buffer_copy_desc whole = to_rows(r, OL_SIZE);
+		to_fresh(r);
+		to_begin(r->cmd);
+		crgpu_command_list_image_barrier(r->cmd, from_a, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		crgpu_command_list_image_barrier(r->cmd, from_b, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		crgpu_command_list_image_barrier(r->cmd, chain, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		CHECK(crgpu_command_list_copy_buffer_to_image(r->cmd, r->a, from_a, &whole) == CR_SUCCESS);
+		CHECK(crgpu_command_list_copy_buffer_to_image(r->cmd, r->b, from_b, &whole) == CR_SUCCESS);
+		crgpu_command_list_image_barrier(r->cmd, from_a, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		crgpu_command_list_image_barrier(r->cmd, from_b, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		crgpu_image_blit_desc blit;
+		memset(&blit, 0, sizeof(blit));
+		blit.src_array_layer_count = 1;
+		blit.src_x1                = OL_SIZE;
+		blit.src_y1                = OL_SIZE;
+		blit.src_z1                = 1;
+		blit.dst_mip_level         = 1;
+		blit.dst_array_layer_count = 1;
+		blit.dst_x1                = OL_SIZE;
+		blit.dst_y1                = OL_SIZE;
+		blit.dst_z1                = 1;
+		blit.filter                = CRGPU_FILTER_NEAREST;
+		crgpu_command_list_blit_image(r->cmd, from_a, chain, &blit);
+		crgpu_image_view_desc_subresource_range level1;
+		memset(&level1, 0, sizeof(level1));
+		level1.aspect_mask       = CRGPU_IMAGE_ASPECT_COLOR;
+		level1.base_mip_level    = 1;
+		level1.mip_level_count   = 1;
+		level1.array_layer_count = 1;
+		if (!transfer_unordered)
+			crgpu_command_list_image_barrier_subresource(r->cmd, chain, &level1, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		blit.src_y1 = OL_SIZE / 2;
+		blit.dst_y1 = OL_SIZE / 2;
+		crgpu_command_list_blit_image(r->cmd, from_b, chain, &blit);
+		crgpu_command_list_image_barrier_subresource(r->cmd, chain, &level1, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		crgpu_image_buffer_copy_desc out = whole;
+		out.mip_level                    = 1;
+		CHECK(crgpu_command_list_copy_image_to_buffer(r->cmd, chain, back, &out) == CR_SUCCESS);
+		to_submit(r, r->cmd, NULL, 0);
+		to_wait(r);
+		to_image_rows_are(r, back, OL_SIZE / 2, "T4, two blits into one level");
+		printf("crgpu_objects_test: two blits into one mip level, TRANSFER_DST to TRANSFER_DST over it between (card S109)\n");
+	}
+	crgpu_buffer_destroy(back);
+	crgpu_image_destroy(chain);
+	crgpu_image_destroy(from_b);
+	crgpu_image_destroy(from_a);
+}
+#endif
+
+// T5 (and T6 on a copy list): an image ordered by state, a COPY_DEST to
+// COPY_DEST image entry between two copies into its top rows.
+static void test_image_by_state_ordered(to_run *r) {
+	crgpu_image image = to_image(r, OL_SIZE, 1, "transfer order by state");
+	crgpu_buffer back = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, r->total, NULL);
+	if (image && back) {
+		const crgpu_image_buffer_copy_desc whole = to_rows(r, OL_SIZE);
+		const crgpu_image_buffer_copy_desc top   = to_rows(r, OL_SIZE / 2);
+		to_fresh(r);
+		to_begin(r->cmd);
+		to_image_state(r->cmd, image, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		CHECK(crgpu_command_list_copy_buffer_to_image(r->cmd, r->a, image, &whole) == CR_SUCCESS);
+		to_order_image_by_state(r->cmd, image);
+		CHECK(crgpu_command_list_copy_buffer_to_image(r->cmd, r->b, image, &top) == CR_SUCCESS);
+		to_image_state(r->cmd, image, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+		CHECK(crgpu_command_list_copy_image_to_buffer(r->cmd, image, back, &whole) == CR_SUCCESS);
+		to_submit(r, r->cmd, NULL, 0);
+		to_wait(r);
+		to_image_rows_are(r, back, OL_SIZE / 2, "T5, an image ordered by state");
+		printf("crgpu_objects_test: two copies into one image on %s, a COPY_DEST to COPY_DEST image entry between (card S109)\n", r->list);
+	}
+	crgpu_buffer_destroy(back);
+	crgpu_image_destroy(image);
+}
+
+// T7: a copy into a buffer left in COMMON, then the next submission's move
+// out of COMMON and a copy over it, not waited for; the move orders it. The
+// twin, run only without the barriers: the first copy in COPY_DEST, the
+// second in COMMON with no barrier at all.
+static void test_common_copy_ordered(to_run *r) {
+	crgpu_buffer target = make_buffer(r->device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_TRANSFER_DST | CRGPU_BUFFER_USAGE_TRANSFER_SRC,
+	                                  TO_BYTES, NULL);
+	crgpu_buffer back   = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, TO_BYTES, NULL);
+	if (target && back) {
+		to_fresh(r);
+		to_begin(r->cmd);
+		crgpu_command_list_copy_buffer(r->cmd, r->a, target, 0, 0, TO_BYTES);
+		to_submit(r, r->cmd, NULL, 0);
+		to_begin(r->second);
+		to_buffer_state(r->second, target, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(r->second, r->b, target, 0, 64, 128);
+		to_buffer_state(r->second, target, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+		crgpu_command_list_copy_buffer(r->second, target, back, 0, 0, TO_BYTES);
+		to_submit(r, r->second, NULL, 0);
+		to_wait(r);
+		to_bytes_are(back, TO_BYTES, TO_A, 64, 192, TO_B, "T7, a copy in COMMON, then one after the move out");
+		if (transfer_unordered) {
+			to_fresh(r);
+			to_begin(r->cmd);
+			to_buffer_state(r->cmd, target, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+			crgpu_command_list_copy_buffer(r->cmd, r->a, target, 0, 0, TO_BYTES);
+			to_submit(r, r->cmd, NULL, 0);
+			to_begin(r->second);
+			crgpu_command_list_copy_buffer(r->second, r->b, target, 0, 64, 128);
+			to_submit(r, r->second, NULL, 0);
+			to_wait(r);
+		}
+		printf("crgpu_objects_test: a copy into a buffer in COMMON, then a later submission's move out and copy over it (card S109)\n");
+	}
+	crgpu_buffer_destroy(back);
+	crgpu_buffer_destroy(target);
+}
+
+// T8: an image written in two submissions, not waited for, TRANSFER_DST to
+// TRANSFER_DST at the second's start.
+static void test_image_submissions_ordered(to_run *r) {
+	crgpu_image image = to_image(r, OL_SIZE, 1, "transfer order submissions");
+	crgpu_buffer back = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, r->total, NULL);
+	if (image && back) {
+		const crgpu_image_buffer_copy_desc whole = to_rows(r, OL_SIZE);
+		const crgpu_image_buffer_copy_desc top   = to_rows(r, OL_SIZE / 2);
+		to_fresh(r);
+		to_begin(r->cmd);
+		crgpu_command_list_image_barrier(r->cmd, image, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		CHECK(crgpu_command_list_copy_buffer_to_image(r->cmd, r->a, image, &whole) == CR_SUCCESS);
+		to_submit(r, r->cmd, NULL, 0);
+		to_begin(r->second);
+		to_order_image(r->second, image);
+		CHECK(crgpu_command_list_copy_buffer_to_image(r->second, r->b, image, &top) == CR_SUCCESS);
+		crgpu_command_list_image_barrier(r->second, image, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		CHECK(crgpu_command_list_copy_image_to_buffer(r->second, image, back, &whole) == CR_SUCCESS);
+		to_submit(r, r->second, NULL, 0);
+		to_wait(r);
+		to_image_rows_are(r, back, OL_SIZE / 2, "T8, an image written in two submissions");
+		printf("crgpu_objects_test: an image written in two submissions not waited for, TRANSFER_DST to TRANSFER_DST between (card S109)\n");
+	}
+	crgpu_buffer_destroy(back);
+	crgpu_image_destroy(image);
+}
+
+// [r]'s queue, allocator and two lists of [type] on its device.
+static bool to_lists(to_run *r, CRGPU_COMMAND_LIST_TYPE type, const char *list) {
+	r->list = list;
+	ol_list(r->device, type, &r->queue, &r->allocator, &r->cmd);
+	if (r->allocator)
+		CHECK(crgpu_command_list_create(r->allocator, &r->second) == CR_SUCCESS);
+	return r->cmd && r->second;
+}
+
+static void to_lists_destroy(to_run *r) {
+	crgpu_command_list_destroy(r->second);
+	crgpu_command_list_destroy(r->cmd);
+	crgpu_command_allocator_destroy(r->allocator);
+	r->second    = NULL;
+	r->cmd       = NULL;
+	r->allocator = NULL;
+}
+
+static void test_transfer_order(crgpu_adapter adapter) {
+	to_run r;
+	memset(&r, 0, sizeof(r));
+	bool copy = true;
+	r.device  = ol_device(adapter, 0, 1);
+	if (!r.device) {
+		copy     = false;
+		r.device = ol_device(adapter, 0, 0);
+	}
+	CHECK(r.device != NULL);
+	if (!r.device)
+		return;
+	crgpu_image probe = to_image(&r, OL_SIZE, 1, "transfer order probe");
+	if (probe)
+		crgpu_image_get_buffer_copy_size(probe, 0, &r.row_pitch, &r.total);
+	crgpu_image_destroy(probe);
+	CHECK(r.total > 0 && r.total <= TO_UPLOAD);
+	uint8_t *bytes = (uint8_t *)malloc(TO_UPLOAD);
+	if (bytes && r.total > 0 && r.total <= TO_UPLOAD) {
+		memset(bytes, TO_A, TO_UPLOAD);
+		r.a = make_buffer(r.device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, TO_UPLOAD, bytes);
+		memset(bytes, TO_B, TO_UPLOAD);
+		r.b = make_buffer(r.device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, TO_UPLOAD, bytes);
+	}
+	free(bytes);
+	if (r.a && r.b) {
+		if (to_lists(&r, CRGPU_COMMAND_LIST_TYPE_DIRECT, "a direct list")) {
+			test_buffer_copies_ordered(&r);
+			test_readback_copies_ordered(&r);
+#if CRGPU_COMPILE_VULKAN_API
+			test_blits_ordered(&r);
+#endif
+			test_image_by_state_ordered(&r);
+			test_common_copy_ordered(&r);
+			test_image_submissions_ordered(&r);
+		}
+		to_lists_destroy(&r);
+		// T6: T2 and T5 on a copy list.
+		if (copy && to_lists(&r, CRGPU_COMMAND_LIST_TYPE_COPY, "a copy list")) {
+			test_buffer_copies_ordered(&r);
+			test_image_by_state_ordered(&r);
+		} else {
+			printf("crgpu_objects_test: the device has no copy queue, transfer order on a copy list not run\n");
+		}
+		to_lists_destroy(&r);
+	}
+	if (transfer_unordered)
+		printf("crgpu_objects_test: transfer order: the variant without the barriers, bytes not checked\n");
+	crgpu_buffer_destroy(r.b);
+	crgpu_buffer_destroy(r.a);
+	crgpu_device_destroy(r.device);
+}
+
+// A misuse made on purpose for tests/run_validated.sh (card S109): two
+// copies into the same bytes of a buffer in one list with nothing between
+// them, which crgpu.h leaves undefined (crgpu_command_list_pipeline_barrier()).
+// Synchronization validation reports the write after the write when the
+// second copy is recorded, so the other tests' silence in that mode means
+// something. Recorded and dropped without a submit.
+static int provoke_unordered_copies(crgpu_adapter adapter) {
+	crgpu_device device = ol_device(adapter, 0, 0);
+	CHECK(device != NULL);
+	if (!device)
+		return 1;
+	crgpu_command_queue queue         = NULL;
+	crgpu_command_allocator allocator = NULL;
+	crgpu_command_list cmd            = NULL;
+	ol_list(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, &queue, &allocator, &cmd);
+	uint8_t bytes[TO_BYTES];
+	memset(bytes, TO_A, sizeof(bytes));
+	crgpu_buffer source = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, TO_BYTES, bytes);
+	crgpu_buffer target = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_TRANSFER_DST, TO_BYTES, NULL);
+	if (cmd && source && target) {
+		crgpu_command_list_begin(cmd);
+		to_buffer_state(cmd, target, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(cmd, source, target, 0, 0, TO_BYTES);
+		crgpu_command_list_copy_buffer(cmd, source, target, 0, 64, 128);
+		crgpu_command_list_end(cmd);
+		printf("crgpu_objects_test: provoked: two copies into one buffer's bytes with no barrier, recorded and not submitted\n");
+	}
+	crgpu_buffer_destroy(target);
+	crgpu_buffer_destroy(source);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+	crgpu_device_destroy(device);
+	return failures ? 1 : 0;
+}
+
+// ---- A clear value named, or none (card A100 c, S118) ------------------------
+
+// Images of 16 by 16 whose clear value names what they are cleared to,
+// (0.2, 0.4, 0.6, 1.0) or depth 0.5 and stencil 0x5A, or names none
+// (clear_value.format UNKNOWN, the rest zeroed). Each is made committed and
+// once placed in an attachment-images heap (both of D3D12's callers of
+// crgpu_d3d12_get_image_clear_value()), first cleared whole by a pass's
+// CRGPU_LOAD_OP_CLEAR (D3D12's BeginRenderPass), then by the clear call
+// (ClearRenderTargetView / ClearDepthStencilView), each its own submission,
+// and copied back where the format has CRGPU_FORMAT_CAPABILITY_COPY.
+// Vulkan and Metal don't read the field, so they draw the same either way;
+// only D3D12's info queue tells the two apart (provoke_clear_without_value).
+#define CV_SIZE 16u
+#define CV_STENCIL 0x5Au
+
+typedef struct cv_run {
+	crgpu_device device;
+	crgpu_command_queue queue;
+	crgpu_command_allocator allocator;
+	crgpu_command_list cmd;
+	crgpu_heap heap;
+	bool named;          // the images name the value they are cleared to
+	bool info_queue;     // D3D12: the debug layer's messages are read
+	uint32_t mismatches; // D3D12: [820] / [821] stored by the clear calls
+	uint32_t pass_messages; // D3D12: messages stored by the passes' clears, recorded only
+} cv_run;
+
+typedef struct cv_image {
+	crgpu_image image;
+	crgpu_image_view view;
+	crgpu_buffer readback;
+	CRGPU_FORMAT format;
+	bool depth, stencil, copy;
+	uint64_t row_pitch, total;
+} cv_image;
+
+#if CRGPU_COMPILE_D3D12_API
+// The first C caller of d3d12.h's C interface: written, not compiled (X64,
+// X65); Not verified yet until a Windows pass. COBJMACROS gives the
+// ID3D12InfoQueue_* calls; IID_ID3D12InfoQueue comes from dxguid.
+#define COBJMACROS
+#include <crgpu_d3d12_natives.h>
+
+static ID3D12InfoQueue *cv_info_queue(crgpu_device device) {
+	ID3D12Device14 *native = crgpu_get_d3d12_device(device);
+	ID3D12InfoQueue *queue = NULL;
+	if (!native || FAILED(ID3D12Device14_QueryInterface(native, &IID_ID3D12InfoQueue, (void **)&queue)))
+		return NULL;
+	return queue;
+}
+
+// The messages stored since the last clear: how many carry [820] / [821],
+// each printed, and whether one says no clear value was passed.
+static uint32_t cv_read_messages(crgpu_device device, const char *what, bool *out_no_value_text) {
+	ID3D12InfoQueue *queue = cv_info_queue(device);
+	if (!queue)
+		return 0;
+	uint32_t found   = 0;
+	const UINT64 n   = ID3D12InfoQueue_GetNumStoredMessages(queue);
+	for (UINT64 i = 0; i < n; ++i) {
+		SIZE_T length = 0;
+		if (FAILED(ID3D12InfoQueue_GetMessage(queue, i, NULL, &length)) || length == 0)
+			continue;
+		D3D12_MESSAGE *message = (D3D12_MESSAGE *)malloc(length);
+		if (!message)
+			continue;
+		if (SUCCEEDED(ID3D12InfoQueue_GetMessage(queue, i, message, &length))) {
+			printf("crgpu_objects_test: clear value: %s: D3D12 message [%d] %s\n", what, (int)message->ID, message->pDescription);
+			if (message->ID == D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE ||
+			    message->ID == D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE) {
+				++found;
+				if (out_no_value_text && strstr(message->pDescription, "did not pass any clear value"))
+					*out_no_value_text = true;
+			}
+		}
+		free(message);
+	}
+	ID3D12InfoQueue_ClearStoredMessages(queue);
+	ID3D12InfoQueue_Release(queue);
+	return found;
+}
+
+static void cv_clear_messages(crgpu_device device) {
+	ID3D12InfoQueue *queue = cv_info_queue(device);
+	if (!queue)
+		return;
+	ID3D12InfoQueue_ClearStoredMessages(queue);
+	ID3D12InfoQueue_Release(queue);
+}
+#endif
+
+static void cv_image_make(cv_run *r, cv_image *out, CRGPU_FORMAT format, CRGPU_IMAGE_USAGE usage, bool placed, const char *name) {
+	memset(out, 0, sizeof(*out));
+	out->format  = format;
+	out->depth   = (usage & CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT) != 0;
+	out->stencil = format == CRGPU_FORMAT_D24_UNORM_S8_UINT || format == CRGPU_FORMAT_D32_FLOAT_S8X24_UINT;
+	CRGPU_FORMAT_CAPABILITIES caps = 0;
+	CHECK(crgpu_adapter_get_format_capabilities(crgpu_device_get_adapter(r->device), format, &caps) == CR_SUCCESS);
+	out->copy = !out->stencil && (caps & CRGPU_FORMAT_CAPABILITY_COPY) != 0;
+	if (out->copy)
+		usage |= CRGPU_IMAGE_USAGE_TRANSFER_SRC;
+
+	crgpu_image_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	desc.usage        = usage;
+	desc.type         = CRGPU_IMAGE_TYPE_2D;
+	desc.format       = format;
+	desc.width        = CV_SIZE;
+	desc.height       = CV_SIZE;
+	desc.depth        = 1;
+	desc.array_layers = 1;
+	desc.mip_levels   = 1;
+	desc.debug_name   = name;
+	if (r->named) {
+		desc.clear_value.format = format;
+		if (out->depth) {
+			desc.clear_value.depth_stencil.depth   = 0.5f;
+			desc.clear_value.depth_stencil.stencil = CV_STENCIL;
+		} else {
+			desc.clear_value.color[0] = 0.2f;
+			desc.clear_value.color[1] = 0.4f;
+			desc.clear_value.color[2] = 0.6f;
+			desc.clear_value.color[3] = 1.0f;
+		}
+	}
+	// Every create succeeds: on D3D12 a wrong Format in the optimized clear
+	// value of a typeless resource (a sampled depth image) fails it.
+	if (placed) {
+		CHECK(crgpu_image_create_placed(r->heap, 0, &desc, &out->image) == CR_SUCCESS);
+	} else {
+		CHECK(crgpu_image_create(r->device, &desc, &out->image) == CR_SUCCESS);
+	}
+	if (!out->image)
+		return;
+	// The desc comes back as given: UNKNOWN where none was named.
+	crgpu_image_desc back;
+	memset(&back, 0, sizeof(back));
+	CHECK(crgpu_image_get_desc(out->image, &back) == CR_SUCCESS);
+	CHECK(back.clear_value.format == (r->named ? format : CRGPU_FORMAT_UNKNOWN));
+	out->view = make_image_view(out->image, out->depth ? CRGPU_IMAGE_ASPECT_DEPTH | (out->stencil ? CRGPU_IMAGE_ASPECT_STENCIL : 0)
+	                                                    : CRGPU_IMAGE_ASPECT_COLOR);
+	if (out->copy) {
+		crgpu_image_get_buffer_copy_size(out->image, 0, &out->row_pitch, &out->total);
+		out->readback = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, out->total, NULL);
+	}
+}
+
+static void cv_image_destroy(cv_image *image) {
+	crgpu_buffer_destroy(image->readback);
+	crgpu_image_view_destroy(image->view);
+	crgpu_image_destroy(image->image);
+}
+
+// The pass's clear: the whole image, every aspect, from UNDEFINED.
+static void record_cv_pass(crgpu_command_list cmd, void *context) {
+	const cv_image *image = (const cv_image *)context;
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.width     = CV_SIZE;
+	pass.height    = CV_SIZE;
+	if (image->depth) {
+		crgpu_command_list_image_barrier_view(cmd, image->view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+		pass.depth_attachment.image_view       = image->view;
+		pass.depth_attachment.depth_load_op    = CRGPU_LOAD_OP_CLEAR;
+		pass.depth_attachment.depth_store_op   = CRGPU_STORE_OP_STORE;
+		pass.depth_attachment.stencil_load_op  = CRGPU_LOAD_OP_CLEAR;
+		pass.depth_attachment.stencil_store_op = CRGPU_STORE_OP_STORE;
+		pass.depth_attachment.clear_depth      = 0.5f;
+		pass.depth_attachment.clear_stencil    = CV_STENCIL;
+	} else {
+		crgpu_command_list_image_barrier_view(cmd, image->view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		pass.color_attachments[0].image_view     = image->view;
+		pass.color_attachments[0].load_op        = CRGPU_LOAD_OP_CLEAR;
+		pass.color_attachments[0].store_op       = CRGPU_STORE_OP_STORE;
+		pass.color_attachments[0].clear_color[0] = 0.2f;
+		pass.color_attachments[0].clear_color[1] = 0.4f;
+		pass.color_attachments[0].clear_color[2] = 0.6f;
+		pass.color_attachments[0].clear_color[3] = 1.0f;
+		pass.color_attachment_count              = 1;
+	}
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	crgpu_command_list_end_rendering(cmd);
+}
+
+// The clear call, then the copy back where the format copies.
+static void record_cv_call(crgpu_command_list cmd, void *context) {
+	const cv_image *image = (const cv_image *)context;
+	CRGPU_IMAGE_LAYOUT layout;
+	if (image->depth) {
+		layout = CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+		crgpu_command_list_clear_depth_attachment(cmd, image->view, true, image->stencil, 0.5f, CV_STENCIL, CV_SIZE, CV_SIZE);
+	} else {
+		layout = CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		crgpu_command_list_clear_color_attachment(cmd, image->view, 0.2f, 0.4f, 0.6f, 1.0f, CV_SIZE, CV_SIZE);
+	}
+	if (!image->copy)
+		return;
+	crgpu_command_list_image_barrier_view(cmd, image->view, layout, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(image->row_pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = CV_SIZE;
+	copy.height            = CV_SIZE;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_image_to_buffer(cmd, image->image, image->readback, &copy) == CR_SUCCESS);
+}
+
+// Every texel copied back is the cleared value: (51, 102, 153, 255) to
+// within 2 for RGBA8, 0.5 exactly for D32_FLOAT.
+static uint32_t cv_wrong_texels(const cv_image *image) {
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(image->readback, 0, image->total, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return CV_SIZE * CV_SIZE;
+	CHECK(crgpu_buffer_invalidate(image->readback, 0, image->total) == CR_SUCCESS);
+	uint32_t wrong = 0;
+	for (uint32_t y = 0; y < CV_SIZE; ++y)
+		for (uint32_t x = 0; x < CV_SIZE; ++x) {
+			const uint8_t *p = (const uint8_t *)mapped + y * image->row_pitch + x * 4;
+			if (image->depth) {
+				float depth;
+				memcpy(&depth, p, sizeof(depth));
+				wrong += depth != 0.5f;
+			} else {
+				const int want[4] = {51, 102, 153, 255};
+				for (int i = 0; i < 4; ++i) {
+					const int d = (int)p[i] - want[i];
+					if (d < -2 || d > 2) {
+						++wrong;
+						break;
+					}
+				}
+			}
+		}
+	crgpu_buffer_unmap(image->readback);
+	return wrong;
+}
+
+// One image: made, cleared by the pass, cleared by the call, copied back.
+static void cv_one(cv_run *r, CRGPU_FORMAT format, CRGPU_IMAGE_USAGE usage, bool placed, const char *name) {
+	cv_image image;
+	cv_image_make(r, &image, format, usage, placed, name);
+	CHECK(image.image && image.view && (!image.copy || image.readback));
+	if (image.image && image.view && (!image.copy || image.readback)) {
+#if CRGPU_COMPILE_D3D12_API
+		if (r->info_queue)
+			cv_clear_messages(r->device);
+#endif
+		run_once(r->queue, r->allocator, r->cmd, record_cv_pass, &image);
+#if CRGPU_COMPILE_D3D12_API
+		// Through BeginRenderPass what is stored is recorded, not asserted.
+		if (r->info_queue)
+			r->pass_messages += cv_read_messages(r->device, name, NULL);
+#endif
+		run_once(r->queue, r->allocator, r->cmd, record_cv_call, &image);
+#if CRGPU_COMPILE_D3D12_API
+		if (r->info_queue) {
+			bool no_value_text  = false;
+			const uint32_t found = cv_read_messages(r->device, name, &no_value_text);
+			r->mismatches += found;
+			// Named: silent. None named: [820] / [821], its text not the
+			// mismatch's (expected "did not pass any clear value"; Not
+			// verified yet, card S117).
+			if (r->named) {
+				CHECK(found == 0);
+			} else {
+				CHECK(found > 0);
+				CHECK(no_value_text);
+			}
+		}
+#endif
+		if (image.copy) {
+			const uint32_t wrong = cv_wrong_texels(&image);
+			if (wrong)
+				fprintf(stderr, "crgpu_objects_test: clear value: %s: %u texels not the cleared value\n", name, wrong);
+			CHECK(wrong == 0);
+		}
+	}
+	cv_image_destroy(&image);
+}
+
+static void test_clear_value(crgpu_adapter adapter, bool named) {
+	cv_run r;
+	memset(&r, 0, sizeof(r));
+	r.named  = named;
+	r.device = ol_device(adapter, 0, 0);
+	CHECK(r.device != NULL);
+	if (!r.device)
+		return;
+	ol_list(r.device, CRGPU_COMMAND_LIST_TYPE_DIRECT, &r.queue, &r.allocator, &r.cmd);
+	r.heap = make_heap(r.device, CRGPU_HEAP_RESOURCE_CLASS_ATTACHMENT_IMAGES, "clear value attachments");
+#if CRGPU_COMPILE_D3D12_API
+	{
+		ID3D12InfoQueue *queue = cv_info_queue(r.device);
+		r.info_queue           = queue != NULL;
+		if (queue)
+			ID3D12InfoQueue_Release(queue);
+		if (!r.info_queue)
+			printf("crgpu_objects_test: clear value: no D3D12 info queue (the debug layer is off), its messages not read\n");
+	}
+#endif
+	// D24S8, else D32S8 (Metal maps no D24S8, RADV has none), by capability.
+	CRGPU_FORMAT stencil_format = CRGPU_FORMAT_UNKNOWN;
+	CRGPU_FORMAT_CAPABILITIES caps = 0;
+	if (crgpu_adapter_get_format_capabilities(adapter, CRGPU_FORMAT_D24_UNORM_S8_UINT, &caps) == CR_SUCCESS &&
+	    (caps & CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT))
+		stencil_format = CRGPU_FORMAT_D24_UNORM_S8_UINT;
+	caps = 0;
+	if (!stencil_format && crgpu_adapter_get_format_capabilities(adapter, CRGPU_FORMAT_D32_FLOAT_S8X24_UINT, &caps) == CR_SUCCESS &&
+	    (caps & CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT))
+		stencil_format = CRGPU_FORMAT_D32_FLOAT_S8X24_UINT;
+
+	CHECK(r.cmd && r.heap);
+	if (r.cmd && r.heap) {
+		for (int placed = 0; placed < 2; ++placed) {
+			cv_one(&r, CRGPU_FORMAT_R8G8B8A8_UNORM, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT, placed, placed ? "clear value colour placed" : "clear value colour");
+			cv_one(&r, CRGPU_FORMAT_D32_FLOAT, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, placed, placed ? "clear value depth placed" : "clear value depth");
+			cv_one(&r, CRGPU_FORMAT_D32_FLOAT, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT | CRGPU_IMAGE_USAGE_SAMPLED, placed,
+			       placed ? "clear value sampled depth placed" : "clear value sampled depth");
+			if (stencil_format)
+				cv_one(&r, stencil_format, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, placed,
+				       placed ? "clear value stencil placed" : "clear value stencil");
+		}
+		if (!stencil_format)
+			printf("crgpu_objects_test: clear value: no D24S8 or D32S8 depth attachment on this adapter, the stencil images skipped\n");
+		printf("crgpu_objects_test: clear value: images %s, cleared by a pass and by the clear calls, read back\n",
+		       named ? "naming the value they are cleared to" : "naming none");
+		if (r.info_queue)
+			printf("crgpu_objects_test: clear value: D3D12: %u [820]/[821] by the clear calls, %u by the passes\n", r.mismatches, r.pass_messages);
+	}
+	crgpu_heap_destroy(r.heap);
+	crgpu_command_list_destroy(r.cmd);
+	crgpu_command_allocator_destroy(r.allocator);
+	crgpu_device_destroy(r.device);
+}
+
+// The images naming none (card S118, T2), a ctest of its own: on D3D12 the
+// debug layer is expected to warn of each clear (Not verified yet, card
+// S117), which the main run's warnings-fatal silence can't hold. Vulkan and
+// Metal only draw.
+static int provoke_clear_without_value(crgpu_adapter adapter) {
+	test_clear_value(adapter, false);
+	return failures ? 1 : 0;
+}
+
 // A misuse made on purpose for tests/run_validated.sh (card A11): a
 // depth-writing pipeline drawn in a read-only pass, which crgpu.h leaves
 // undefined (crgpu_rendering_depth_read_only_desc) until card S2's message
@@ -4360,6 +6134,54 @@ static int provoke_sample_count_mismatch(crgpu_adapter adapter) {
 	crgpu_shader_module_destroy(m.vertex);
 	crgpu_command_list_destroy(m.cmd);
 	crgpu_command_allocator_destroy(m.allocator);
+	crgpu_device_destroy(device);
+	return failures ? 1 : 0;
+}
+
+// A misuse made on purpose for tests/run_validated.sh (card S110): a draw
+// with no viewport set since its pass began ([which] VS_NO_VIEWPORT), or no
+// scissor rectangle (VS_NO_SCISSOR), which crgpu.h leaves undefined
+// (crgpu_command_list_set_viewports()) and Vulkan's validation layer reports
+// at the draw. The list is recorded and dropped without a submit: a GPU
+// fault is risked otherwise.
+static int provoke_viewport_scissor_unset(crgpu_adapter adapter, uint32_t which) {
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.direct_queue_count = 1;
+	desc.max_descriptors    = 4;
+	desc.max_samplers       = 1;
+	desc.debug_name         = "crgpu_objects_test provoke viewport scissor";
+	crgpu_device device     = NULL;
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+	if (!device)
+		return 1;
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type          = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type               = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator allocator = NULL;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+	crgpu_command_list cmd = NULL;
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &cmd) == CR_SUCCESS);
+	crgpu_shader_module vertex   = make_module(device, &crgpu_test_objects_clip_vert, "provoke vertex");
+	crgpu_shader_module fragment = make_module(device, &crgpu_test_objects_clip_frag, "provoke fragment");
+	vs_run r;
+	memset(&r, 0, sizeof(r));
+	if (cmd && vs_setup(&r, device, vertex, fragment)) {
+		r.which = which;
+		crgpu_command_list_begin(cmd);
+		record_viewport_scissor(cmd, &r);
+		crgpu_command_list_end(cmd);
+		printf("crgpu_objects_test: provoked: a draw with no %s set since its pass began, recorded and not submitted\n",
+		       which == VS_NO_VIEWPORT ? "viewport" : "scissor rectangle");
+	}
+	vs_teardown(&r);
+	crgpu_shader_module_destroy(fragment);
+	crgpu_shader_module_destroy(vertex);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
 	crgpu_device_destroy(device);
 	return failures ? 1 : 0;
 }
@@ -4525,6 +6347,7 @@ static void test_drawing(crgpu_adapter adapter, CRGPU_FEATURES supported) {
 		test_attachment_first_use(device, queue, allocator, cmd);
 		test_set_bindings(device, queue, allocator, cmd);
 		test_clip_depth(device, queue, allocator, cmd);
+		test_viewport_scissor(device, queue, allocator, cmd);
 		test_depth_stencil(adapter, device, queue, allocator, cmd);
 		test_dynamic_offsets(adapter, device, queue, allocator, cmd);
 		test_multisample(adapter, device, queue, allocator, cmd);
@@ -7891,9 +9714,13 @@ static void test_block_copy_rules(
 		c.width               = bw;
 		c.height              = bh;
 		c.depth               = 1;
-		// Past the tight copy's bytes (one layer's step, aligned): no
-		// barrier orders two copies into one buffer.
-		c.buffer_offset       = step0;
+		// Over the tight copy's bytes, at offset 0, the COPY_DEST to
+		// COPY_DEST entry between (card S109, T1; it was moved a layer's
+		// step past them before S109, when no barrier ordered two copies
+		// into one buffer).
+		c.buffer_offset       = 0;
+		if (!transfer_unordered)
+			caps_buffer_barrier(r->cmd, taken, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COPY_DEST);
 		const CR_RESULT three = crgpu_command_list_copy_image_to_buffer(r->cmd, image, taken, &c);
 		CHECK(three == (pitch2 % oa == 0 ? CR_SUCCESS : CR_RESULT_DESC_INVALID_PARAMETERS));
 #if CRGPU_COMPILE_D3D12_API
@@ -8172,32 +9999,37 @@ static void rows_case(rows_run *r, rows_image *image, crgpu_image_buffer_copy_de
 	crgpu_buffer out_case      = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, case_size, NULL);
 	crgpu_buffer out_plain     = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, lp.end, NULL);
 	if (first_buffer && second_buffer && sentinel_up && out_case && out_plain) {
-		// The sentinel into the buffer the copy out writes, and the image's
-		// first bytes, in a submission of their own: no barrier orders two
-		// copies into one resource (crgpu_command_list_pipeline_barrier()),
-		// and the case's copy overwrites part of what the plain one wrote.
+		// Three submissions, each waited for (block_submit()). A: the plain
+		// region in. B: the case's region over it, then the move to
+		// TRANSFER_SRC. C (card S109, T1): the sentinel into the buffer the
+		// copy out writes, a COPY_DEST to COPY_DEST entry on it (a READBACK
+		// buffer, always in COPY_DEST), then both copies out. A and B were to
+		// be one list with a TRANSFER_DST to TRANSFER_DST barrier between
+		// (S109's draft, T1), and stay apart: in one list, Vulkan's
+		// synchronization validation reports a write after write (before
+		// S109, with no barrier and B joined to C, a read after write on the
+		// copy out) on the case's copy of a BC7 edge block alone (x 4, width
+		// 2, level 1 of 6 x 6) though the barrier covers every level and
+		// layer, and nothing for a region at x 0 of the same block: the
+		// layer's tracking of a block-format region at an offset, not a
+		// missing barrier (seen again on RADV 2026-12-18, SDK 1.4.363.1). The
+		// wait orders them; the barrier is tested in one list by T4 and T5,
+		// and across submissions by T8.
 		block_run run = {r->device, r->queue, r->allocator, r->cmd, 0, 0, 0};
 		block_begin(&run);
-		crgpu_command_list_copy_buffer(r->cmd, sentinel_up, out_case, 0, 0, case_size);
 		rows_to(r, image, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
 		CHECK(crgpu_command_list_copy_buffer_to_image(r->cmd, first_buffer, image->image, &plain) == CR_SUCCESS);
 		block_submit(&run);
 
-		// The case's copy in, and its barrier to TRANSFER_SRC, in a
-		// submission of their own before the copies out. In one list,
-		// Vulkan's synchronization validation reports a read after write on
-		// the copy out of a BC7 edge block alone (x 4, width 2, level 1 of
-		// 6 x 6) though the barrier covers every level and layer, and reports
-		// nothing for a region at x 0 of the same block: the layer's
-		// tracking of a block-format region at an offset, not a missing
-		// barrier. The barrier is still recorded and still orders them.
 		block_begin(&run);
 		const CR_RESULT up = crgpu_command_list_copy_buffer_to_image(r->cmd, second_buffer, image->image, &c);
 		rows_to(r, image, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
 		block_submit(&run);
 
 		block_begin(&run);
-		caps_buffer_barrier(r->cmd, out_case, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(r->cmd, sentinel_up, out_case, 0, 0, case_size);
+		if (!transfer_unordered)
+			caps_buffer_barrier(r->cmd, out_case, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COPY_DEST);
 		const CR_RESULT down = crgpu_command_list_copy_image_to_buffer(r->cmd, image->image, out_case, &c);
 		CHECK(crgpu_command_list_copy_image_to_buffer(r->cmd, image->image, out_plain, &plain) == CR_SUCCESS);
 		block_submit(&run);
@@ -8210,8 +10042,10 @@ static void rows_case(rows_run *r, rows_image *image, crgpu_image_buffer_copy_de
 		r->refused += want != CR_SUCCESS;
 
 		void *mapped_case = NULL, *mapped_plain = NULL;
-		CHECK(crgpu_buffer_map(out_case, 0, case_size, &mapped_case) == CR_SUCCESS);
-		CHECK(crgpu_buffer_map(out_plain, 0, lp.end, &mapped_plain) == CR_SUCCESS);
+		if (!transfer_unordered)
+			CHECK(crgpu_buffer_map(out_case, 0, case_size, &mapped_case) == CR_SUCCESS);
+		if (!transfer_unordered)
+			CHECK(crgpu_buffer_map(out_plain, 0, lp.end, &mapped_plain) == CR_SUCCESS);
 		if (mapped_case && mapped_plain) {
 			CHECK(crgpu_buffer_invalidate(out_case, 0, case_size) == CR_SUCCESS);
 			CHECK(crgpu_buffer_invalidate(out_plain, 0, lp.end) == CR_SUCCESS);
@@ -10787,6 +12621,194 @@ done:
 
 #endif // CRGPU_EXT_RAY_QUERY
 
+// ---- Fence waits between queues (card S11 f) ------------------------------
+//
+// A submission waits on fence values: a copy queue's submission writes a
+// large buffer and signals a fence to 1, a direct queue's submission waits
+// on it at 1 and copies what the copy wrote into a readback buffer. The
+// copy is long (64 MiB), so a wait that held nothing back would read the
+// zeros written before. Then the wait's argument checks, in order.
+
+#define FW_BYTES (UINT64_C(64) << 20)
+
+static uint8_t fw_byte(uint64_t i) { return (uint8_t)((i * UINT64_C(2654435761)) >> 13) | 1u; }
+
+static void fw_buffer_state(crgpu_command_list cmd, crgpu_buffer buffer, CRGPU_RESOURCE_STATE before, CRGPU_RESOURCE_STATE after) {
+	crgpu_buffer_barrier entry;
+	memset(&entry, 0, sizeof(entry));
+	entry.base.type    = CR_STRUCT_TYPE_GPU_BUFFER_BARRIER;
+	entry.buffer       = buffer;
+	entry.state_before = before;
+	entry.state_after  = after;
+	crgpu_command_list_pipeline_barrier(cmd, &entry, 1, NULL, 0);
+}
+
+// The wait's checks, after the lists' and before anything is submitted.
+static void fw_checks(crgpu_command_queue queue, crgpu_command_list cmd, crgpu_fence fence) {
+	const uint64_t value = 1;
+	crgpu_fence none     = NULL;
+	crgpu_submit_desc submit;
+	memset(&submit, 0, sizeof(submit));
+	submit.base.type        = CR_STRUCT_TYPE_GPU_SUBMIT_DESC;
+	submit.cmd_lists        = &cmd;
+	submit.cmd_list_count   = 1;
+	submit.wait_fence_count = 1;
+	CHECK(crgpu_command_queue_submit(queue, &submit) == CR_RESULT_GPU_INVALID_FENCE);
+	submit.wait_fences = &fence;
+	CHECK(crgpu_command_queue_submit(queue, &submit) == CR_RESULT_GPU_INVALID_FENCE);
+	submit.wait_fence_values = &value;
+	submit.wait_fences       = &none;
+	CHECK(crgpu_command_queue_submit(queue, &submit) == CR_RESULT_GPU_INVALID_FENCE);
+	// The lists' checks come first.
+	submit.cmd_list_count = 0;
+	CHECK(crgpu_command_queue_submit(queue, &submit) == CR_RESULT_ZERO_SIZE);
+	submit.cmd_lists = NULL;
+	CHECK(crgpu_command_queue_submit(queue, &submit) == CR_RESULT_GPU_INVALID_COMMAND_LIST);
+	// No wait asked: the arrays aren't read.
+	submit.cmd_lists        = &cmd;
+	submit.cmd_list_count   = 1;
+	submit.wait_fence_count = 0;
+	submit.wait_fences      = NULL;
+	(void)submit;
+}
+
+static void test_fence_waits(crgpu_adapter adapter) {
+	CRGPU_ADAPTER_PROPERTIES properties;
+	memset(&properties, 0, sizeof(properties));
+	properties.base.type = CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES;
+	CHECK(crgpu_adapter_get_properties(adapter, &properties) == CR_SUCCESS);
+	bool fits = properties.queue_pools != NULL;
+	for (uint32_t i = 0; fits && i < properties.queue_pool_count; ++i) {
+		const CRGPU_QUEUE_POOL *pool = &properties.queue_pools[i];
+		uint64_t asked               = 0;
+		if (pool->kinds & CRGPU_QUEUE_KIND_DIRECT)
+			asked += 1;
+		if (pool->kinds & CRGPU_QUEUE_KIND_COPY)
+			asked += 1;
+		fits = asked <= pool->max_queues;
+	}
+	if (!fits) {
+		printf("crgpu_objects_test: fence waits: the adapter's pools can't hold a direct and a copy queue, skipped\n");
+		return;
+	}
+
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.direct_queue_count = 1;
+	desc.copy_queue_count   = 1;
+	desc.max_descriptors    = 16;
+	desc.max_samplers       = 4;
+	desc.debug_name         = "crgpu_objects_test fence waits";
+	crgpu_device device     = NULL;
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+	if (!device)
+		return;
+	crgpu_command_queue direct = NULL, copy = NULL;
+	CHECK(crgpu_command_queue_get(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &direct) == CR_SUCCESS);
+	CHECK(crgpu_command_queue_get(device, CRGPU_COMMAND_LIST_TYPE_COPY, 0, &copy) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type               = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type                    = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator direct_alloc = NULL, copy_alloc = NULL;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &direct_alloc) == CR_SUCCESS);
+	allocator_desc.type = CRGPU_COMMAND_LIST_TYPE_COPY;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &copy_alloc) == CR_SUCCESS);
+	crgpu_command_list direct_cmd = NULL, copy_cmd = NULL;
+	if (direct_alloc)
+		CHECK(crgpu_command_list_create(direct_alloc, &direct_cmd) == CR_SUCCESS);
+	if (copy_alloc)
+		CHECK(crgpu_command_list_create(copy_alloc, &copy_cmd) == CR_SUCCESS);
+	crgpu_fence fence = NULL;
+	CHECK(crgpu_fence_create(device, CRGPU_FENCE_FLAG_NONE, 0, &fence) == CR_SUCCESS);
+
+	uint8_t *pattern = (uint8_t *)malloc((size_t)FW_BYTES);
+	uint8_t *zeros   = (uint8_t *)calloc(1, (size_t)FW_BYTES);
+	for (uint64_t i = 0; pattern && i < FW_BYTES; ++i)
+		pattern[i] = fw_byte(i);
+	crgpu_buffer source = pattern ? make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, FW_BYTES, pattern) : NULL;
+	crgpu_buffer cleared = zeros ? make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, FW_BYTES, zeros) : NULL;
+	crgpu_buffer target =
+	    make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_TRANSFER_DST | CRGPU_BUFFER_USAGE_TRANSFER_SRC, FW_BYTES, NULL);
+	crgpu_buffer back = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, FW_BYTES, NULL);
+
+	if (direct && copy && direct_cmd && copy_cmd && fence && source && cleared && target && back) {
+		fw_checks(direct, direct_cmd, fence);
+
+		// The target zeroed on the direct queue, and waited for.
+		crgpu_command_list_begin(direct_cmd);
+		fw_buffer_state(direct_cmd, target, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(direct_cmd, cleared, target, 0, 0, FW_BYTES);
+		crgpu_command_list_end(direct_cmd);
+		CHECK(crgpu_command_queue_submit_lists(direct, &direct_cmd, 1) == CR_SUCCESS);
+		crgpu_command_queue_wait_idle(direct);
+
+		// The copy queue writes the pattern and signals 1.
+		crgpu_command_list_begin(copy_cmd);
+		fw_buffer_state(copy_cmd, target, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(copy_cmd, source, target, 0, 0, FW_BYTES);
+		crgpu_command_list_end(copy_cmd);
+		crgpu_submit_desc submit;
+		memset(&submit, 0, sizeof(submit));
+		submit.base.type          = CR_STRUCT_TYPE_GPU_SUBMIT_DESC;
+		submit.cmd_lists          = &copy_cmd;
+		submit.cmd_list_count     = 1;
+		submit.signal_fence       = fence;
+		submit.signal_fence_value = 1;
+		CHECK(crgpu_command_queue_submit(copy, &submit) == CR_SUCCESS);
+
+		// The direct queue waits on 1, then reads the target back.
+		CHECK(crgpu_command_allocator_reset(direct_alloc) == CR_SUCCESS);
+		crgpu_command_list_begin(direct_cmd);
+		fw_buffer_state(direct_cmd, target, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+		crgpu_command_list_copy_buffer(direct_cmd, target, back, 0, 0, FW_BYTES);
+		crgpu_command_list_end(direct_cmd);
+		const uint64_t wait_value = 1;
+		memset(&submit, 0, sizeof(submit));
+		submit.base.type          = CR_STRUCT_TYPE_GPU_SUBMIT_DESC;
+		submit.cmd_lists          = &direct_cmd;
+		submit.cmd_list_count     = 1;
+		submit.wait_fences        = &fence;
+		submit.wait_fence_values  = &wait_value;
+		submit.wait_fence_count   = 1;
+		submit.signal_fence       = fence;
+		submit.signal_fence_value = 2;
+		CHECK(crgpu_command_queue_submit(direct, &submit) == CR_SUCCESS);
+		const uint64_t done = 2;
+		CHECK(crgpu_fence_wait(device, &fence, &done, 1, true, UINT64_C(10000000000)) == CR_SUCCESS);
+
+		void *mapped = NULL;
+		CHECK(crgpu_buffer_map(back, 0, FW_BYTES, &mapped) == CR_SUCCESS);
+		if (mapped) {
+			CHECK(crgpu_buffer_invalidate(back, 0, FW_BYTES) == CR_SUCCESS);
+			uint64_t wrong = 0;
+			for (uint64_t i = 0; i < FW_BYTES; ++i)
+				wrong += ((const uint8_t *)mapped)[i] != pattern[i];
+			crgpu_buffer_unmap(back);
+			if (wrong)
+				fprintf(stderr, "crgpu_objects_test: fence waits: %llu of %llu bytes read before the copy queue wrote them\n",
+				    (unsigned long long)wrong, (unsigned long long)FW_BYTES);
+			CHECK(wrong == 0);
+		}
+		printf("crgpu_objects_test: a direct queue's submission waited on a copy queue's fence value (card S11 f)\n");
+	}
+	crgpu_command_queue_wait_idle(direct);
+	crgpu_command_queue_wait_idle(copy);
+	crgpu_buffer_destroy(back);
+	crgpu_buffer_destroy(target);
+	crgpu_buffer_destroy(cleared);
+	crgpu_buffer_destroy(source);
+	free(zeros);
+	free(pattern);
+	crgpu_fence_destroy(fence);
+	crgpu_command_list_destroy(copy_cmd);
+	crgpu_command_list_destroy(direct_cmd);
+	crgpu_command_allocator_destroy(copy_alloc);
+	crgpu_command_allocator_destroy(direct_alloc);
+	crgpu_device_destroy(device);
+}
+
 // ---- A swap chain's frames -----------------------------------------------------
 
 #if defined(_WIN32)
@@ -10865,13 +12887,174 @@ static bool callback_makes_win32_surface(void *vk_instance, void *user_data, voi
 }
 #endif
 
+// [surface]'s format and colour space pairs (card S11 c): the count, then
+// the pairs, then a capacity of 1; every pair makes a swap chain and reads
+// back its colour space; a pair not reported is refused; SRGB_NONLINEAR
+// with B8G8R8A8_UNORM and B8G8R8A8_UNORM_SRGB is among them on every
+// surface. Fills [srgb] with whether the second is.
+static void check_surface_formats(crgpu_device device, crgpu_surface surface, const char *what) {
+	uint32_t count = 0;
+	CHECK(crgpu_surface_get_formats(device, surface, 0, NULL, &count) == CR_SUCCESS);
+	CHECK(count > 0);
+	CRGPU_SURFACE_FORMAT *pairs = (CRGPU_SURFACE_FORMAT *)calloc(count ? count : 1, sizeof(CRGPU_SURFACE_FORMAT));
+	if (!pairs)
+		return;
+	uint32_t again = 0;
+	CHECK(crgpu_surface_get_formats(device, surface, count, pairs, &again) == CR_SUCCESS);
+	CHECK(again == count);
+	CRGPU_SURFACE_FORMAT one[2];
+	memset(one, 0xab, sizeof(one));
+	uint32_t total = 0;
+	CHECK(crgpu_surface_get_formats(device, surface, 1, one, &total) == CR_SUCCESS);
+	CHECK(total == count);
+	CHECK(one[0].format == pairs[0].format && one[0].color_space == pairs[0].color_space);
+	CHECK(one[1].format == 0xababababu);
+
+	bool unorm = false, srgb = false;
+	for (uint32_t i = 0; i < count; ++i) {
+		CHECK(pairs[i].format != CRGPU_FORMAT_UNKNOWN);
+		CHECK(pairs[i].color_space >= CRGPU_COLOR_SPACE_SRGB_NONLINEAR && pairs[i].color_space <= CRGPU_COLOR_SPACE_HDR10_ST2084);
+		if (pairs[i].color_space == CRGPU_COLOR_SPACE_SRGB_NONLINEAR) {
+			unorm = unorm || pairs[i].format == CRGPU_FORMAT_B8G8R8A8_UNORM;
+			srgb  = srgb || pairs[i].format == CRGPU_FORMAT_B8G8R8A8_UNORM_SRGB;
+		}
+		crgpu_swap_chain_desc desc = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+		desc.format                = pairs[i].format;
+		desc.color_space           = pairs[i].color_space;
+		crgpu_swap_chain swap_chain = NULL;
+		const CR_RESULT made        = crgpu_swap_chain_create(device, &desc, &swap_chain);
+		if (made != CR_SUCCESS)
+			fprintf(stderr, "crgpu_objects_test: %s: format %u in colour space %u reported and refused (%s)\n", what, (unsigned)pairs[i].format,
+			    (unsigned)pairs[i].color_space, cr_result_str(made));
+		CHECK(made == CR_SUCCESS);
+		if (swap_chain) {
+			crgpu_swap_chain_desc read;
+			memset(&read, 0, sizeof(read));
+			CHECK(crgpu_swap_chain_get_desc(swap_chain, &read) == CR_SUCCESS);
+			CHECK(read.format == pairs[i].format && read.color_space == pairs[i].color_space);
+			crgpu_swap_chain_destroy(swap_chain);
+		}
+	}
+	CHECK(unorm);
+	CHECK(srgb);
+
+	// Refused: a format no surface presents, and a reported format in a
+	// colour space not reported with it (where there is one). Vulkan once
+	// made such a swap chain in B8G8R8A8_SRGB instead.
+	crgpu_swap_chain_desc desc  = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+	crgpu_swap_chain swap_chain = NULL;
+	desc.format                 = CRGPU_FORMAT_R32_FLOAT;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED);
+	CHECK(swap_chain == NULL);
+	for (CRGPU_COLOR_SPACE space = CRGPU_COLOR_SPACE_SRGB_NONLINEAR; space <= CRGPU_COLOR_SPACE_HDR10_ST2084; ++space) {
+		bool reported = false;
+		for (uint32_t i = 0; i < count; ++i)
+			reported = reported || (pairs[i].format == CRGPU_FORMAT_B8G8R8A8_UNORM && pairs[i].color_space == space);
+		if (reported)
+			continue;
+		desc             = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+		desc.color_space = space;
+		CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED);
+		CHECK(swap_chain == NULL);
+	}
+	printf("crgpu_objects_test: %u format and colour space pairs on %s, each made into a swap chain (card S11 c)\n", (unsigned)count, what);
+	free(pairs);
+}
+
+// An _SRGB swap chain's back buffer holds encoded values: a linear 0.5
+// cleared into B8G8R8A8_UNORM_SRGB reads back about 188 (card S11 c; D3D12
+// makes its buffers UNORM and its views _SRGB to keep this).
+static void check_srgb_back_buffer(crgpu_device device, crgpu_surface surface, const char *what) {
+	crgpu_swap_chain_desc desc = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+	desc.format                 = CRGPU_FORMAT_B8G8R8A8_UNORM_SRGB;
+	desc.usage                  = CRGPU_IMAGE_USAGE_TRANSFER_SRC;
+	crgpu_swap_chain swap_chain = NULL;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_SUCCESS);
+	if (!swap_chain)
+		return;
+	crgpu_swap_chain_desc created;
+	memset(&created, 0, sizeof(created));
+	CHECK(crgpu_swap_chain_get_desc(swap_chain, &created) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type            = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type                 = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator allocator = NULL;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+	crgpu_command_list cmd = NULL;
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &cmd) == CR_SUCCESS);
+	const uint32_t index = crgpu_swap_chain_acquire_next_image(swap_chain);
+	crgpu_image_view view = crgpu_swap_chain_get_image_view(swap_chain, index);
+	crgpu_image_view_desc view_desc;
+	memset(&view_desc, 0, sizeof(view_desc));
+	view_desc.base.type = CR_STRUCT_TYPE_GPU_IMAGE_VIEW_DESC;
+	if (view)
+		CHECK(crgpu_image_view_get_desc(view, &view_desc) == CR_SUCCESS);
+	uint64_t row_pitch = 0, total = 0;
+	if (view_desc.parent_image)
+		crgpu_image_get_buffer_copy_size(view_desc.parent_image, 0, &row_pitch, &total);
+	crgpu_buffer back = total ? make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, total, NULL) : NULL;
+	CHECK(back != NULL);
+	if (cmd && view && back) {
+		crgpu_command_list_begin(cmd);
+		crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		crgpu_rendering_begin_desc pass;
+		memset(&pass, 0, sizeof(pass));
+		pass.base.type                       = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+		pass.color_attachments[0].image_view = view;
+		pass.color_attachments[0].load_op    = CRGPU_LOAD_OP_CLEAR;
+		pass.color_attachments[0].store_op   = CRGPU_STORE_OP_STORE;
+		for (int c = 0; c < 4; ++c)
+			pass.color_attachments[0].clear_color[c] = 0.5f;
+		pass.color_attachment_count = 1;
+		pass.width                  = created.width;
+		pass.height                 = created.height;
+		crgpu_command_list_begin_rendering(cmd, &pass);
+		crgpu_command_list_end_rendering(cmd);
+		crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		crgpu_image_buffer_copy_desc copy;
+		memset(&copy, 0, sizeof(copy));
+		copy.buffer_row_length = (uint32_t)(row_pitch / 4);
+		copy.array_layer_count = 1;
+		copy.width             = created.width;
+		copy.height            = created.height;
+		copy.depth             = 1;
+		CHECK(crgpu_command_list_copy_image_to_buffer(cmd, view_desc.parent_image, back, &copy) == CR_SUCCESS);
+		crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC, CRGPU_IMAGE_LAYOUT_PRESENT_SRC);
+		crgpu_command_list_end(cmd);
+		CHECK(crgpu_command_queue_submit_lists_synced(desc.queue, &cmd, 1, swap_chain) == CR_SUCCESS);
+		const crgpu_present_desc present = {.base = {CR_STRUCT_TYPE_GPU_PRESENT_DESC, NULL}};
+		CHECK(crgpu_swap_chain_present(swap_chain, &present) == CR_SUCCESS);
+		crgpu_command_queue_wait_idle(desc.queue);
+		void *mapped = NULL;
+		CHECK(crgpu_buffer_map(back, 0, total, &mapped) == CR_SUCCESS);
+		if (mapped) {
+			CHECK(crgpu_buffer_invalidate(back, 0, total) == CR_SUCCESS);
+			const uint8_t *texel = (const uint8_t *)mapped + row_pitch * (created.height / 2) + 4u * (created.width / 2);
+			// sRGB's curve at 0.5 is 0.7354, 187.5 of 255; the alpha is linear.
+			const bool encoded = texel[0] >= 186 && texel[0] <= 189 && texel[1] >= 186 && texel[1] <= 189 && texel[2] >= 186 && texel[2] <= 189 &&
+			                     texel[3] >= 127 && texel[3] <= 128;
+			if (!encoded)
+				fprintf(stderr, "crgpu_objects_test: %s: an _SRGB back buffer cleared to 0.5 reads %u %u %u %u\n", what, texel[0], texel[1], texel[2],
+				    texel[3]);
+			CHECK(encoded);
+			crgpu_buffer_unmap(back);
+		}
+		printf("crgpu_objects_test: an _SRGB swap chain on %s holds encoded values (card S11 c)\n", what);
+	}
+	crgpu_buffer_destroy(back);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+	crgpu_swap_chain_destroy(swap_chain);
+}
+
 // Three frames into a swap chain on [surface]: acquired, cleared, submitted
-// with crgpu_command_queue_submit_lists_synced() and presented.
+// with crgpu_command_queue_submit_lists_synced() and presented with a desc,
+// each present returning CR_SUCCESS (card S11 d); a present's desc of the
+// wrong type, or with a chain, refused.
 static void present_frames(crgpu_device device, crgpu_surface surface, const char *what) {
-	crgpu_swap_chain_desc desc = swap_chain_desc_for(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
-#if !CRGPU_COMPILE_METAL_API
-	desc.buffer_count = 2;
-#endif
+	crgpu_swap_chain_desc desc = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
 	crgpu_swap_chain swap_chain = NULL;
 	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_SUCCESS);
 	if (!swap_chain)
@@ -10880,23 +13063,15 @@ static void present_frames(crgpu_device device, crgpu_surface surface, const cha
 	memset(&created, 0, sizeof(created));
 	created.base.type = CR_STRUCT_TYPE_GPU_SWAP_CHAIN_DESC;
 	CHECK(crgpu_swap_chain_get_desc(swap_chain, &created) == CR_SUCCESS);
+	CHECK(created.color_space == CRGPU_COLOR_SPACE_SRGB_NONLINEAR);
 
-	crgpu_semaphore available = crgpu_swap_chain_get_image_available_semaphore(swap_chain);
-	crgpu_semaphore finished  = crgpu_swap_chain_get_render_finished_semaphore(swap_chain);
-	CHECK(crgpu_swap_chain_get_image_available_semaphore(NULL) == NULL);
-	CHECK(crgpu_swap_chain_get_render_finished_semaphore(NULL) == NULL);
-#if CRGPU_COMPILE_D3D12_API
-	// Not implemented by D3D12, which synchronizes a present by a fence of
-	// its own: NULL, as crgpu.h says.
-	CHECK(available == NULL && finished == NULL);
-#elif CRGPU_COMPILE_VULKAN_API
-	CHECK(available != NULL && finished != NULL && available != finished);
-	CHECK(crgpu_swap_chain_get_image_available_semaphore(swap_chain) == available);
-	CHECK(crgpu_swap_chain_get_render_finished_semaphore(swap_chain) == finished);
-#else
-	(void)available;
-	(void)finished;
-#endif
+	crgpu_present_desc present = {.base = {CR_STRUCT_TYPE_GPU_PRESENT_DESC, NULL}};
+	crgpu_present_desc wrong   = {.base = {CR_STRUCT_TYPE_GPU_SUBMIT_DESC, NULL}};
+	crgpu_present_desc chained = {.base = {CR_STRUCT_TYPE_GPU_PRESENT_DESC, &wrong.base}};
+	CHECK(crgpu_swap_chain_present(NULL, &present) == CR_RESULT_GPU_INVALID_SWAP_CHAIN);
+	CHECK(crgpu_swap_chain_present(swap_chain, NULL) == CR_RESULT_NULL_DESC);
+	CHECK(crgpu_swap_chain_present(swap_chain, &wrong) == CR_RESULT_STRUCT_WRONG_TYPE);
+	CHECK(crgpu_swap_chain_present(swap_chain, &chained) == CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN);
 
 	crgpu_command_allocator_desc allocator_desc;
 	memset(&allocator_desc, 0, sizeof(allocator_desc));
@@ -10936,8 +13111,11 @@ static void present_frames(crgpu_device device, crgpu_surface surface, const cha
 		CHECK(crgpu_command_queue_submit_lists_synced(NULL, &cmd, 1, swap_chain) == CR_RESULT_GPU_INVALID_COMMAND_QUEUE);
 		CHECK(crgpu_command_queue_submit_lists_synced(desc.queue, &cmd, 1, NULL) == CR_RESULT_GPU_INVALID_SWAP_CHAIN);
 		CHECK(crgpu_command_queue_submit_lists_synced(desc.queue, &cmd, 1, swap_chain) == CR_SUCCESS);
-		crgpu_swap_chain_present(swap_chain);
-		++presented;
+		const CR_RESULT shown = crgpu_swap_chain_present(swap_chain, &present);
+		if (shown != CR_SUCCESS)
+			fprintf(stderr, "crgpu_objects_test: %s: present returned %s\n", what, cr_result_str(shown));
+		CHECK(shown == CR_SUCCESS);
+		presented += shown == CR_SUCCESS;
 	}
 	CHECK(presented == 3);
 	printf("crgpu_objects_test: %d frames presented to %s\n", presented, what);
@@ -10946,6 +13124,462 @@ static void present_frames(crgpu_device device, crgpu_surface surface, const cha
 	crgpu_command_allocator_destroy(allocator);
 	crgpu_swap_chain_destroy(swap_chain);
 }
+
+// [surface]'s present modes (card S95): FIFO among them and nothing
+// outside the three; each one reported made into a swap chain and read back
+// as created; each one not reported refused with
+// CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED. Vulkan once made FIFO of a mode
+// the surface didn't offer.
+static void check_present_modes(crgpu_device device, crgpu_surface surface, const char *what) {
+	CRGPU_PRESENT_MODES modes = 0;
+	CHECK(crgpu_surface_get_present_modes(device, surface, &modes) == CR_SUCCESS);
+	CHECK(modes & CRGPU_PRESENT_MODES_FIFO);
+	CHECK((modes & ~(CRGPU_PRESENT_MODES_FIFO | CRGPU_PRESENT_MODES_MAILBOX | CRGPU_PRESENT_MODES_IMMEDIATE)) == 0);
+	int refused = 0;
+	for (CRGPU_PRESENT_MODE mode = CRGPU_PRESENT_MODE_FIFO; mode <= CRGPU_PRESENT_MODE_IMMEDIATE; ++mode) {
+		crgpu_swap_chain_desc desc  = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+		desc.present_mode           = mode;
+		crgpu_swap_chain swap_chain = NULL;
+		const CR_RESULT made        = crgpu_swap_chain_create(device, &desc, &swap_chain);
+		if ((modes >> mode) & 1u) {
+			if (made != CR_SUCCESS)
+				fprintf(stderr, "crgpu_objects_test: %s: present mode %u reported and refused (%s)\n", what, (unsigned)mode, cr_result_str(made));
+			CHECK(made == CR_SUCCESS);
+			if (swap_chain) {
+				crgpu_swap_chain_desc read;
+				memset(&read, 0, sizeof(read));
+				CHECK(crgpu_swap_chain_get_desc(swap_chain, &read) == CR_SUCCESS);
+				CHECK(read.present_mode == mode);
+			}
+		} else {
+			if (made != CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED)
+				fprintf(stderr, "crgpu_objects_test: %s: present mode %u not reported, and made (%s)\n", what, (unsigned)mode, cr_result_str(made));
+			CHECK(made == CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED);
+			CHECK(swap_chain == NULL);
+			++refused;
+		}
+		crgpu_swap_chain_destroy(swap_chain);
+	}
+	printf("crgpu_objects_test: present modes on %s: FIFO%s%s; each made, %d not reported refused (card S95)\n", what,
+	    (modes & CRGPU_PRESENT_MODES_MAILBOX) ? ", MAILBOX" : "", (modes & CRGPU_PRESENT_MODES_IMMEDIATE) ? ", IMMEDIATE" : "", refused);
+}
+
+// [surface]'s image count range (card S95 c): a swap chain at the fewest
+// and, where there is a most, at the most, each with at least that many
+// back buffers; one fewer than the fewest and one more than the most
+// refused. And max_frames_in_flight 1, 2, 3 and 16 made and read back.
+static void check_image_counts(crgpu_device device, crgpu_surface surface, const char *what) {
+	uint32_t least = 0, most = 0;
+	CHECK(crgpu_surface_get_image_count_range(device, surface, &least, &most) == CR_SUCCESS);
+	CHECK(least >= 1);
+	CHECK(most >= least);
+	const uint32_t asks[2] = {least, most};
+	for (int i = 0; i < 2; ++i) {
+		if (asks[i] == CR_UINT32_MAX)
+			continue;
+		crgpu_swap_chain_desc desc  = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+		desc.buffer_count           = asks[i];
+		crgpu_swap_chain swap_chain = NULL;
+		CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_SUCCESS);
+		if (swap_chain) {
+			crgpu_swap_chain_desc read;
+			memset(&read, 0, sizeof(read));
+			CHECK(crgpu_swap_chain_get_desc(swap_chain, &read) == CR_SUCCESS);
+			CHECK(read.buffer_count >= asks[i]);
+			crgpu_swap_chain_destroy(swap_chain);
+		}
+	}
+	crgpu_swap_chain_desc desc  = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+	crgpu_swap_chain swap_chain = NULL;
+	if (least > 1) {
+		desc.buffer_count = least - 1;
+		CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_DESC_INVALID_PARAMETERS);
+		CHECK(swap_chain == NULL);
+		crgpu_swap_chain_destroy(swap_chain);
+		swap_chain = NULL;
+	}
+	if (most != CR_UINT32_MAX) {
+		desc.buffer_count = most + 1;
+		CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_RESULT_DESC_INVALID_PARAMETERS);
+		CHECK(swap_chain == NULL);
+		crgpu_swap_chain_destroy(swap_chain);
+		swap_chain = NULL;
+	}
+	const uint32_t frames[4] = {1, 2, 3, 16};
+	for (int i = 0; i < 4; ++i) {
+		desc                      = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+		desc.max_frames_in_flight = frames[i];
+		swap_chain                = NULL;
+		CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_SUCCESS);
+		if (swap_chain) {
+			crgpu_swap_chain_desc read;
+			memset(&read, 0, sizeof(read));
+			CHECK(crgpu_swap_chain_get_desc(swap_chain, &read) == CR_SUCCESS);
+			CHECK(read.max_frames_in_flight == frames[i]);
+			crgpu_swap_chain_destroy(swap_chain);
+		}
+	}
+	if (most == CR_UINT32_MAX)
+		printf("crgpu_objects_test: image counts on %s: %u and up, the fewest made, one fewer refused (card S95 c)\n", what, (unsigned)least);
+	else
+		printf("crgpu_objects_test: image counts on %s: %u to %u, both ends made, past each refused (card S95 c)\n", what, (unsigned)least,
+		    (unsigned)most);
+}
+
+// How long a held frame's GPU work is meant to take.
+#define OVERLAP_HOLD_MS 600u
+// The bytes each copy of the held work moves.
+#define OVERLAP_COPY_BYTES (UINT64_C(32) << 20)
+
+// [copies] copies of OVERLAP_COPY_BYTES from [src] to [dst], each ordered
+// after the last by a COPY_DEST to COPY_DEST entry; both buffers COMMON
+// before and after.
+static void record_held_work(crgpu_command_list cmd, crgpu_buffer src, crgpu_buffer dst, uint32_t copies) {
+	fw_buffer_state(cmd, src, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+	fw_buffer_state(cmd, dst, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+	for (uint32_t i = 0; i < copies; ++i) {
+		if (i)
+			fw_buffer_state(cmd, dst, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(cmd, src, dst, 0, 0, OVERLAP_COPY_BYTES);
+	}
+	fw_buffer_state(cmd, dst, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COMMON);
+	fw_buffer_state(cmd, src, CRGPU_RESOURCE_STATE_COPY_SOURCE, CRGPU_RESOURCE_STATE_COMMON);
+}
+
+// How many copies make about OVERLAP_HOLD_MS of GPU work on [queue]: one
+// list of a few timed, scaled. 0 if the run failed.
+static uint32_t calibrate_held_work(crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator, crgpu_command_list cmd,
+    crgpu_buffer src, crgpu_buffer dst, crgpu_fence fence, uint64_t *fence_value) {
+	uint32_t copies = 4;
+	for (int round = 0; round < 8; ++round) {
+		CHECK(crgpu_command_allocator_reset(allocator) == CR_SUCCESS);
+		crgpu_command_list_begin(cmd);
+		record_held_work(cmd, src, dst, copies);
+		crgpu_command_list_end(cmd);
+		crgpu_submit_desc submit;
+		memset(&submit, 0, sizeof(submit));
+		submit.base.type          = CR_STRUCT_TYPE_GPU_SUBMIT_DESC;
+		submit.cmd_lists          = &cmd;
+		submit.cmd_list_count     = 1;
+		submit.signal_fence       = fence;
+		submit.signal_fence_value = ++*fence_value;
+		const uint64_t begun      = crperf_get_monotonic_time_ns();
+		if (crgpu_command_queue_submit(queue, &submit) != CR_SUCCESS)
+			return 0;
+		if (crgpu_fence_wait(device, &fence, fence_value, 1, true, CR_UINT64_MAX) != CR_SUCCESS)
+			return 0;
+		const uint64_t took_ms = (crperf_get_monotonic_time_ns() - begun) / 1000000u;
+		// Scaled once the run is long enough to time.
+		if (took_ms >= 50) {
+			const uint64_t scaled = (uint64_t)copies * OVERLAP_HOLD_MS / took_ms;
+			return scaled < 1 ? 1 : scaled > 100000 ? 100000 : (uint32_t)scaled;
+		}
+		copies *= 4;
+	}
+	return copies;
+}
+
+// One frame into [swap_chain]: [copies] copies of held work where it isn't
+// 0, then a clear of the back buffer, submitted synchronized with the swap
+// chain and presented.
+static void overlap_frame(crgpu_command_queue queue, crgpu_swap_chain swap_chain, crgpu_command_allocator allocator, crgpu_command_list cmd,
+    uint32_t index, crgpu_buffer src, crgpu_buffer dst, uint32_t copies, crgpu_fence done, uint64_t done_value) {
+	crgpu_swap_chain_desc created;
+	memset(&created, 0, sizeof(created));
+	CHECK(crgpu_swap_chain_get_desc(swap_chain, &created) == CR_SUCCESS);
+	crgpu_image_view view = crgpu_swap_chain_get_image_view(swap_chain, index);
+	CHECK(view != NULL);
+	if (!view)
+		return;
+	CHECK(crgpu_command_allocator_reset(allocator) == CR_SUCCESS);
+	crgpu_command_list_begin(cmd);
+	if (copies)
+		record_held_work(cmd, src, dst, copies);
+	crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                       = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.color_attachments[0].image_view = view;
+	pass.color_attachments[0].load_op    = CRGPU_LOAD_OP_CLEAR;
+	pass.color_attachments[0].store_op   = CRGPU_STORE_OP_STORE;
+	pass.color_attachment_count          = 1;
+	pass.width                           = created.width;
+	pass.height                          = created.height;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	crgpu_command_list_end_rendering(cmd);
+	crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_PRESENT_SRC);
+	crgpu_command_list_end(cmd);
+	// Synchronized with the swap chain, signalling [done] to [done_value]
+	// where it is given: what the test reads the frame's completion by.
+	crgpu_submit_desc submit;
+	memset(&submit, 0, sizeof(submit));
+	submit.base.type          = CR_STRUCT_TYPE_GPU_SUBMIT_DESC;
+	submit.cmd_lists          = &cmd;
+	submit.cmd_list_count     = 1;
+	submit.signal_fence       = done;
+	submit.signal_fence_value = done_value;
+	submit.swap_chain         = swap_chain;
+	CHECK(crgpu_command_queue_submit(queue, &submit) == CR_SUCCESS);
+	const crgpu_present_desc present = {.base = {CR_STRUCT_TYPE_GPU_PRESENT_DESC, NULL}};
+	CHECK(crgpu_swap_chain_present(swap_chain, &present) == CR_SUCCESS);
+}
+
+// The frames in flight themselves (card S95): a frame whose GPU work takes
+// about OVERLAP_HOLD_MS, presented, its completion read by a fence it
+// signals. With max_frames_in_flight 1 the next acquire returns only once
+// that work is done. With 2, where the work is still running when the next
+// acquire is called, the acquire returns while it still runs. Where present
+// itself waited for the frame (llvmpipe's X11 WSI copies the image out in
+// present), the overlap can't be seen and is said so. (A frame held by a
+// fence wait no submission has signalled yet is no test of it: Mesa
+// resolves such a wait on the CPU inside present, so present itself
+// waits.)
+static void check_frames_overlap(crgpu_device device, crgpu_surface surface, const char *what) {
+	crgpu_fence fence = NULL;
+	CHECK(crgpu_fence_create(device, CRGPU_FENCE_FLAG_NONE, 0, &fence) == CR_SUCCESS);
+	uint64_t fence_value = 0;
+	const CRGPU_BUFFER_USAGE usage = CRGPU_BUFFER_USAGE_TRANSFER_SRC | CRGPU_BUFFER_USAGE_TRANSFER_DST;
+	crgpu_buffer src = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, usage, OVERLAP_COPY_BYTES, NULL);
+	crgpu_buffer dst = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, usage, OVERLAP_COPY_BYTES, NULL);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type              = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type                   = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator allocators[2] = {NULL, NULL};
+	crgpu_command_list lists[2]           = {NULL, NULL};
+	for (int i = 0; i < 2; ++i) {
+		CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocators[i]) == CR_SUCCESS);
+		if (allocators[i])
+			CHECK(crgpu_command_list_create(allocators[i], &lists[i]) == CR_SUCCESS);
+	}
+	crgpu_command_queue queue = NULL;
+	crgpu_command_queue_get(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &queue);
+	const bool ready     = fence && src && dst && lists[0] && lists[1] && queue;
+	const uint32_t copies = ready ? calibrate_held_work(device, queue, allocators[0], lists[0], src, dst, fence, &fence_value) : 0;
+	CHECK(!ready || copies != 0);
+	for (uint32_t frames = 1; copies && frames <= 2; ++frames) {
+		crgpu_swap_chain_desc desc = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+		uint32_t least = 0, most = 0;
+		CHECK(crgpu_surface_get_image_count_range(device, surface, &least, &most) == CR_SUCCESS);
+		// Room for a frame shown, one in flight and one acquired, where the
+		// surface takes it.
+		desc.buffer_count           = least < 3 && most >= 3 ? 3 : least;
+		desc.max_frames_in_flight   = frames;
+		crgpu_swap_chain swap_chain = NULL;
+		CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_SUCCESS);
+		if (!swap_chain)
+			break;
+		uint32_t index = crgpu_swap_chain_acquire_next_image(swap_chain);
+		CHECK(index != CR_UINT32_MAX);
+		const uint64_t held = ++fence_value;
+		if (index != CR_UINT32_MAX)
+			overlap_frame(queue, swap_chain, allocators[0], lists[0], index, src, dst, copies, fence, held);
+		const bool running   = crgpu_fence_get_value(fence) < held;
+		const uint64_t begun = crperf_get_monotonic_time_ns();
+		index                = crgpu_swap_chain_acquire_next_image(swap_chain);
+		const uint64_t took_ms = (crperf_get_monotonic_time_ns() - begun) / 1000000u;
+		const bool done_after  = crgpu_fence_get_value(fence) >= held;
+		CHECK(index != CR_UINT32_MAX);
+		const char *seen = NULL;
+		if (frames == 1) {
+			// The frame one present back: done, however long present took.
+			if (!done_after)
+				fprintf(stderr, "crgpu_objects_test: %s: with 1 frame in flight, acquire returned before the frame before it was done\n", what);
+			CHECK(done_after);
+			seen = running ? "waited for the frame before" : "found the frame before done (present had waited for it)";
+		} else if (running) {
+			// Two back: the frame just presented may still run.
+			if (done_after)
+				fprintf(stderr, "crgpu_objects_test: %s: with 2 frames in flight, acquire waited %llu ms for the frame before\n", what,
+				    (unsigned long long)took_ms);
+			CHECK(!done_after);
+			seen = "returned while the frame before still ran";
+		} else {
+			seen = "found the frame before done (present had waited for it): the overlap can't be seen here";
+		}
+		if (index != CR_UINT32_MAX)
+			overlap_frame(queue, swap_chain, allocators[1], lists[1], index, NULL, NULL, 0, NULL, 0);
+		crgpu_command_queue_wait_idle(queue);
+		crgpu_swap_chain_destroy(swap_chain);
+		printf("crgpu_objects_test: %s: with %u frame%s in flight, the acquire after a frame of about %u ms on the GPU took %llu ms and %s (card S95)\n",
+		    what, (unsigned)frames, frames == 1 ? "" : "s", OVERLAP_HOLD_MS, (unsigned long long)took_ms, seen);
+	}
+	for (int i = 0; i < 2; ++i) {
+		crgpu_command_list_destroy(lists[i]);
+		crgpu_command_allocator_destroy(allocators[i]);
+	}
+	crgpu_buffer_destroy(dst);
+	crgpu_buffer_destroy(src);
+	crgpu_fence_destroy(fence);
+}
+
+// Every check of a real surface: its pairs, its present modes, its image
+// counts, an _SRGB back buffer, frames, and frames in flight.
+static void check_real_surface(crgpu_device device, crgpu_surface surface, const char *what) {
+	check_surface_formats(device, surface, what);
+	check_present_modes(device, surface, what);
+	check_image_counts(device, surface, what);
+	check_srgb_back_buffer(device, surface, what);
+	present_frames(device, surface, what);
+	check_frames_overlap(device, surface, what);
+}
+
+#if CRGPU_COMPILE_VULKAN_API && (defined(_WIN32) || defined(CRGPU_PLATFORM_XLIB))
+// The window resized under a swap chain until a present returns
+// CR_RESULT_GPU_SWAP_CHAIN_OUT_OF_DATE (card S11 d), where the platform
+// gives one on Vulkan ([resize] makes the window 200 x 150). The swap chain
+// is then made again at the new size and presents. [required]: Win32 gives
+// one; Mesa's X11 WSI on the Fedora desktop (XWayland) reports the resize
+// as VK_SUBOPTIMAL_KHR, a success, so there every present succeeds instead.
+static void resize_until_out_of_date(crgpu_device device, crgpu_surface surface, void (*resize)(void *), void *window, const char *what,
+    bool required) {
+	crgpu_swap_chain_desc desc = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+	crgpu_swap_chain swap_chain = NULL;
+	CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type            = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type                 = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator allocator = NULL;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+	crgpu_command_list cmd = NULL;
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &cmd) == CR_SUCCESS);
+	const crgpu_present_desc present = {.base = {CR_STRUCT_TYPE_GPU_PRESENT_DESC, NULL}};
+	bool out_of_date                 = false;
+	int after                        = 0;
+	for (int frame = 0; swap_chain && cmd && frame < 16 && after < 2; ++frame) {
+		if (frame == 2)
+			resize(window);
+		const uint32_t index  = crgpu_swap_chain_acquire_next_image(swap_chain);
+		crgpu_image_view view = index == CR_UINT32_MAX ? NULL : crgpu_swap_chain_get_image_view(swap_chain, index);
+		CR_RESULT shown       = CR_RESULT_GPU_SWAP_CHAIN_OUT_OF_DATE;
+
+		if (view) {
+			crgpu_swap_chain_desc created;
+			memset(&created, 0, sizeof(created));
+			CHECK(crgpu_swap_chain_get_desc(swap_chain, &created) == CR_SUCCESS);
+			CHECK(crgpu_command_allocator_reset(allocator) == CR_SUCCESS);
+			crgpu_command_list_begin(cmd);
+			crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+			crgpu_rendering_begin_desc pass;
+			memset(&pass, 0, sizeof(pass));
+			pass.base.type                       = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+			pass.color_attachments[0].image_view = view;
+			pass.color_attachments[0].load_op    = CRGPU_LOAD_OP_CLEAR;
+			pass.color_attachments[0].store_op   = CRGPU_STORE_OP_STORE;
+			pass.color_attachment_count          = 1;
+			pass.width                           = created.width;
+			pass.height                          = created.height;
+			crgpu_command_list_begin_rendering(cmd, &pass);
+			crgpu_command_list_end_rendering(cmd);
+			crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_PRESENT_SRC);
+			crgpu_command_list_end(cmd);
+			CHECK(crgpu_command_queue_submit_lists_synced(desc.queue, &cmd, 1, swap_chain) == CR_SUCCESS);
+			shown = crgpu_swap_chain_present(swap_chain, &present);
+
+			CHECK(shown == CR_SUCCESS || shown == CR_RESULT_GPU_SWAP_CHAIN_OUT_OF_DATE);
+			out_of_date = out_of_date || shown == CR_RESULT_GPU_SWAP_CHAIN_OUT_OF_DATE;
+			after += out_of_date && shown == CR_SUCCESS;
+		}
+		if (shown == CR_RESULT_GPU_SWAP_CHAIN_OUT_OF_DATE) {
+			crgpu_command_queue_wait_idle(desc.queue);
+			crgpu_swap_chain_destroy(swap_chain);
+			swap_chain   = NULL;
+			desc.width  = 200;
+			desc.height = 150;
+			CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_SUCCESS);
+		}
+	}
+	if (required || out_of_date) {
+		CHECK(out_of_date);
+		CHECK(after == 2);
+		printf("crgpu_objects_test: %s resized: a present returned OUT_OF_DATE, and a swap chain made again presented (card S11 d)\n", what);
+	} else {
+		printf("crgpu_objects_test: %s resized: every present succeeded, no OUT_OF_DATE given here (card S11 d)\n", what);
+	}
+	crgpu_command_queue_wait_idle(desc.queue);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+	crgpu_swap_chain_destroy(swap_chain);
+}
+#endif
+
+#if CRGPU_COMPILE_METAL_API
+// The layer's colorspace as each pair the surface reports sets it (card
+// S11 c): sRGB untagged no longer; the HDR pairs with EDR, where the
+// screen has it.
+static void check_metal_color_spaces(crgpu_device device, crgpu_surface surface, void *layer) {
+	CRGPU_SURFACE_FORMAT pairs[16];
+	uint32_t count = 0;
+	CHECK(crgpu_surface_get_formats(device, surface, 16, pairs, &count) == CR_SUCCESS);
+	for (uint32_t i = 0; i < count && i < 16; ++i) {
+		crgpu_swap_chain_desc desc  = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+		desc.format                 = pairs[i].format;
+		desc.color_space            = pairs[i].color_space;
+		crgpu_swap_chain swap_chain = NULL;
+		CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_SUCCESS);
+		const char *name = crgpu_test_metal_layer_colorspace(layer);
+		switch (pairs[i].color_space) {
+		case CRGPU_COLOR_SPACE_SRGB_NONLINEAR:
+			CHECK(strcmp(name, "sRGB") == 0);
+			CHECK(!crgpu_test_metal_layer_wants_edr(layer));
+			break;
+		case CRGPU_COLOR_SPACE_EXTENDED_SRGB_LINEAR:
+			CHECK(strcmp(name, "extendedLinearSRGB") == 0);
+			CHECK(crgpu_test_metal_layer_wants_edr(layer));
+			break;
+		case CRGPU_COLOR_SPACE_HDR10_ST2084:
+			CHECK(strcmp(name, "PQ") == 0);
+			CHECK(crgpu_test_metal_layer_wants_edr(layer));
+			break;
+		default:
+			CHECK(false);
+		}
+		crgpu_swap_chain_destroy(swap_chain);
+	}
+}
+#endif
+
+#if defined(_WIN32) && CRGPU_COMPILE_VULKAN_API
+static void resize_hidden_window(void *window) {
+	SetWindowPos((HWND)window, NULL, 0, 0, 200, 150, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+#endif
+
+#if defined(CRGPU_PLATFORM_XLIB)
+typedef struct x11_window {
+	Display *display;
+	Window window;
+} x11_window;
+
+static void resize_x11_window(void *window) {
+	x11_window *w = (x11_window *)window;
+	XResizeWindow(w->display, w->window, 200, 150);
+	XSync(w->display, False);
+}
+#endif
+
+#if defined(CRGPU_PLATFORM_WAYLAND)
+typedef struct wl_globals {
+	struct wl_compositor *compositor;
+} wl_globals;
+
+static void wl_global_added(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version) {
+	(void)version;
+	wl_globals *globals = (wl_globals *)data;
+	if (!globals->compositor && strcmp(interface, wl_compositor_interface.name) == 0)
+		globals->compositor = (struct wl_compositor *)wl_registry_bind(registry, name, &wl_compositor_interface, 1);
+}
+
+static void wl_global_removed(void *data, struct wl_registry *registry, uint32_t name) {
+	(void)data;
+	(void)registry;
+	(void)name;
+}
+
+static const struct wl_registry_listener wl_registry_watch = {wl_global_added, wl_global_removed};
+#endif
 
 // A swap chain's frames on a real surface, where this test can make one
 // without showing anything; and crgpu_surface_create_from_callback().
@@ -10967,7 +13601,10 @@ static void test_swap_chain_frames(crgpu_instance instance, crgpu_device device)
 	crgpu_surface surface = NULL;
 	CHECK(crgpu_surface_create(instance, window, NULL, &surface) == CR_SUCCESS);
 	if (surface) {
-		present_frames(device, surface, "a hidden window");
+		check_real_surface(device, surface, "a hidden window");
+#if CRGPU_COMPILE_VULKAN_API
+		resize_until_out_of_date(device, surface, resize_hidden_window, window, "a hidden window", true);
+#endif
 		crgpu_surface_destroy(surface);
 	}
 #if CRGPU_COMPILE_VULKAN_API
@@ -10986,10 +13623,59 @@ static void test_swap_chain_frames(crgpu_instance instance, crgpu_device device)
 	crgpu_surface surface = NULL;
 	CHECK(crgpu_surface_create(instance, layer, NULL, &surface) == CR_SUCCESS);
 	if (surface) {
-		present_frames(device, surface, "a CAMetalLayer");
+		check_real_surface(device, surface, "a CAMetalLayer");
+		check_metal_color_spaces(device, surface, layer);
 		crgpu_surface_destroy(surface);
 	}
 	crgpu_test_metal_layer_destroy(layer);
+#elif defined(CRGPU_PLATFORM_XLIB)
+	// An X11 window never mapped is never shown, and is a surface Vulkan
+	// presents to: the hidden window's counterpart, where a display is.
+	Display *display = XOpenDisplay(NULL);
+	if (!display) {
+		printf("crgpu_objects_test: no X display here, no swap chain frames\n");
+		return;
+	}
+	Window window = XCreateSimpleWindow(display, DefaultRootWindow(display), 0, 0, 64, 64, 0, 0, 0);
+	XFlush(display);
+	crgpu_surface surface = NULL;
+	CHECK(crgpu_surface_create(instance, (void *)(uintptr_t)window, display, &surface) == CR_SUCCESS);
+	if (surface) {
+		check_real_surface(device, surface, "an X11 window never mapped");
+		x11_window w = {display, window};
+		resize_until_out_of_date(device, surface, resize_x11_window, &w, "an X11 window never mapped", false);
+		crgpu_surface_destroy(surface);
+	}
+	XDestroyWindow(display, window);
+	XCloseDisplay(display);
+#elif defined(CRGPU_PLATFORM_WAYLAND)
+	// A wl_surface with no role is never shown, and is a surface Vulkan
+	// presents to: the hidden window's counterpart, where a display is.
+	wl_globals globals;
+	memset(&globals, 0, sizeof(globals));
+	struct wl_display *display = wl_display_connect(NULL);
+	if (!display) {
+		printf("crgpu_objects_test: no Wayland display here, no swap chain frames\n");
+		return;
+	}
+	struct wl_registry *registry = wl_display_get_registry(display);
+	wl_registry_add_listener(registry, &wl_registry_watch, &globals);
+	wl_display_roundtrip(display);
+	struct wl_surface *window = globals.compositor ? wl_compositor_create_surface(globals.compositor) : NULL;
+	CHECK(window != NULL);
+	if (window) {
+		crgpu_surface surface = NULL;
+		CHECK(crgpu_surface_create(instance, window, display, &surface) == CR_SUCCESS);
+		if (surface) {
+			check_real_surface(device, surface, "a Wayland surface with no role");
+			crgpu_surface_destroy(surface);
+		}
+		wl_surface_destroy(window);
+	}
+	if (globals.compositor)
+		wl_compositor_destroy(globals.compositor);
+	wl_registry_destroy(registry);
+	wl_display_disconnect(display);
 #else
 	(void)device;
 	printf("crgpu_objects_test: no surface without a display here, no swap chain frames\n");
@@ -11018,6 +13704,10 @@ int main(int argc, char **argv) {
 	uint32_t adapter_index = 0;
 	bool provoke             = false;
 	bool provoke_samples     = false;
+	uint32_t provoke_unset   = 0; // VS_NO_VIEWPORT or VS_NO_SCISSOR, 0 for neither
+	bool provoke_old_layout  = false;
+	bool provoke_unordered   = false;
+	bool provoke_no_clear    = false;
 	for (int i = 1; i < argc; ++i) {
 		if (strcmp(argv[i], "--adapter") == 0 && i + 1 < argc) {
 			adapter_index = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -11027,8 +13717,27 @@ int main(int argc, char **argv) {
 		} else if (strcmp(argv[i], "--provoke-sample-count-mismatch") == 0) {
 			// For tests/run_validated.sh alone: see the function.
 			provoke_samples = true;
+		} else if (strcmp(argv[i], "--provoke-viewport-unset") == 0) {
+			// For tests/run_validated.sh alone: see the function.
+			provoke_unset = VS_NO_VIEWPORT;
+		} else if (strcmp(argv[i], "--provoke-scissor-unset") == 0) {
+			// For tests/run_validated.sh alone: see the function.
+			provoke_unset = VS_NO_SCISSOR;
+		} else if (strcmp(argv[i], "--provoke-wrong-old-layout") == 0) {
+			// For tests/run_validated.sh alone: see the function.
+			provoke_old_layout = true;
+		} else if (strcmp(argv[i], "--provoke-unordered-copies") == 0) {
+			// For tests/run_validated.sh alone: see the function.
+			provoke_unordered = true;
+		} else if (strcmp(argv[i], "--provoke-clear-without-value") == 0) {
+			provoke_no_clear = true;
+		} else if (strcmp(argv[i], "--without-transfer-order") == 0) {
+			// By hand, under synchronization validation (card S109).
+			transfer_unordered = true;
 		} else {
-			fprintf(stderr, "usage: crgpu_objects_test [--adapter N] [--provoke-depth-write-in-read-only-pass] [--provoke-sample-count-mismatch]\n");
+			fprintf(stderr, "usage: crgpu_objects_test [--adapter N] [--provoke-depth-write-in-read-only-pass] [--provoke-sample-count-mismatch]\n"
+			                "       [--provoke-viewport-unset] [--provoke-scissor-unset] [--provoke-wrong-old-layout]\n"
+			                "       [--provoke-unordered-copies] [--provoke-clear-without-value] [--without-transfer-order]\n");
 			return 2;
 		}
 	}
@@ -11086,6 +13795,26 @@ int main(int argc, char **argv) {
 		crgpu_instance_destroy(instance);
 		return code;
 	}
+	if (provoke_unset) {
+		const int code = provoke_viewport_scissor_unset(adapter, provoke_unset);
+		crgpu_instance_destroy(instance);
+		return code;
+	}
+	if (provoke_old_layout) {
+		const int code = provoke_wrong_old_layout(adapter);
+		crgpu_instance_destroy(instance);
+		return code;
+	}
+	if (provoke_unordered) {
+		const int code = provoke_unordered_copies(adapter);
+		crgpu_instance_destroy(instance);
+		return code;
+	}
+	if (provoke_no_clear) {
+		const int code = provoke_clear_without_value(adapter);
+		crgpu_instance_destroy(instance);
+		return code;
+	}
 	if (provoke) {
 		const int code = provoke_depth_write_in_read_only_pass(adapter);
 		crgpu_instance_destroy(instance);
@@ -11097,7 +13826,6 @@ int main(int argc, char **argv) {
 		test_shader_module_checks(device);
 		test_geometry_tessellation_refusals(device, properties.supported_features);
 		test_fence_signal(device);
-		test_semaphore(device);
 		test_buffer_and_view(device);
 		test_heap_desc(device);
 		test_image_size_limits(device, &properties);
@@ -11112,6 +13840,7 @@ int main(int argc, char **argv) {
 	}
 
 	test_quarantine(adapter, &tracker);
+	test_pipeline_barrier_out_of_memory(adapter, &tracker);
 	test_drawing(adapter, properties.supported_features);
 	test_block_formats(adapter, properties.supported_features, &properties);
 	test_dual_source(adapter, properties.supported_features);
@@ -11119,6 +13848,10 @@ int main(int argc, char **argv) {
 	test_format_capabilities(adapter, properties.supported_features);
 	test_copy_rows(adapter, properties.supported_features);
 	test_dispatch_indirect(adapter);
+	test_barrier_old_layout(adapter);
+	test_transfer_order(adapter);
+	test_clear_value(adapter, true);
+	test_fence_waits(adapter);
 #if CRGPU_COMPILE_METAL_API && _DEBUG
 	test_lost_device(adapter);
 #else

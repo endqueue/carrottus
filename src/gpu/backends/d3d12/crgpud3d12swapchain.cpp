@@ -28,6 +28,10 @@ static void crgpu_d3d12___release_swap_chain(crgpu_swap_chain_d3d12 *swap_chain)
 		}
 	}
 	CR_RETIRE_ARRAY(quarantine, &allocator, crgpu_image_view_d3d12, swap_chain->_back_buffer_image_views, count);
+	if (swap_chain->_latency_waitable)
+		CloseHandle(swap_chain->_latency_waitable);
+	if (swap_chain->_frame_event)
+		CloseHandle(swap_chain->_frame_event);
 	cr_string_free(&allocator, swap_chain->head.debug_name);
 	swap_chain->~crgpu_swap_chain_d3d12();
 	CR_RETIRE(quarantine, &allocator, crgpu_swap_chain_d3d12, swap_chain);
@@ -45,7 +49,140 @@ static uint32_t crgpu_d3d12___present_scalings(HWND hwnd) {
 	return scalings;
 }
 
+// Whether the output [hwnd] is mostly on reports an HDR colour space
+// (IDXGIOutput6::GetDesc1), among [device]'s adapter's outputs. An output
+// of another adapter (a hybrid laptop's) is not found: no HDR pairs then.
+static bool crgpu_d3d12___output_in_hdr(crgpu_device_d3d12 *device, HWND hwnd) {
+	const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+	Microsoft::WRL::ComPtr<IDXGIOutput> output;
+	for (UINT i = 0; SUCCEEDED(device->_adapter->_dxgi_adapter->EnumOutputs(i, &output)); ++i) {
+		Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+		DXGI_OUTPUT_DESC1 desc = {};
+		if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&desc)) && desc.Monitor == monitor)
+			return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+		output.Reset();
+	}
+	return false;
+}
+
+// The present modes a flip model swap chain takes (crgpu.h,
+// crgpu_surface_get_present_modes): FIFO and MAILBOX always, IMMEDIATE
+// where the factory reports tearing (DXGI_FEATURE_PRESENT_ALLOW_TEARING),
+// read at each call.
+static CRGPU_PRESENT_MODES crgpu_d3d12___present_modes(crgpu_device_d3d12 *device) {
+	CRGPU_PRESENT_MODES modes = CRGPU_PRESENT_MODES_FIFO | CRGPU_PRESENT_MODES_MAILBOX;
+	BOOL tearing              = FALSE;
+	if (SUCCEEDED(device->_adapter->_instance->_dxgi_factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing,
+	        sizeof(tearing))) &&
+	    tearing)
+		modes |= CRGPU_PRESENT_MODES_IMMEDIATE;
+	return modes;
+}
+
+// The flip model's back buffer counts (crgpu.h,
+// crgpu_surface_get_image_count_range).
+#define CRGPU_D3D12___MIN_BUFFERS 2u
+#define CRGPU_D3D12___MAX_BUFFERS DXGI_MAX_SWAP_CHAIN_BUFFERS
+
+// The most pairs crgpu_d3d12___surface_formats writes.
+#define CRGPU_D3D12___MAX_SURFACE_FORMATS 8
+
+// The pairs a flip model swap chain on [hwnd] takes (crgpu.h,
+// crgpu_surface_get_formats): six with SRGB_NONLINEAR, and the HDR two
+// where the window's output is in HDR. Writes [out] and returns the count.
+static uint32_t crgpu_d3d12___surface_formats(crgpu_device_d3d12 *device, HWND hwnd, CRGPU_SURFACE_FORMAT *out) {
+	static const CRGPU_FORMAT sdr[] = {
+	    CRGPU_FORMAT_B8G8R8A8_UNORM, CRGPU_FORMAT_B8G8R8A8_UNORM_SRGB, CRGPU_FORMAT_R8G8B8A8_UNORM,
+	    CRGPU_FORMAT_R8G8B8A8_UNORM_SRGB, CRGPU_FORMAT_R10G10B10A2_UNORM, CRGPU_FORMAT_R16G16B16A16_FLOAT,
+	};
+	uint32_t count = 0;
+	for (CRGPU_FORMAT format : sdr)
+		out[count++] = {format, CRGPU_COLOR_SPACE_SRGB_NONLINEAR};
+	if (crgpu_d3d12___output_in_hdr(device, hwnd)) {
+		out[count++] = {CRGPU_FORMAT_R16G16B16A16_FLOAT, CRGPU_COLOR_SPACE_EXTENDED_SRGB_LINEAR};
+		out[count++] = {CRGPU_FORMAT_R10G10B10A2_UNORM, CRGPU_COLOR_SPACE_HDR10_ST2084};
+	}
+	return count;
+}
+
+// The flip model refuses an _SRGB buffer format: an _SRGB swap chain's
+// buffers are made in the UNORM format, its views in the _SRGB one.
+static DXGI_FORMAT crgpu_d3d12___buffer_format(CRGPU_FORMAT format) {
+	switch (format) {
+	case CRGPU_FORMAT_B8G8R8A8_UNORM_SRGB:
+		return DXGI_FORMAT_B8G8R8A8_UNORM;
+	case CRGPU_FORMAT_R8G8B8A8_UNORM_SRGB:
+		return DXGI_FORMAT_R8G8B8A8_UNORM;
+	default:
+		return crgpu_d3d12_get_dxgi_format(format);
+	}
+}
+
+// The colour space's DXGI value; [space] has passed the desc's checks.
+static DXGI_COLOR_SPACE_TYPE crgpu_d3d12___color_space(CRGPU_COLOR_SPACE space) {
+	switch (space) {
+	case CRGPU_COLOR_SPACE_EXTENDED_SRGB_LINEAR:
+		return DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+	case CRGPU_COLOR_SPACE_HDR10_ST2084:
+		return DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+	case CRGPU_COLOR_SPACE_SRGB_NONLINEAR:
+	default:
+		return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+	}
+}
+
 extern "C" {
+
+CR_RESULT crgpu_surface_get_formats(
+    crgpu_device device,
+    crgpu_surface surface,
+    uint32_t capacity,
+    CRGPU_SURFACE_FORMAT *out_formats,
+    uint32_t *out_count) {
+	if (!device)
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_surface_get_formats", "device"))
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT sr = crgpu___internal_check_surface_formats(device->_features, surface, capacity, out_formats, out_count);
+	if (sr != CR_SUCCESS)
+		return sr;
+	CRGPU_SURFACE_FORMAT pairs[CRGPU_D3D12___MAX_SURFACE_FORMATS];
+	const uint32_t count = crgpu_d3d12___surface_formats(device, surface->_hwnd, pairs);
+	crgpu___internal_write_surface_formats(pairs, count, capacity, out_formats, out_count);
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu_surface_get_present_modes(
+    crgpu_device device,
+    crgpu_surface surface,
+    CRGPU_PRESENT_MODES *out_modes) {
+	if (!device)
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_surface_get_present_modes", "device"))
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT sr = crgpu___internal_check_surface_present_modes(device->_features, surface, out_modes);
+	if (sr != CR_SUCCESS)
+		return sr;
+	*out_modes = crgpu_d3d12___present_modes(device);
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu_surface_get_image_count_range(
+    crgpu_device device,
+    crgpu_surface surface,
+    uint32_t *out_min,
+    uint32_t *out_max) {
+	if (!device)
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_surface_get_image_count_range", "device"))
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT sr = crgpu___internal_check_surface_image_count_range(device->_features, surface, out_min, out_max);
+	if (sr != CR_SUCCESS)
+		return sr;
+	*out_min = CRGPU_D3D12___MIN_BUFFERS;
+	*out_max = CRGPU_D3D12___MAX_BUFFERS;
+	return CR_SUCCESS;
+}
 
 CR_RESULT crgpu_surface_get_present_scalings(
     crgpu_device device,
@@ -75,6 +212,20 @@ CR_RESULT crgpu_swap_chain_create(
 		return desc_sr;
 	if (!(crgpu_d3d12___present_scalings(desc->surface->_hwnd) & desc->present_scaling))
 		return CR_RESULT_GPU_PRESENT_SCALING_NOT_SUPPORTED;
+	{
+		CRGPU_SURFACE_FORMAT pairs[CRGPU_D3D12___MAX_SURFACE_FORMATS];
+		const uint32_t count = crgpu_d3d12___surface_formats(device, desc->surface->_hwnd, pairs);
+		if (!crgpu___internal_surface_formats_have(pairs, count, desc->format, desc->color_space))
+			return CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED;
+	}
+	if (!((crgpu_d3d12___present_modes(device) >> desc->present_mode) & 1u))
+		return CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED;
+	{
+		const CR_RESULT count_sr =
+		    crgpu___internal_check_swap_chain_image_count(desc->buffer_count, CRGPU_D3D12___MIN_BUFFERS, CRGPU_D3D12___MAX_BUFFERS);
+		if (count_sr != CR_SUCCESS)
+			return count_sr;
+	}
 
 	crgpu_swap_chain_d3d12 *pResult =
 	    CR_NEW(&device->head.allocator, crgpu_swap_chain_d3d12);
@@ -95,7 +246,7 @@ CR_RESULT crgpu_swap_chain_create(
 	DXGI_SWAP_CHAIN_DESC1 scDesc = {};
 	scDesc.Width                 = desc->width;
 	scDesc.Height                = desc->height;
-	scDesc.Format                = crgpu_d3d12_get_dxgi_format(desc->format);
+	scDesc.Format                = crgpu_d3d12___buffer_format(desc->format);
 	scDesc.Stereo                = FALSE;
 	scDesc.SampleDesc            = {1, 0};
 	scDesc.BufferUsage           = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -110,7 +261,13 @@ CR_RESULT crgpu_swap_chain_create(
 	scDesc.Scaling = desc->present_scaling == CRGPU_PRESENT_SCALING_ONE_TO_ONE ? DXGI_SCALING_NONE : DXGI_SCALING_STRETCH;
 	scDesc.SwapEffect            = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 	scDesc.AlphaMode             = DXGI_ALPHA_MODE_UNSPECIFIED;
-	scDesc.Flags                 = 0;
+	// Every swap chain's frame latency is the caller's (card S95): its
+	// waitable object is waited on in acquire. IMMEDIATE tears only on a
+	// swap chain made with ALLOW_TEARING.
+	pResult->_allow_tearing = desc->present_mode == CRGPU_PRESENT_MODE_IMMEDIATE;
+	scDesc.Flags            = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+	if (pResult->_allow_tearing)
+		scDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
 	bool isExclusiveFullscreen =
 	    (desc->fullscreen_mode == CRGPU_FULLSCREEN_MODE_FULLSCREEN);
@@ -133,6 +290,21 @@ CR_RESULT crgpu_swap_chain_create(
 		crgpu_d3d12___release_swap_chain(pResult);
 		return CR_RESULT_API_SPECIFIC_FAILURE;
 	}
+	// DXGI checks a colour space only on a swap chain: checked again here,
+	// and refused as the pair is (card S11 c).
+	{
+		const DXGI_COLOR_SPACE_TYPE space = crgpu_d3d12___color_space(desc->color_space);
+		UINT support                      = 0;
+		if (FAILED(pResult->_dxgi_swap_chain->CheckColorSpaceSupport(space, &support)) ||
+		    !(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+			crgpu_d3d12___release_swap_chain(pResult);
+			return CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED;
+		}
+		if (FAILED(pResult->_dxgi_swap_chain->SetColorSpace1(space))) {
+			crgpu_d3d12___release_swap_chain(pResult);
+			return CR_RESULT_API_SPECIFIC_FAILURE;
+		}
+	}
 
 	// The image holds a ComPtr, so each element is constructed in place; the
 	// image view is plain and zeroed memory is its initial state. Every
@@ -151,7 +323,6 @@ CR_RESULT crgpu_swap_chain_create(
 		new (&images[i]) crgpu_image_d3d12();
 		images[i].head.allocator      = pResult->head.allocator;
 		CR_BIRTH(&images[i]);
-		images[i]._subresource_states = eq::array<D3D12_RESOURCE_STATES>(&device->_eq_allocator);
 	}
 	pResult->_back_buffer_images = images;
 
@@ -166,6 +337,8 @@ CR_RESULT crgpu_swap_chain_create(
 		CR_BIRTH(&pResult->_back_buffer_image_views[i]);
 	}
 
+	// The views take the desc's format, _SRGB included, over the buffers'
+	// UNORM one.
 	DXGI_FORMAT fmt = crgpu_d3d12_get_dxgi_format(desc->format);
 
 	for (uint32_t i = 0; i < desc->buffer_count; ++i) {
@@ -192,13 +365,8 @@ CR_RESULT crgpu_swap_chain_create(
 		img._desc.type         = CRGPU_IMAGE_TYPE_2D;
 		img._desc.usage        = CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | desc->usage;
 		img._d3d_resource_desc = img._d3d_resource->GetDesc();
-		// Swap chain back buffers start life in PRESENT (== COMMON, 0x0), not
-		// the RENDER_TARGET state CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT would
-		// otherwise imply for a freshly crgpu_image_create'd resource --
-		// they're DXGI-provided, not created via CreateCommittedResource1, so
-		// crgpu_d3d12_get_initial_image_state's usage-based guess doesn't
-		// apply here.
-		img._current_state     = D3D12_RESOURCE_STATE_PRESENT;
+		// A back buffer is created in COMMON (D3D12's PRESENT), which
+		// present requires; nothing of its layout is kept (card S108).
 
 		crgpu_image_view_d3d12 &view = pResult->_back_buffer_image_views[i];
 		view._image                    = &img;
@@ -217,6 +385,23 @@ CR_RESULT crgpu_swap_chain_create(
 		return CR_RESULT_API_SPECIFIC_FAILURE;
 	}
 	pResult->_frame_fence_next_value = 0;
+	pResult->_current_frame          = 0;
+	for (uint32_t i = 0; i < CRGPU___MAX_FRAMES_IN_FLIGHT; ++i)
+		pResult->_slot_values[i] = 0;
+	pResult->_frame_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	if (!pResult->_frame_event) {
+		crgpu_d3d12___release_swap_chain(pResult);
+		return CR_RESULT_API_SPECIFIC_FAILURE;
+	}
+	if (FAILED(pResult->_dxgi_swap_chain->SetMaximumFrameLatency(desc->max_frames_in_flight))) {
+		crgpu_d3d12___release_swap_chain(pResult);
+		return CR_RESULT_API_SPECIFIC_FAILURE;
+	}
+	pResult->_latency_waitable = pResult->_dxgi_swap_chain->GetFrameLatencyWaitableObject();
+	if (!pResult->_latency_waitable) {
+		crgpu_d3d12___release_swap_chain(pResult);
+		return CR_RESULT_API_SPECIFIC_FAILURE;
+	}
 
 	CRGPU___LIVE_ADD(&device->_live, CRGPU___OBJECT_SWAP_CHAIN);
 	*out_swap_chain = pResult;
@@ -252,36 +437,65 @@ uint32_t crgpu_swap_chain_acquire_next_image(crgpu_swap_chain swap_chain) {
 	if (CR_STALE(swap_chain, "crgpu_swap_chain_acquire_next_image", "swap_chain"))
 		return CR_UINT32_MAX;
 
-	// The in-flight-fence half of crgpu_command_queue_submit_lists_synced's
-	// contract (see crgpu_swap_chain_d3d12 in crgpud3d12.hpp) -- block
-	// until the previously submitted frame's GPU work has completed before
-	// handing back a buffer index the caller is about to reuse a shared
-	// command allocator/list against.
-	uint64_t pending = swap_chain->_frame_fence_next_value;
+	// The frame latency DXGI keeps (SetMaximumFrameLatency), then the
+	// submission max_frames_in_flight presents back: the value of the slot
+	// this frame reuses (crgpu_swap_chain_d3d12, crgpud3d12.hpp; card S95).
+	if (WaitForSingleObjectEx(swap_chain->_latency_waitable, INFINITE, FALSE) != WAIT_OBJECT_0)
+		return CR_UINT32_MAX;
+	const uint64_t pending = swap_chain->_slot_values[swap_chain->_current_frame];
 	if (pending != 0 && swap_chain->_frame_fence->GetCompletedValue() < pending) {
-		HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-		if (event) {
-			if (SUCCEEDED(swap_chain->_frame_fence->SetEventOnCompletion(pending, event)))
-				WaitForSingleObject(event, INFINITE);
-			CloseHandle(event);
-		}
+		if (FAILED(swap_chain->_frame_fence->SetEventOnCompletion(pending, swap_chain->_frame_event)))
+			return CR_UINT32_MAX;
+		if (WaitForSingleObject(swap_chain->_frame_event, INFINITE) != WAIT_OBJECT_0)
+			return CR_UINT32_MAX;
 	}
 
 	return swap_chain->_dxgi_swap_chain->GetCurrentBackBufferIndex();
 }
 
-void crgpu_swap_chain_present(crgpu_swap_chain swap_chain) {
+CR_RESULT crgpu_swap_chain_present(crgpu_swap_chain swap_chain, const crgpu_present_desc *desc) {
 	if (!swap_chain)
-		return;
+		return CR_RESULT_GPU_INVALID_SWAP_CHAIN;
 	if (CR_STALE(swap_chain, "crgpu_swap_chain_present", "swap_chain"))
-		return;
-	UINT syncInterval =
-	    (swap_chain->_desc.present_mode == CRGPU_PRESENT_MODE_IMMEDIATE) ? 0
-	                                                                       : 1;
+		return CR_RESULT_GPU_INVALID_SWAP_CHAIN;
+	const CR_RESULT desc_sr = crgpu___internal_check_present_desc(desc);
+	if (desc_sr != CR_SUCCESS)
+		return desc_sr;
+	// The mode as created (card S95): FIFO Present(1, 0); MAILBOX
+	// Present(0, 0), which on a flip-model swap chain without ALLOW_TEARING
+	// replaces a frame not yet shown; IMMEDIATE Present(0, ALLOW_TEARING),
+	// which DXGI refuses in exclusive full screen, where Present(0, 0)
+	// tears by itself.
+	UINT syncInterval = 1;
+	UINT flags        = 0;
+	switch (swap_chain->_desc.present_mode) {
+	case CRGPU_PRESENT_MODE_MAILBOX:
+		syncInterval = 0;
+		break;
+	case CRGPU_PRESENT_MODE_IMMEDIATE: {
+		syncInterval    = 0;
+		BOOL fullscreen = FALSE;
+		if (SUCCEEDED(swap_chain->_dxgi_swap_chain->GetFullscreenState(&fullscreen, nullptr)) && !fullscreen)
+			flags = DXGI_PRESENT_ALLOW_TEARING;
+		break;
+	}
+	case CRGPU_PRESENT_MODE_FIFO:
+	default:
+		break;
+	}
 	// Present queues work on the swap chain's queue: a use of it (crgpu.h).
 	crgpu_d3d12___queue_enter(swap_chain->_desc.queue);
-	swap_chain->_dxgi_swap_chain->Present(syncInterval, 0);
+	const HRESULT hr = swap_chain->_dxgi_swap_chain->Present(syncInterval, flags);
 	crgpu_d3d12___queue_leave(swap_chain->_desc.queue);
+	// The frame slot advances whatever the result, as on Vulkan.
+	swap_chain->_current_frame = (swap_chain->_current_frame + 1) % swap_chain->_desc.max_frames_in_flight;
+	// Present's HRESULT, translated (card S11 d). DXGI_STATUS_OCCLUDED is a
+	// success code: the image was queued. DXGI has no out-of-date swap chain.
+	if (SUCCEEDED(hr))
+		return CR_SUCCESS;
+	if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+		return CR_RESULT_GPU_DEVICE_LOST;
+	return CR_RESULT_API_SPECIFIC_FAILURE;
 }
 
 crgpu_image_view crgpu_swap_chain_get_image_view(
@@ -295,11 +509,9 @@ crgpu_image_view crgpu_swap_chain_get_image_view(
 	return &swap_chain->_back_buffer_image_views[image_index];
 }
 
-// The three calls below are declared for every backend and not implemented
-// by this one (crgpu.h says so on each). They are defined, refusing as
-// their header says, so that a caller naming one links on D3D12 as on the
-// others. A D3D12 swap chain synchronizes through its own fence per present
-// (crgpu_swap_chain_d3d12), not through semaphores a caller passes on.
+// The call below is declared for every backend and not implemented by this
+// one (crgpu.h says so). It is defined, refusing as its header says, so
+// that a caller naming it links on D3D12 as on the others.
 
 crgpu_surface crgpu_surface_create_from_callback(
     crgpu_instance instance,
@@ -313,23 +525,6 @@ crgpu_surface crgpu_surface_create_from_callback(
 	return nullptr;
 }
 
-crgpu_semaphore crgpu_swap_chain_get_image_available_semaphore(crgpu_swap_chain swap_chain) {
-	// D3D12's swap chain has no semaphores: null for every swap chain.
-	if (!swap_chain)
-		return nullptr;
-	if (CR_STALE(swap_chain, "crgpu_swap_chain_get_image_available_semaphore", "swap_chain"))
-		return nullptr;
-	return nullptr;
-}
-
-crgpu_semaphore crgpu_swap_chain_get_render_finished_semaphore(crgpu_swap_chain swap_chain) {
-	// D3D12's swap chain has no semaphores: null for every swap chain.
-	if (!swap_chain)
-		return nullptr;
-	if (CR_STALE(swap_chain, "crgpu_swap_chain_get_render_finished_semaphore", "swap_chain"))
-		return nullptr;
-	return nullptr;
-}
 }
 
 #endif // CRGPU_COMPILE_D3D12_API

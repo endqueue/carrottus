@@ -64,6 +64,10 @@ one failing.
 | Copy row length (S52) | built 2026-11-18 | run 2026-11-29 (the 12-byte texel pitch fixed, `2d4f7e2`) | run on RADV 2026-12-02 (the packed 2x1 case skipped: RADV can't make the image) |
 | Indirect dispatch (A15, compute half) | built 2026-11-18 | run 2026-11-29, every adapter | run on RADV 2026-12-02, the compute-only queue family included |
 | Read-only depth, stencil, dynamic uniforms, multisampling (A11, A5, A3, A4, A13) | run 2026-12-04 (`cf8cf11`, five Metal fixes; Multisample and StencilOutline checked by eye) | run 2026-12-10 to 12 (`1b32b8d`); WARP removes its device at the first depth resolve | run on RADV 2026-11-30, 12-01; rerun through 2026-12-16 |
+| A pass's viewport and scissor, one rule (S110; text only) | not run: T1a to T1c owed to the Mac's pass (T2 compiled out) | not run (D3D12 owed at your call) | run on RADV and llvmpipe 2026-12-17, two provoked misuses included |
+| Image barriers from the caller's old layout (S108; D3D12's enhanced barriers, the tracking removed) | unchanged backend; T3 to T7 not run (the Mac's pass) | written 2026-12-17, not compiled: built, `OPTIONS12` read and T1 to T7 run at a Windows pass (at your call) | unchanged backend; T3 to T7 run on RADV and llvmpipe 2026-12-18, one provoked misuse included |
+| Equal transfer states order transfers (S109; COPY_DEST and TRANSFER_DST to themselves, D3D12's buffers on enhanced barriers) | Metal ends its blit encoder: written 2026-12-18, not compiled; T1 to T8 not run (the Mac's pass) | written 2026-12-18, not compiled: built and T1 to T8 run at a Windows pass (at your call) | Vulkan unchanged; T1 to T8 run on RADV and llvmpipe 2026-12-18, each seen failing first without its barrier, one provoked misuse included |
+| A clear value of format UNKNOWN names none (S118, card A100 c; text, D3D12 passes no optimized clear value) | unchanged backend (the value is unread); the clear value tests not run (the Mac's pass) | written 2026-12-18, not compiled: built, and `crgpu_clear_without_value`'s [820] / [821] read, at a Windows pass (at your call) | unchanged backend; the clear value tests run on RADV and llvmpipe 2026-12-18 (named in the main run, none named in `crgpu_clear_without_value`), silent |
 | Vertex and index binds by buffer, offset, size (A84, S97) | run 2026-12-04 (`cf8cf11`); Q4's offset alignment not confirmed, and a bind made before `crgpu_command_list_begin_rendering` is dropped (`crgpumetalcommand.m`, no render encoder yet) | run 2026-12-10 to 12 (`1b32b8d`) | run on RADV 2026-12-02, 03 (`e67fa3f`); ANV, NVK owed |
 
 `../prompts/crgpusamples_01_not_verified.md` lists Metal's unverified
@@ -83,10 +87,14 @@ since that run.
   binding, in the core API): not built. The draft,
   `crgpu_immutable_samplers_draft.h` (2026-12-01), awaits card S90
   (`../DECISIONS.md`).
-- The swap chain's image count (S13, decided 2026-11-12): not built; its
-  draft is part of card S95's `crgpu_swap_chain_frames_draft.h`.
-- `crgpu_semaphore` is still binary on Vulkan and a hidden counter on
-  D3D12 and Metal.
+- A swap chain's frames in flight, present mode and image count (cards
+  S95 and S13, 2026-12-18): the caller's on every backend, each queried
+  and taken exactly or refused. Vulkan built and run here; D3D12's
+  waitable object and tearing, and Metal's drawable count, displaySync and
+  in-flight wait, are written, not yet compiled.
+- One sync object since card S11 f (2026-12-18): a submission waits on
+  fence values; `crgpu_semaphore` is gone. Metal's waits, a command buffer
+  of their own ahead of the lists', are written, not yet run on the Mac.
 - Lazily allocated transient memory (A4): Metal's memoryless attachments
   run (2026-12-04); Vulkan's not run (RADV offers none).
 - Placed resources: D3D12 places every texture at 64 KiB alignment (4 KiB
@@ -112,8 +120,6 @@ since that run.
   whose `type` is not an image type (after every other check, and after
   `CR_RESULT_GPU_HEAP_MISMATCH` for a placed image); Vulkan and Metal
   don't check it.
-- Metal's `crgpu_swap_chain_create` rejects `buffer_count != 1` and
-  `CRGPU_PRESENT_MODE_MAILBOX`.
 - Geometry and tessellation (`CRGPU_EXT_GEOMETRY_SHADER`,
   `CRGPU_EXT_TESSELLATION`) are 0 on Metal.
 - A shader declaring a `Texture2D` handed a 2D view of a layer past the
@@ -194,10 +200,13 @@ since that run.
 each module's test, `cr_misuse_tests`, `cr_noalloc_tests`, the misuse
 cases of single cards, the fuzz targets' `_replay` tests, and the
 Carrottus Net parts that need no server (`crnet_test`'s `interfaces`,
-`tcp_addresses`, `udp` and `discovery`, and `crnet_discovery_*`). Four
+`tcp_addresses`, `udp` and `discovery`, and `crnet_discovery_*`). Nine
 GPU tests need a GPU and exit 77 (skipped) without one:
 `crgpu_device_test`, `crgpu_objects_test`,
-`crgpu_read_only_depth_misuse` and `crgpu_sample_count_misuse`;
+`crgpu_read_only_depth_misuse`, `crgpu_sample_count_misuse`,
+`crgpu_viewport_unset_misuse`, `crgpu_scissor_unset_misuse`,
+`crgpu_wrong_old_layout_misuse`, `crgpu_unordered_copies_misuse` and
+`crgpu_clear_without_value`;
 `crfiles_test` skips with no temporary directory, and Linux's
 `crnet_discovery_library_*` cases without `sudo -n`. `crnet_test` whole
 needs the local server (`tests/run_crnet_test.sh`; an opt-in `internet`

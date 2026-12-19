@@ -400,15 +400,6 @@ typedef struct crgpu_fence_t {
     crgpu_device_shared_vulkan *_shared;
 } crgpu_fence_vulkan;
 
-typedef struct crgpu_semaphore_t {
-    cr_object_head head;
-    VkSemaphore _semaphore_vk;
-    VkDevice _device_vk;
-    // The device's, for its live count. NULL for a swap chain's own
-    // semaphores, which the swap chain frees.
-    crgpu_device_shared_vulkan *_shared;
-} crgpu_semaphore_vulkan;
-
 typedef struct crgpu_swap_chain_t {
     cr_object_head head;
     VkSwapchainKHR _swapchain_vk;
@@ -429,8 +420,10 @@ typedef struct crgpu_swap_chain_t {
     // handle as parent), _max_frames_in_flight image-available semaphores
     // and in-flight fences, _render_finished_semaphores_count
     // render-finished semaphores.
-    crgpu_semaphore_vulkan *_image_available_semaphores; // One per frame-in-flight
-    crgpu_semaphore_vulkan *_render_finished_semaphores; // One per swap chain image
+    // Binary, internal to the swap chain: acquire and present need them,
+    // and no caller names them (card S11 f).
+    VkSemaphore *_image_available_semaphores; // One per frame-in-flight
+    VkSemaphore *_render_finished_semaphores; // One per swap chain image
     uint32_t _render_finished_semaphores_count;
     // One per frame-in-flight. Plain VkFences, internal to the swap chain:
     // signaled by a submission made with it, waited on and reset by acquire.

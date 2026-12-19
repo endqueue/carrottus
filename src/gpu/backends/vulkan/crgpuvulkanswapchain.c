@@ -29,26 +29,6 @@
 extern "C" {
 #endif
 
-// The surface's formats, made through the swap chain's allocator: *ppOutput
-// holds *pOutputCount of them in an array of *pOutputCapacity, the count it
-// is freed with. False if the array can't be made.
-bool crgpuvulkan___get_available_formats_internal(
-	crgpu_swap_chain_vulkan *pSwapChain,
-	VkSurfaceFormatKHR **ppOutput,
-	uint32_t *pOutputCount,
-	uint32_t *pOutputCapacity) {
-	uint32_t formatCount = 0;
-	vkGetPhysicalDeviceSurfaceFormatsKHR(pSwapChain->_device._physical_device_vk, pSwapChain->_surface_vk, &formatCount,
-	                                     NULL);
-	*ppOutput = CR_NEW_ARRAY(&pSwapChain->head.allocator, VkSurfaceFormatKHR, formatCount);
-	if (!*ppOutput) return false;
-	*pOutputCapacity = formatCount;
-	vkGetPhysicalDeviceSurfaceFormatsKHR(pSwapChain->_device._physical_device_vk, pSwapChain->_surface_vk, &formatCount,
-	                                     *ppOutput);
-	*pOutputCount = formatCount;
-	return true;
-}
-
 // [surface]'s present modes, made through [allocator]: *ppOutput holds
 // *pOutputCount of them in an array of *pOutputCapacity, the count it is
 // freed with. False if the array can't be made.
@@ -162,29 +142,179 @@ static CR_RESULT crgpuvulkan___surface_present_scalings_internal(
 	return CR_SUCCESS;
 }
 
-VkSurfaceFormatKHR crgpuvulkan___choose_surface_format_internal(
-	VkSurfaceFormatKHR *pAvailableFormats,
-	uint32_t availableFormatCount,
-	VkFormat requestedFormat) {
-	// The caller (pSwapChain->_desc.format) already decided which format it
-	// wants - e.g. so it matches the format a pipeline was created against
-	// (crgpu_graphics_pipeline_desc::color_attachment_formats). Picking a
-	// different one here on the caller's behalf is exactly the kind of
-	// silent Carrottus-side default this backend must not make; only fall
-	// back to SRGB (still colorSpace-matched) if the exact request isn't
-	// actually present on this surface.
-	for (uint32_t i = 0; i < availableFormatCount; i++)
-		if (pAvailableFormats[i].format == requestedFormat &&
-		    pAvailableFormats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-			return pAvailableFormats[i];
-	for (uint32_t i = 0; i < availableFormatCount; i++)
-		if (pAvailableFormats[i].format == VK_FORMAT_B8G8R8A8_SRGB &&
-		    pAvailableFormats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-			return pAvailableFormats[i];
-	return (VkSurfaceFormatKHR){0};
+// The CRGPU_FORMATs a surface may report as a back buffer format, each the
+// one CRGPU_FORMAT whose Vulkan format it is (a TYPELESS format shares its
+// Vulkan format with these and is never a back buffer). A surface format
+// outside it has no CRGPU_FORMAT and is left out (crgpu.h).
+static const CRGPU_FORMAT crgpuvulkan___back_buffer_formats[] = {
+	CRGPU_FORMAT_B8G8R8A8_UNORM,
+	CRGPU_FORMAT_B8G8R8A8_UNORM_SRGB,
+	CRGPU_FORMAT_R8G8B8A8_UNORM,
+	CRGPU_FORMAT_R8G8B8A8_UNORM_SRGB,
+	CRGPU_FORMAT_R10G10B10A2_UNORM,
+	CRGPU_FORMAT_R16G16B16A16_FLOAT,
+	CRGPU_FORMAT_R16G16B16A16_UNORM,
+	CRGPU_FORMAT_B5G6R5_UNORM,
+	CRGPU_FORMAT_B5G5R5A1_UNORM,
+	CRGPU_FORMAT_B4G4R4A4_UNORM,
+};
+
+static CRGPU_FORMAT crgpuvulkan___back_buffer_format_of(VkFormat format) {
+	for (size_t i = 0; i < sizeof(crgpuvulkan___back_buffer_formats) / sizeof(crgpuvulkan___back_buffer_formats[0]); i++)
+		if (convert_cr_to_vulkan_format(crgpuvulkan___back_buffer_formats[i]) == format)
+			return crgpuvulkan___back_buffer_formats[i];
+	return CRGPU_FORMAT_UNKNOWN;
 }
 
-VkPresentModeKHR crgpuvulkan___translate_present_mode_internal(
+// The colour space's Vulkan value; [space] has passed the desc's checks.
+static VkColorSpaceKHR crgpuvulkan___color_space_to_vk(CRGPU_COLOR_SPACE space) {
+	switch (space) {
+		case CRGPU_COLOR_SPACE_EXTENDED_SRGB_LINEAR: return VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+		case CRGPU_COLOR_SPACE_HDR10_ST2084: return VK_COLOR_SPACE_HDR10_ST2084_EXT;
+		case CRGPU_COLOR_SPACE_SRGB_NONLINEAR:
+		default: return VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+	}
+}
+
+// CRGPU_COLOR_SPACE_NONE for a Vulkan colour space Carrottus GPU doesn't name.
+static CRGPU_COLOR_SPACE crgpuvulkan___color_space_of(VkColorSpaceKHR space) {
+	switch (space) {
+		case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: return CRGPU_COLOR_SPACE_SRGB_NONLINEAR;
+		case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT: return CRGPU_COLOR_SPACE_EXTENDED_SRGB_LINEAR;
+		case VK_COLOR_SPACE_HDR10_ST2084_EXT: return CRGPU_COLOR_SPACE_HDR10_ST2084;
+		default: return CRGPU_COLOR_SPACE_NONE;
+	}
+}
+
+// crgpu_surface_get_formats' answer for [surface] on [device], made through
+// the device's allocator: *ppOutput holds *pOutputCount pairs in an array
+// of *pOutputCapacity, the count it is freed with. A pair whose format or
+// colour space has no Carrottus GPU name is left out.
+static CR_RESULT crgpuvulkan___surface_formats_internal(
+	const crgpu_device_vulkan *device,
+	VkSurfaceKHR surface,
+	CRGPU_SURFACE_FORMAT **ppOutput,
+	uint32_t *pOutputCount,
+	uint32_t *pOutputCapacity) {
+	*ppOutput = NULL;
+	*pOutputCount = 0;
+	*pOutputCapacity = 0;
+	uint32_t count = 0;
+	if (vkGetPhysicalDeviceSurfaceFormatsKHR(device->_physical_device_vk, surface, &count, NULL) != VK_SUCCESS)
+		return CR_RESULT_API_SPECIFIC_FAILURE;
+	const uint32_t capacity = count;
+	VkSurfaceFormatKHR *formats = CR_NEW_ARRAY(&device->head.allocator, VkSurfaceFormatKHR, capacity);
+	CRGPU_SURFACE_FORMAT *pairs = CR_NEW_ARRAY(&device->head.allocator, CRGPU_SURFACE_FORMAT, capacity);
+	if (!formats || !pairs) {
+		CR_DELETE_ARRAY(&device->head.allocator, VkSurfaceFormatKHR, formats, capacity);
+		CR_DELETE_ARRAY(&device->head.allocator, CRGPU_SURFACE_FORMAT, pairs, capacity);
+		return CR_RESULT_OUT_OF_MEMORY;
+	}
+	const VkResult r = vkGetPhysicalDeviceSurfaceFormatsKHR(device->_physical_device_vk, surface, &count, formats);
+	// VK_INCOMPLETE: the list grew between the two calls; what was read is
+	// the surface's, as far as it goes.
+	const bool read = r == VK_SUCCESS || r == VK_INCOMPLETE;
+	uint32_t kept = 0;
+	for (uint32_t i = 0; read && i < count && i < capacity; i++) {
+		const CRGPU_FORMAT format = crgpuvulkan___back_buffer_format_of(formats[i].format);
+		const CRGPU_COLOR_SPACE space = crgpuvulkan___color_space_of(formats[i].colorSpace);
+		if (format == CRGPU_FORMAT_UNKNOWN || space == CRGPU_COLOR_SPACE_NONE) continue;
+		if (crgpu___internal_surface_formats_have(pairs, kept, format, space)) continue;
+		pairs[kept].format = format;
+		pairs[kept].color_space = space;
+		kept++;
+	}
+	CR_DELETE_ARRAY(&device->head.allocator, VkSurfaceFormatKHR, formats, capacity);
+	if (!read) {
+		CR_DELETE_ARRAY(&device->head.allocator, CRGPU_SURFACE_FORMAT, pairs, capacity);
+		return CR_RESULT_API_SPECIFIC_FAILURE;
+	}
+	*ppOutput = pairs;
+	*pOutputCount = kept;
+	*pOutputCapacity = capacity;
+	return CR_SUCCESS;
+}
+
+// crgpu_surface_get_present_modes' answer for [surface] on [device]: the
+// CRGPU_PRESENT_MODES bits of the modes the surface lists among the three
+// Carrottus GPU names, FIFO always (the specification's).
+static CR_RESULT crgpuvulkan___surface_present_modes_internal(
+	const crgpu_device_vulkan *device,
+	VkSurfaceKHR surface,
+	CRGPU_PRESENT_MODES *pOutput) {
+	VkPresentModeKHR *pPresentModes = NULL;
+	uint32_t presentModeCount = 0;
+	uint32_t presentModeCapacity = 0;
+	if (!crgpuvulkan___get_available_present_modes_internal(&device->head.allocator, device->_physical_device_vk, surface,
+	                                                          &pPresentModes, &presentModeCount, &presentModeCapacity))
+		return CR_RESULT_OUT_OF_MEMORY;
+	CRGPU_PRESENT_MODES modes = CRGPU_PRESENT_MODES_FIFO;
+	for (uint32_t i = 0; i < presentModeCount; i++) {
+		if (pPresentModes[i] == VK_PRESENT_MODE_MAILBOX_KHR) modes |= CRGPU_PRESENT_MODES_MAILBOX;
+		if (pPresentModes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) modes |= CRGPU_PRESENT_MODES_IMMEDIATE;
+	}
+	CR_DELETE_ARRAY(&device->head.allocator, VkPresentModeKHR, pPresentModes, presentModeCapacity);
+	*pOutput = modes;
+	return CR_SUCCESS;
+}
+
+// [range]'s counts narrowed to those [capabilities] take as well: the
+// larger minimum, the smaller maximum (0, no limit, as CR_UINT32_MAX).
+static void crgpuvulkan___narrow_image_counts_internal(const VkSurfaceCapabilitiesKHR *capabilities, uint32_t *pMin, uint32_t *pMax) {
+	const uint32_t most = capabilities->maxImageCount == 0 ? CR_UINT32_MAX : capabilities->maxImageCount;
+	if (capabilities->minImageCount > *pMin) *pMin = capabilities->minImageCount;
+	if (most < *pMax) *pMax = most;
+}
+
+// crgpu_surface_get_image_count_range's answer for [surface] on [device]:
+// the surface's minImageCount and maxImageCount, 0 (no limit) as
+// CR_UINT32_MAX. Where the device has swapchain_maintenance1 (its adapter
+// then has VK_KHR_surface_maintenance1's query), a surface may ask more of
+// one present mode than the plain query says (Mesa's X11 WSI: 4 images for
+// MAILBOX, 3 for FIFO), so the range is narrowed to what every present
+// mode Carrottus GPU reports takes, as crgpu.h promises a count in it is
+// taken with any of them.
+static CR_RESULT crgpuvulkan___surface_image_count_range_internal(
+	const crgpu_device_vulkan *device,
+	VkSurfaceKHR surface,
+	uint32_t *pOutputMin,
+	uint32_t *pOutputMax) {
+	VkSurfaceCapabilitiesKHR capabilities;
+	if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device->_physical_device_vk, surface, &capabilities) != VK_SUCCESS)
+		return CR_RESULT_API_SPECIFIC_FAILURE;
+	uint32_t least = 0, most = CR_UINT32_MAX;
+	crgpuvulkan___narrow_image_counts_internal(&capabilities, &least, &most);
+	if (device->_swapchain_maintenance1) {
+		CRGPU_PRESENT_MODES modes = 0;
+		const CR_RESULT sr = crgpuvulkan___surface_present_modes_internal(device, surface, &modes);
+		if (sr != CR_SUCCESS) return sr;
+		static const VkPresentModeKHR named[3] = {VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
+		static const CRGPU_PRESENT_MODES bits[3] = {CRGPU_PRESENT_MODES_FIFO, CRGPU_PRESENT_MODES_MAILBOX, CRGPU_PRESENT_MODES_IMMEDIATE};
+		for (uint32_t i = 0; i < 3; i++) {
+			if (!(modes & bits[i])) continue;
+			VkSurfacePresentModeKHR mode = {0};
+			mode.sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR;
+			mode.presentMode = named[i];
+			VkPhysicalDeviceSurfaceInfo2KHR info = {0};
+			info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+			info.pNext = &mode;
+			info.surface = surface;
+			VkSurfaceCapabilities2KHR perMode = {0};
+			perMode.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+			if (device->_adapter->_vkGetPhysicalDeviceSurfaceCapabilities2KHR(device->_physical_device_vk, &info, &perMode) != VK_SUCCESS)
+				return CR_RESULT_API_SPECIFIC_FAILURE;
+			crgpuvulkan___narrow_image_counts_internal(&perMode.surfaceCapabilities, &least, &most);
+		}
+	}
+	*pOutputMin = least;
+	*pOutputMax = most;
+	return CR_SUCCESS;
+}
+
+// The mode's Vulkan value, taken exactly (card S95): [mode] has passed the
+// desc's checks, and crgpu_swap_chain_create has refused one the surface
+// doesn't list.
+static VkPresentModeKHR crgpuvulkan___translate_present_mode_internal(
 	CRGPU_PRESENT_MODE mode) {
 	switch (mode) {
 		case CRGPU_PRESENT_MODE_IMMEDIATE: return VK_PRESENT_MODE_IMMEDIATE_KHR;
@@ -192,17 +322,6 @@ VkPresentModeKHR crgpuvulkan___translate_present_mode_internal(
 		case CRGPU_PRESENT_MODE_FIFO:
 		default: return VK_PRESENT_MODE_FIFO_KHR;
 	}
-}
-
-VkPresentModeKHR crgpuvulkan___choose_present_mode_internal(
-	VkPresentModeKHR *pAvailablePresentModes,
-	uint32_t availablePresentModeCount,
-	CRGPU_PRESENT_MODE requested) {
-	VkPresentModeKHR wanted = crgpuvulkan___translate_present_mode_internal(requested);
-	for (uint32_t i = 0; i < availablePresentModeCount; i++)
-		if (pAvailablePresentModes[i] == wanted)
-			return wanted;
-	return VK_PRESENT_MODE_FIFO_KHR; // FIFO is guaranteed to be available by the Vulkan spec (Standard V-Sync)
 }
 
 VkExtent2D crgpuvulkan___choose_extent_internal(
@@ -249,24 +368,13 @@ CR_RESULT crgpuvulkan___create_swapchain_internal(
 		result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, pSwapChain->_surface_vk, &capabilities);
 		if (result != VK_SUCCESS) return CR_RESULT_API_SPECIFIC_FAILURE;
 
-		VkSurfaceFormatKHR *pSurfaceFormats = NULL;
-		uint32_t surfaceFormatCount = 0;
-		uint32_t surfaceFormatCapacity = 0;
-		if (!crgpuvulkan___get_available_formats_internal(pSwapChain, &pSurfaceFormats, &surfaceFormatCount, &surfaceFormatCapacity))
-			return CR_RESULT_OUT_OF_MEMORY;
-		surfaceFormat = crgpuvulkan___choose_surface_format_internal(
-			pSurfaceFormats, surfaceFormatCount,
-			convert_cr_to_vulkan_format(pSwapChain->_desc.format));
-		CR_DELETE_ARRAY(allocator, VkSurfaceFormatKHR, pSurfaceFormats, surfaceFormatCapacity);
+		// The pair as the desc names it, which crgpu_swap_chain_create has
+		// checked against the surface's (card S11 c): taken exactly, never
+		// replaced by another format.
+		surfaceFormat.format = convert_cr_to_vulkan_format(pSwapChain->_desc.format);
+		surfaceFormat.colorSpace = crgpuvulkan___color_space_to_vk(pSwapChain->_desc.color_space);
 
-		VkPresentModeKHR *pPresentModes = NULL;
-		uint32_t presentModeCount = 0;
-		uint32_t presentModeCapacity = 0;
-		if (!crgpuvulkan___get_available_present_modes_internal(allocator, physicalDevice, pSwapChain->_surface_vk,
-		                                                          &pPresentModes, &presentModeCount, &presentModeCapacity))
-			return CR_RESULT_OUT_OF_MEMORY;
-		presentMode = crgpuvulkan___choose_present_mode_internal(pPresentModes, presentModeCount, pSwapChain->_desc.present_mode);
-		CR_DELETE_ARRAY(allocator, VkPresentModeKHR, pPresentModes, presentModeCapacity);
+		presentMode = crgpuvulkan___translate_present_mode_internal(pSwapChain->_desc.present_mode);
 
 		// The extents the swap chain's size is chosen within: the surface's,
 		// unless a scaling below says otherwise.
@@ -321,10 +429,10 @@ CR_RESULT crgpuvulkan___create_swapchain_internal(
 		pSwapChain->_format_vk = surfaceFormat.format;
 	}
 
-	// Determine image count
-	uint32_t imageCount = capabilities.minImageCount + 1;
-	if (capabilities.maxImageCount > 0 && imageCount > capabilities.maxImageCount)
-		imageCount = capabilities.maxImageCount;
+	// The image count as the desc asks it, which crgpu_swap_chain_create has
+	// checked against the surface's range (card S95 c). The driver may make
+	// more; the count made is read back below.
+	uint32_t imageCount = pSwapChain->_desc.buffer_count;
 
 	// Pick the best supported composite alpha mode — prefer OPAQUE (the
 	// window isn't meant to be blended with what's behind it), falling back
@@ -407,29 +515,23 @@ CR_RESULT crgpuvulkan___create_swapchain_internal(
 	return CR_SUCCESS;
 }
 
-// CR_SUCCESS, or CR_RESULT_OUT_OF_MEMORY with nothing of its own left made.
+// CR_SUCCESS; CR_RESULT_OUT_OF_MEMORY with nothing of its own left made; or
+// CR_RESULT_API_SPECIFIC_FAILURE with what it made in [pSwapChain] (the rest
+// VK_NULL_HANDLE), for crgpuvulkan___release_swap_chain_internal.
 CR_RESULT crgpuvulkan___fences_semaphores_swapchain_creation_internal(
 	crgpu_swap_chain_vulkan *pSwapChain) {
-	// This is the CPU-GPU pipelining depth, not the swapchain image count —
-	// deliberately independent of desc.buffer_count. The caller records into
-	// a single shared command buffer/allocator per frame (not one per frame
-	// in flight), so _in_flight_fences_vk[_current_frame] only actually
-	// tracks that command buffer's previous submission if there is exactly
-	// one slot: with buffer_count (e.g. 2) slots instead, alternate frames
-	// wait on a fence that was never signaled by a real submission (still in
-	// its initial signaled state), so the wait is a no-op and the shared
-	// command buffer gets reset/re-recorded while the GPU may still be
-	// executing it from the previous frame — see app_render (main.cpp),
-	// which resets app.cmd_allocator/app.cmd_list right after acquire.
-	uint32_t max_frames = 1;
+	// The frames in flight, the caller's (card S95): that many acquire
+	// semaphores and fences, the fence of the slot reused waited on in
+	// acquire. Independent of the image count.
+	const uint32_t max_frames = pSwapChain->_desc.max_frames_in_flight;
 	pSwapChain->_current_frame = 0;
 
 	// render_finished_semaphores is sized/indexed by swapchain IMAGE index
 	// (_current_image_index), not by _current_frame — it's waited on by
 	// vkQueuePresentKHR, and the presentation engine can hold a semaphore in
 	// use past the point where our fence signals GPU completion. With only
-	// max_frames_in_flight (1) of them shared across desc.buffer_count (e.g.
-	// 2) images, present("image 0", sem) followed by acquire+submit+present
+	// max_frames_in_flight of them shared across more images,
+	// present("image 0", sem) followed by acquire+submit+present
 	// for image 1 re-signals that same semaphore while the engine may still
 	// be consuming it for image 0 (VUID-vkQueueSubmit-pSignalSemaphores-00067).
 	uint32_t image_count = pSwapChain->_swapchain_images_count > 0 ? pSwapChain->_swapchain_images_count : max_frames;
@@ -437,12 +539,12 @@ CR_RESULT crgpuvulkan___fences_semaphores_swapchain_creation_internal(
 	// All three arrays or none; the counts are set once all three exist, and
 	// are what they are freed with.
 	const CR_ALLOCATOR *allocator = &pSwapChain->head.allocator;
-	crgpu_semaphore_vulkan *image_available = CR_NEW_ARRAY_ZEROED(allocator, crgpu_semaphore_vulkan, max_frames);
-	crgpu_semaphore_vulkan *render_finished = CR_NEW_ARRAY_ZEROED(allocator, crgpu_semaphore_vulkan, image_count);
-	VkFence *in_flight                        = CR_NEW_ARRAY_ZEROED(allocator, VkFence, max_frames);
+	VkSemaphore *image_available = CR_NEW_ARRAY_ZEROED(allocator, VkSemaphore, max_frames);
+	VkSemaphore *render_finished = CR_NEW_ARRAY_ZEROED(allocator, VkSemaphore, image_count);
+	VkFence *in_flight           = CR_NEW_ARRAY_ZEROED(allocator, VkFence, max_frames);
 	if (!image_available || !render_finished || !in_flight) {
-		CR_DELETE_ARRAY(allocator, crgpu_semaphore_vulkan, image_available, max_frames);
-		CR_DELETE_ARRAY(allocator, crgpu_semaphore_vulkan, render_finished, image_count);
+		CR_DELETE_ARRAY(allocator, VkSemaphore, image_available, max_frames);
+		CR_DELETE_ARRAY(allocator, VkSemaphore, render_finished, image_count);
 		CR_DELETE_ARRAY(allocator, VkFence, in_flight, max_frames);
 		return CR_RESULT_OUT_OF_MEMORY;
 	}
@@ -461,23 +563,19 @@ CR_RESULT crgpuvulkan___fences_semaphores_swapchain_creation_internal(
 	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
 	fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT; // <-- CRITICAL: first frame must not block
 
-	// The semaphores are handles the caller can name (the swap chain's
-	// semaphore getters), so each has the swap chain's allocator.
+	// The swap chain's own binary semaphores, which acquire and present need:
+	// internal to it, never handed to the caller (card S11 f).
+	VkResult made = VK_SUCCESS;
 	for (uint32_t i = 0; i < max_frames; i++) {
-		pSwapChain->_image_available_semaphores[i].head.allocator = pSwapChain->head.allocator;
-		CR_BIRTH(&pSwapChain->_image_available_semaphores[i]);
-		pSwapChain->_image_available_semaphores[i]._device_vk = vk_device;
-		vkCreateSemaphore(vk_device, &semInfo, NULL, &pSwapChain->_image_available_semaphores[i]._semaphore_vk);
-		vkCreateFence(vk_device, &fenceInfo, NULL, &pSwapChain->_in_flight_fences_vk[i]);
+		if (made == VK_SUCCESS)
+			made = vkCreateSemaphore(vk_device, &semInfo, NULL, &pSwapChain->_image_available_semaphores[i]);
+		if (made == VK_SUCCESS)
+			made = vkCreateFence(vk_device, &fenceInfo, NULL, &pSwapChain->_in_flight_fences_vk[i]);
 	}
-
-	for (uint32_t i = 0; i < image_count; i++) {
-		pSwapChain->_render_finished_semaphores[i].head.allocator = pSwapChain->head.allocator;
-		CR_BIRTH(&pSwapChain->_render_finished_semaphores[i]);
-		pSwapChain->_render_finished_semaphores[i]._device_vk = vk_device;
-		vkCreateSemaphore(vk_device, &semInfo, NULL, &pSwapChain->_render_finished_semaphores[i]._semaphore_vk);
-	}
-	return CR_SUCCESS;
+	for (uint32_t i = 0; i < image_count; i++)
+		if (made == VK_SUCCESS)
+			made = vkCreateSemaphore(vk_device, &semInfo, NULL, &pSwapChain->_render_finished_semaphores[i]);
+	return made == VK_SUCCESS ? CR_SUCCESS : CR_RESULT_API_SPECIFIC_FAILURE;
 }
 
 /*
@@ -587,26 +685,20 @@ CR_RESULT crgpuvulkan_create_image_views_internal(
 static void crgpuvulkan___release_swap_chain_internal(crgpu_swap_chain_vulkan *swap_chain) {
 	const CR_ALLOCATOR *allocator = &swap_chain->head.allocator;
 	VkDevice dev = swap_chain->_device._logical_device_vk;
-	// A destroyed swap chain's semaphores, images and views go to its
-	// device's quarantine with it (crstale.h); NULL on a create's failure
-	// path.
+	// A destroyed swap chain's images and views go to its device's
+	// quarantine with it (crstale.h); NULL on a create's failure path.
 	CR_QUARANTINE_KEEP(quarantine, swap_chain);
 
 	for (uint32_t i = 0; i < swap_chain->_max_frames_in_flight; i++) {
-		vkDestroySemaphore(dev, swap_chain->_image_available_semaphores[i]._semaphore_vk, NULL);
+		vkDestroySemaphore(dev, swap_chain->_image_available_semaphores[i], NULL);
 		vkDestroyFence(dev, swap_chain->_in_flight_fences_vk[i], NULL);
-		CR_KILL(&swap_chain->_image_available_semaphores[i]);
-		cr_string_free(allocator, swap_chain->_image_available_semaphores[i].head.debug_name);
 	}
 	// render_finished_semaphores is sized/indexed by swapchain image count, not
 	// _max_frames_in_flight — see crgpuvulkan___fences_semaphores_swapchain_creation_internal.
-	for (uint32_t i = 0; i < swap_chain->_render_finished_semaphores_count; i++) {
-		vkDestroySemaphore(dev, swap_chain->_render_finished_semaphores[i]._semaphore_vk, NULL);
-		CR_KILL(&swap_chain->_render_finished_semaphores[i]);
-		cr_string_free(allocator, swap_chain->_render_finished_semaphores[i].head.debug_name);
-	}
-	CR_RETIRE_ARRAY(quarantine, allocator, crgpu_semaphore_vulkan, swap_chain->_image_available_semaphores, swap_chain->_max_frames_in_flight);
-	CR_RETIRE_ARRAY(quarantine, allocator, crgpu_semaphore_vulkan, swap_chain->_render_finished_semaphores, swap_chain->_render_finished_semaphores_count);
+	for (uint32_t i = 0; i < swap_chain->_render_finished_semaphores_count; i++)
+		vkDestroySemaphore(dev, swap_chain->_render_finished_semaphores[i], NULL);
+	CR_DELETE_ARRAY(allocator, VkSemaphore, swap_chain->_image_available_semaphores, swap_chain->_max_frames_in_flight);
+	CR_DELETE_ARRAY(allocator, VkSemaphore, swap_chain->_render_finished_semaphores, swap_chain->_render_finished_semaphores_count);
 	CR_DELETE_ARRAY(allocator, VkFence, swap_chain->_in_flight_fences_vk, swap_chain->_max_frames_in_flight);
 
 	for (uint32_t i = 0; i < swap_chain->_swapchain_image_views_count; i++) {
@@ -740,6 +832,48 @@ CR_RESULT crgpu_surface_get_present_scalings(
 	return crgpuvulkan___surface_present_scalings_internal(device, surface->_surface_vk, out_scalings);
 }
 
+CR_RESULT crgpu_surface_get_formats(
+	crgpu_device device,
+	crgpu_surface surface,
+	uint32_t capacity,
+	CRGPU_SURFACE_FORMAT *out_formats,
+	uint32_t *out_count) {
+	if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_surface_get_formats", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT sr = crgpu___internal_check_surface_formats(device->_features, surface, capacity, out_formats, out_count);
+	if (sr != CR_SUCCESS) return sr;
+	CRGPU_SURFACE_FORMAT *pairs = NULL;
+	uint32_t count = 0, pairsCapacity = 0;
+	const CR_RESULT read = crgpuvulkan___surface_formats_internal(device, surface->_surface_vk, &pairs, &count, &pairsCapacity);
+	if (read != CR_SUCCESS) return read;
+	crgpu___internal_write_surface_formats(pairs, count, capacity, out_formats, out_count);
+	CR_DELETE_ARRAY(&device->head.allocator, CRGPU_SURFACE_FORMAT, pairs, pairsCapacity);
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu_surface_get_present_modes(
+	crgpu_device device,
+	crgpu_surface surface,
+	CRGPU_PRESENT_MODES *out_modes) {
+	if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_surface_get_present_modes", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT sr = crgpu___internal_check_surface_present_modes(device->_features, surface, out_modes);
+	if (sr != CR_SUCCESS) return sr;
+	return crgpuvulkan___surface_present_modes_internal(device, surface->_surface_vk, out_modes);
+}
+
+CR_RESULT crgpu_surface_get_image_count_range(
+	crgpu_device device,
+	crgpu_surface surface,
+	uint32_t *out_min,
+	uint32_t *out_max) {
+	if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_surface_get_image_count_range", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT sr = crgpu___internal_check_surface_image_count_range(device->_features, surface, out_min, out_max);
+	if (sr != CR_SUCCESS) return sr;
+	return crgpuvulkan___surface_image_count_range_internal(device, surface->_surface_vk, out_min, out_max);
+}
+
 CR_RESULT crgpu_swap_chain_create(
 	crgpu_device device,
 	const crgpu_swap_chain_desc *desc,
@@ -752,6 +886,29 @@ CR_RESULT crgpu_swap_chain_create(
 	const CR_RESULT scalings_sr = crgpuvulkan___surface_present_scalings_internal(device, desc->surface->_surface_vk, &scalings);
 	if (scalings_sr != CR_SUCCESS) return scalings_sr;
 	if (!(scalings & desc->present_scaling)) return CR_RESULT_GPU_PRESENT_SCALING_NOT_SUPPORTED;
+	{
+		CRGPU_SURFACE_FORMAT *pairs = NULL;
+		uint32_t count = 0, pairsCapacity = 0;
+		const CR_RESULT read = crgpuvulkan___surface_formats_internal(device, desc->surface->_surface_vk, &pairs, &count, &pairsCapacity);
+		if (read != CR_SUCCESS) return read;
+		const bool taken = crgpu___internal_surface_formats_have(pairs, count, desc->format, desc->color_space);
+		CR_DELETE_ARRAY(&device->head.allocator, CRGPU_SURFACE_FORMAT, pairs, pairsCapacity);
+		if (!taken) return CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED;
+	}
+	{
+		// Taken exactly or refused (card S95): no other mode is chosen.
+		CRGPU_PRESENT_MODES modes = 0;
+		const CR_RESULT modes_sr = crgpuvulkan___surface_present_modes_internal(device, desc->surface->_surface_vk, &modes);
+		if (modes_sr != CR_SUCCESS) return modes_sr;
+		if (!((modes >> desc->present_mode) & 1u)) return CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED;
+	}
+	{
+		uint32_t least = 0, most = 0;
+		const CR_RESULT range_sr = crgpuvulkan___surface_image_count_range_internal(device, desc->surface->_surface_vk, &least, &most);
+		if (range_sr != CR_SUCCESS) return range_sr;
+		const CR_RESULT count_sr = crgpu___internal_check_swap_chain_image_count(desc->buffer_count, least, most);
+		if (count_sr != CR_SUCCESS) return count_sr;
+	}
 
 	crgpu_swap_chain_vulkan result = {0};
 	result.head.allocator = device->head.allocator;
@@ -829,7 +986,7 @@ uint32_t crgpu_swap_chain_acquire_next_image(crgpu_swap_chain swap_chain) {
 		device,
 		swap_chain->_swapchain_vk,
 		CR_UINT64_MAX, // No timeout — block until an image is available
-		swap_chain->_image_available_semaphores[swap_chain->_current_frame]._semaphore_vk,
+		swap_chain->_image_available_semaphores[swap_chain->_current_frame],
 		VK_NULL_HANDLE,
 		&swap_chain->_current_image_index);
 
@@ -853,16 +1010,18 @@ uint32_t crgpu_swap_chain_acquire_next_image(crgpu_swap_chain swap_chain) {
 	return swap_chain->_current_image_index;
 }
 
-void crgpu_swap_chain_present(crgpu_swap_chain swap_chain) {
-	if (!swap_chain) return;
-	if (CR_STALE(swap_chain, "crgpu_swap_chain_present", "swap_chain")) return;
+CR_RESULT crgpu_swap_chain_present(crgpu_swap_chain swap_chain, const crgpu_present_desc *desc) {
+	if (!swap_chain) return CR_RESULT_GPU_INVALID_SWAP_CHAIN;
+	if (CR_STALE(swap_chain, "crgpu_swap_chain_present", "swap_chain")) return CR_RESULT_GPU_INVALID_SWAP_CHAIN;
+	const CR_RESULT desc_sr = crgpu___internal_check_present_desc(desc);
+	if (desc_sr != CR_SUCCESS) return desc_sr;
 
 	// Tell the presentation engine to display _current_image_index.
 	// Wait on _render_finished_semaphores[_current_image_index] — indexed by
 	// swapchain image, not frame-in-flight slot, since this semaphore is
 	// specifically what the present engine consumes for this image.
 	VkSemaphore waitSemaphores[] = {
-		swap_chain->_render_finished_semaphores[swap_chain->_current_image_index]._semaphore_vk
+		swap_chain->_render_finished_semaphores[swap_chain->_current_image_index]
 	};
 
 	VkPresentInfoKHR presentInfo = {0};
@@ -879,11 +1038,22 @@ void crgpu_swap_chain_present(crgpu_swap_chain swap_chain) {
 	// caller is required to have submitted this frame's rendering there too.
 	// A use of the queue like a submit: the caller's to synchronize.
 	crgpuvulkan___queue_enter(swap_chain->_present_queue);
-	vkQueuePresentKHR(swap_chain->_present_queue->_queue_vk, &presentInfo);
+	const VkResult r = vkQueuePresentKHR(swap_chain->_present_queue->_queue_vk, &presentInfo);
 	crgpuvulkan___queue_leave(swap_chain->_present_queue);
 
-	// Advance the frame-in-flight cursor
+	// Advance the frame-in-flight cursor: the frame's semaphore waits were
+	// consumed whatever the result (VK_KHR_swapchain), short of a lost device.
 	swap_chain->_current_frame = (swap_chain->_current_frame + 1) % swap_chain->_max_frames_in_flight;
+
+	// Vulkan's present result, translated (card S11 d); SUBOPTIMAL presented.
+	switch (r) {
+		case VK_SUCCESS:
+		case VK_SUBOPTIMAL_KHR: return CR_SUCCESS;
+		case VK_ERROR_OUT_OF_DATE_KHR: return CR_RESULT_GPU_SWAP_CHAIN_OUT_OF_DATE;
+		case VK_ERROR_SURFACE_LOST_KHR: return CR_RESULT_GPU_SURFACE_LOST;
+		case VK_ERROR_DEVICE_LOST: return CR_RESULT_GPU_DEVICE_LOST;
+		default: return CR_RESULT_API_SPECIFIC_FAILURE;
+	}
 }
 
 crgpu_image_view crgpu_swap_chain_get_image_view(
@@ -894,20 +1064,6 @@ crgpu_image_view crgpu_swap_chain_get_image_view(
 	if (image_index >= swap_chain->_swapchain_image_views_count) return NULL;
 	return &swap_chain->_swapchain_image_views_vk[image_index];
 }
-
-crgpu_semaphore crgpu_swap_chain_get_image_available_semaphore(crgpu_swap_chain swap_chain) {
-	if (!swap_chain) return NULL;
-	if (CR_STALE(swap_chain, "crgpu_swap_chain_get_image_available_semaphore", "swap_chain")) return NULL;
-	return &swap_chain->_image_available_semaphores[swap_chain->_current_frame];
-}
-
-crgpu_semaphore crgpu_swap_chain_get_render_finished_semaphore(crgpu_swap_chain swap_chain) {
-	if (!swap_chain) return NULL;
-	if (CR_STALE(swap_chain, "crgpu_swap_chain_get_render_finished_semaphore", "swap_chain")) return NULL;
-	// Indexed by swapchain image, not frame-in-flight slot — see crgpu_swap_chain_present.
-	return &swap_chain->_render_finished_semaphores[swap_chain->_current_image_index];
-}
-
 
 #if __cplusplus
 }

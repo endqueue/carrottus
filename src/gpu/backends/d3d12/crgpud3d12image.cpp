@@ -258,8 +258,15 @@ bool crgpu_d3d12_get_image_clear_value(
     D3D12_CLEAR_VALUE *out_clear_value) {
 	if (!(desc->usage & (CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT)))
 		return false;
+	// UNKNOWN names no value (crgpu_image_desc::clear_value, card A100 c):
+	// the image is made with no optimized clear value, and clears at
+	// D3D12's ordinary rate.
+	if (desc->clear_value.format == CRGPU_FORMAT_UNKNOWN)
+		return false;
 	*out_clear_value = crgpu_d3d12_get_clear_value(&desc->clear_value);
-	// D3D12 requires the clear value format to match the resource format exactly.
+	// The value is taken in the image's format, not the value's own: D3D12
+	// requires the format of the view that clears it, which for a typeless
+	// depth image (one also sampled) is the depth format, desc->format.
 	out_clear_value->Format = crgpu_d3d12_get_dxgi_format(desc->format);
 	return true;
 }
@@ -296,7 +303,6 @@ CR_RESULT crgpu_image_create(
 	pResult                      = new (pResult) crgpu_image_d3d12();
 	pResult->head.allocator      = device->head.allocator;
 	CR_BIRTH_IN(pResult, &device->_quarantine);
-	pResult->_subresource_states = eq::array<D3D12_RESOURCE_STATES>(&device->_eq_allocator);
 	pResult->_device        = device;
 	pResult->_desc          = *desc;
 	pResult->_desc.base     = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_DESC);
@@ -316,25 +322,28 @@ CR_RESULT crgpu_image_create(
 	D3D12_HEAP_FLAGS d3dHeapFlags = crgpu_d3d12_get_heap_flags();
 	if (desc->usage & CRGPU_IMAGE_USAGE_PRESENTABLE)
 		d3dHeapFlags |= D3D12_HEAP_FLAG_ALLOW_DISPLAY;
-	D3D12_RESOURCE_STATES d3dInitialState =
-	    crgpu_d3d12_get_initial_image_state(desc->usage);
-
 	D3D12_CLEAR_VALUE d3dClearValue = {};
 	const bool hasOptimizedClearValue = crgpu_d3d12_get_image_clear_value(desc, &d3dClearValue);
 
-	HRESULT hr = device->_d3d_device->CreateCommittedResource1(
-	    &d3dHeapProperties, d3dHeapFlags, &pResult->_d3d_resource_desc,
-	    d3dInitialState, hasOptimizedClearValue ? &d3dClearValue : nullptr,
-	    nullptr, IID_PPV_ARGS(&pResult->_d3d_resource));
+	// Created in COMMON (card S108): valid for every texture, it allows
+	// copies and sampling with no barrier, and the caller's first barrier
+	// is from UNDEFINED (crgpu.h: "what a new image is in"). UNDEFINED is an
+	// initial layout for buffers only, and a legacy initial state would put
+	// it in a LEGACY_* layout, which enhanced barriers are advised against.
+	// No castable formats.
+	const D3D12_RESOURCE_DESC1 d3dDesc1 = crgpu_d3d12_resource_desc1(pResult->_d3d_resource_desc);
+	HRESULT hr = device->_d3d_device->CreateCommittedResource3(
+	    &d3dHeapProperties, d3dHeapFlags, &d3dDesc1, D3D12_BARRIER_LAYOUT_COMMON,
+	    hasOptimizedClearValue ? &d3dClearValue : nullptr, nullptr, 0, nullptr,
+	    IID_PPV_ARGS(&pResult->_d3d_resource));
 	if (FAILED(hr)) {
-		printf("crgpu: CreateCommittedResource1 failed (%ux%u, fmt=%u, flags=0x%x, heapFlags=0x%x, initialState=0x%x): hr=0x%08lx\n",
+		printf("crgpu: CreateCommittedResource3 failed (%ux%u, fmt=%u, flags=0x%x, heapFlags=0x%x): hr=0x%08lx\n",
 		    desc->width, desc->height, (unsigned)pResult->_d3d_resource_desc.Format, (unsigned)pResult->_d3d_resource_desc.Flags,
-		    (unsigned)d3dHeapFlags, (unsigned)d3dInitialState, (unsigned long)hr);
+		    (unsigned)d3dHeapFlags, (unsigned long)hr);
 		pResult->~crgpu_image_d3d12();
 		CR_DELETE(&device->head.allocator, crgpu_image_d3d12, pResult);
 		return CR_RESULT_API_SPECIFIC_FAILURE;
 	}
-	pResult->_current_state = d3dInitialState;
 
 	// From here crgpu_image_destroy frees it, and takes the count back.
 	CRGPU___LIVE_ADD(&device->_live, CRGPU___OBJECT_IMAGE);

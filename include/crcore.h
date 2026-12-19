@@ -307,7 +307,8 @@ typedef enum CR_RESULT {
 	CR_RESULT_GPU_PLACEMENT_OUT_OF_RANGE                      = 245,
 	/** A timestamp set argument is NULL. */
 	CR_RESULT_GPU_INVALID_TIMESTAMP_SET                       = 246,
-	/** Reserved: no call returns it. */
+	/** Reserved: no call returns it. Kept unused since crgpu_semaphore was
+	 * removed (card S11 f); its number is never reused. */
 	CR_RESULT_GPU_INVALID_SEMAPHORE                           = 250,
 	/** A fence argument, or an array of them, is NULL. */
 	CR_RESULT_GPU_INVALID_FENCE                               = 251,
@@ -430,6 +431,26 @@ typedef enum CR_RESULT {
 	 * (crgpu_shader_module_desc, "Every binding of a set"). Returned only
 	 * where the backend can see the module's bindings: Metal. */
 	CR_RESULT_GPU_SHADER_LAYOUT_MISMATCH                      = 331,
+	/** A swap chain desc's color_space is CRGPU_COLOR_SPACE_NONE or not
+	 * one CRGPU_COLOR_SPACE. Since 0.7.0 (card S11 c). */
+	CR_RESULT_GPU_INVALID_COLOR_SPACE                         = 332,
+	/** The surface doesn't take the desc's format in its colour space: the
+	 * pair is not among what crgpu_surface_get_formats() reports. Since
+	 * 0.7.0 (card S11 c). */
+	CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED                = 333,
+	/** The swap chain can no longer present to its surface; make it again.
+	 * Since 0.7.0 (card S11 d). */
+	CR_RESULT_GPU_SWAP_CHAIN_OUT_OF_DATE                      = 334,
+	/** The surface a swap chain presents to is gone. Since 0.7.0 (card
+	 * S11 d). */
+	CR_RESULT_GPU_SURFACE_LOST                                = 335,
+	/** A swap chain desc's present_mode is CRGPU_PRESENT_MODE_NONE or not
+	 * one CRGPU_PRESENT_MODE. Since 0.7.0 (card S95). */
+	CR_RESULT_GPU_INVALID_PRESENT_MODE                        = 336,
+	/** The surface doesn't take the desc's present mode: it is not among
+	 * what crgpu_surface_get_present_modes() reports. Since 0.7.0 (card
+	 * S95). */
+	CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED                  = 337,
 
 	/** Reserved: no call returns it. */
 	CR_RESULT_GPU_INVALID_RESOURCE_STATE                      = 350,
@@ -800,6 +821,8 @@ typedef enum CR_STRUCT_TYPE {
 	/** crgpu_bundle_multisample_desc (CR_STRUCT_BASE), chained onto
 	 * crgpu_bundle_inheritance_desc. Since 0.7.0. */
 	CR_STRUCT_TYPE_GPU_BUNDLE_MULTISAMPLE_DESC        = 1041,
+	/** crgpu_present_desc (CR_STRUCT_BASE). Since 0.7.0 (card S11 d). */
+	CR_STRUCT_TYPE_GPU_PRESENT_DESC                   = 1042,
 
 	/* Carrottus Audio */
 	/** CRAUDIO_DEVICE_PROPERTIES (CR_STRUCT_BASE_OUT). */

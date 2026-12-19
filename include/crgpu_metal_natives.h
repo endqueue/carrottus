@@ -190,11 +190,10 @@ crgpu_get_mtl_render_pipeline_state(crgpu_graphics_pipeline pipeline);
 /**
  * @brief Returns the id<MTLSharedEvent> behind @p fence.
  *
- * Neither fence nor semaphore comes back as MTLFence: plain MTLFence only
- * tracks hazards between encoders within a single command buffer/queue and
- * can't be waited on from the CPU or across queues, so it can't stand in for
- * either Vulkan/D3D12 concept - that role belongs to a pipeline barrier, not
- * a fence or semaphore.
+ * A fence doesn't come back as MTLFence: plain MTLFence only tracks
+ * hazards between encoders within a single command buffer/queue and can't be
+ * waited on from the CPU or across queues, so it can't stand in for a
+ * fence - that role belongs to a pipeline barrier.
  *
  * crgpu_fence needs CPU wait/signal/read (crgpu_fence_wait(),
  * crgpu_fence_signal(), crgpu_fence_get_value()) plus cross-process
@@ -204,23 +203,8 @@ crgpu_get_mtl_render_pipeline_state(crgpu_graphics_pipeline pipeline);
  * @param[in] fence The Carrottus GPU fence.
  *
  * @return Its id<MTLSharedEvent>, or nil if @p fence is NULL.
- *
- * @see crgpu_get_mtl_event_from_semaphore()
  */
 id<MTLSharedEvent> crgpu_get_mtl_shared_event(crgpu_fence fence);
-/**
- * @brief Returns the id<MTLEvent> behind @p semaphore.
- *
- * crgpu_semaphore's public API never exposes a CPU-side accessor - only
- * GPU wait/signal across queue submissions - so it comes back as plain
- * id<MTLEvent>, MTLSharedEvent's CPU-visibility-free base class, instead of
- * id<MTLSharedEvent> (see crgpu_get_mtl_shared_event()).
- *
- * @param[in] semaphore The Carrottus GPU semaphore.
- *
- * @return Its id<MTLEvent>, or nil if @p semaphore is NULL.
- */
-id<MTLEvent> crgpu_get_mtl_event_from_semaphore(crgpu_semaphore semaphore);
 
 /**
  * @brief Returns the MTLPixelFormat of @p swap_chain's images.

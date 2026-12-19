@@ -121,28 +121,12 @@ crgpu_d3d12_get_heap_properties_from_memory_kind(CRGPU_MEMORY_KIND kind) {
 	}
 	return props;
 }
-// An upload heap's resources are GENERIC_READ and a readback heap's are
-// COPY_DEST for as long as they exist; D3D12 allows no other state for them.
-inline D3D12_RESOURCE_STATES
-crgpu_d3d12_get_initial_buffer_state(CRGPU_MEMORY_KIND kind) {
-	if (kind == CRGPU_MEMORY_KIND_UPLOAD)
-		return D3D12_RESOURCE_STATE_GENERIC_READ;
-	if (kind == CRGPU_MEMORY_KIND_READBACK)
-		return D3D12_RESOURCE_STATE_COPY_DEST;
-	return D3D12_RESOURCE_STATE_COMMON;
-}
-inline D3D12_RESOURCE_STATES
-crgpu_d3d12_get_initial_image_state(CRGPU_IMAGE_USAGE usage) {
-	if (usage & CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT)
-		return D3D12_RESOURCE_STATE_DEPTH_WRITE;
-	if (usage & CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT)
-		return D3D12_RESOURCE_STATE_RENDER_TARGET;
-	if (usage & CRGPU_IMAGE_USAGE_TRANSFER_DST)
-		return D3D12_RESOURCE_STATE_COPY_DEST;
-	if (usage & CRGPU_IMAGE_USAGE_STORAGE)
-		return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-	return D3D12_RESOURCE_STATE_COMMON;
-}
+// Every buffer, of every kind, is created in D3D12_BARRIER_LAYOUT_UNDEFINED
+// (CreateCommittedResource3, CreatePlacedResource2), the only initial
+// layout D3D12 allows a buffer, and moved by enhanced buffer barriers only
+// (card S109): an enhanced barrier may not name a buffer a legacy state put
+// anywhere but COMMON. Not verified yet (card X64): written on Fedora, not
+// compiled.
 
 typedef struct crgpu_instance_t {
 	cr_object_head head;
@@ -413,18 +397,24 @@ typedef struct crgpu_command_list_t {
 	// The open pass's resolves (crgpu_rendering_resolve_desc, card A4), its
 	// colour attachments' in order then its depth's, kept from
 	// crgpu_command_list_begin_rendering to crgpu_command_list_end_rendering:
-	// each destination subresource was moved from [dst_state] to
-	// RESOLVE_DEST at the begin and goes back after the pass. A pass through
-	// BeginRenderPass resolves in its ending accesses, whose subresource
-	// parameters are [_resolve_regions]; one through OMSetRenderTargets (a
-	// pass that executes bundles) resolves here at the end, the source moved
-	// from [src_state] to RESOLVE_SOURCE and back.
+	// each destination subresource (its mip, layer and plane 0) was moved
+	// from [dst_layout], the attachment's layout the resolve desc promises,
+	// to RESOLVE_DEST at the begin and goes back after the pass. A pass
+	// through BeginRenderPass resolves in its ending accesses, whose
+	// subresource parameters are [_resolve_regions]; one through
+	// OMSetRenderTargets (a pass that executes bundles) resolves here at the
+	// end, the source moved from [src_layout] to RESOLVE_SOURCE and back.
+	// [depth]: the depth attachment's, whose layouts' access and sync are
+	// depth-stencil's, not a render target's (card S108).
 	struct resolve {
 		ID3D12Resource *src;
 		ID3D12Resource *dst;
+		UINT dst_mip;
+		UINT dst_layer;
 		UINT dst_subresource;
-		D3D12_RESOURCE_STATES src_state;
-		D3D12_RESOURCE_STATES dst_state;
+		D3D12_BARRIER_LAYOUT src_layout;
+		D3D12_BARRIER_LAYOUT dst_layout;
+		bool depth;
 		DXGI_FORMAT format;
 		D3D12_RESOLVE_MODE mode;
 	} _resolves[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
@@ -455,7 +445,14 @@ typedef struct crgpu_command_list_t {
 	// keeps its capacity from call to call, on the device's _eq_allocator,
 	// so recording allocates only until the largest call has been seen.
 	// Cleared by each call that uses it; nothing is kept between calls.
-	eq::array<D3D12_RESOURCE_BARRIER> _scratch_barriers;
+	// crgpu_command_list_pipeline_barrier()'s buffer entries and
+	// crgpu_command_list_acceleration_structure_barrier()'s structures, as
+	// enhanced buffer barriers (card S109).
+	eq::array<D3D12_BUFFER_BARRIER> _scratch_buffer_barriers;
+	// crgpu_command_list_pipeline_barrier()'s image entries, as enhanced
+	// texture barriers (card S108); the three layout calls build theirs on
+	// the stack.
+	eq::array<D3D12_TEXTURE_BARRIER> _scratch_texture_barriers;
 	eq::array<D3D12_RECT> _scratch_rects;
 	// An acceleration structure build's geometries and a size write's
 	// addresses (crgpud3d12raytracing.cpp), the same way.
@@ -477,19 +474,37 @@ void crgpu_d3d12___flush_vertex_buffers(crgpu_command_list_d3d12 *cmd);
 void crgpu_d3d12___vertex_strides_bound(crgpu_command_list_d3d12 *cmd, const UINT *strides);
 }
 
-// [state] as a barrier recorded on [cmd] may name it. A compute list takes
-// no state only the pixel shader reads (D3D12's table of the states each
-// command list type supports): a shader resource there is
-// NON_PIXEL_SHADER_RESOURCE alone, which is all a compute list's work can
-// read it as. Every state a barrier names goes through it, the tracked
-// state an image keeps included, so a before state recorded on a compute
-// list is one the list could name. Not verified yet (card X64): written on
-// Fedora, not compiled.
-inline D3D12_RESOURCE_STATES crgpu_d3d12___state_on_list(const crgpu_command_list_d3d12 *cmd, D3D12_RESOURCE_STATES state) {
-	if (cmd->_allocator->_type == CRGPU_COMMAND_LIST_TYPE_COMPUTE && (state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))
-		return (state & ~D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-	return state;
-}
+// Buffers move by enhanced buffer barriers (card S109), each side's
+// accesses and sync from one table per list type
+// (crgpu_d3d12_buffer_side_of() in crgpud3d12command.cpp), which keeps a
+// compute list's syncs off the vertex and pixel stages and a copy list's to
+// COPY. Images move by enhanced texture barriers (below).
+
+// Images move by enhanced texture barriers (ID3D12GraphicsCommandList7::
+// Barrier), each side translated from the caller's CRGPU_IMAGE_LAYOUT by
+// one table (crgpud3d12renderpass.cpp, card S108). Not verified yet (card
+// X64): written on Fedora, not compiled.
+//
+// The texture barriers that move mips [mip0, mip0 + mips) of layers
+// [layer0, layer0 + layers) of [image], every plane, from [old_layout] to
+// [new_layout] on [cmd]'s list type, written to [out]: one, or two for a
+// mixed depth layout of a depth and stencil format (a plane each). 0 when
+// nothing is recorded: two equal layouts other than a storage image's
+// GENERAL and TRANSFER_DST (card S109), or a layout the list's type can't
+// hold, or UNDEFINED as the new layout. No allocation.
+UINT crgpu_d3d12___texture_barriers(
+    const crgpu_command_list_d3d12 *cmd,
+    const crgpu_image_d3d12 *image,
+    UINT mip0,
+    UINT mips,
+    UINT layer0,
+    UINT layers,
+    CRGPU_IMAGE_LAYOUT old_layout,
+    CRGPU_IMAGE_LAYOUT new_layout,
+    D3D12_TEXTURE_BARRIER out[2]);
+
+// Records [count] texture barriers by one Barrier call; nothing for 0.
+void crgpu_d3d12___record_texture_barriers(crgpu_command_list_d3d12 *cmd, const D3D12_TEXTURE_BARRIER *barriers, UINT count);
 
 typedef struct crgpu_timestamp_set_t {
 	cr_object_head head;
@@ -534,33 +549,10 @@ typedef struct crgpu_image_t {
 	uint32_t _sample_count = 1;
 	Microsoft::WRL::ComPtr<ID3D12Resource2> _d3d_resource;
 	D3D12_RESOURCE_DESC _d3d_resource_desc;
-
-	// The resource's actual current D3D12 state, kept in sync by every
-	// crgpu_command_list_image_barrier* call (crgpud3d12renderpass.cpp). Needed
-	// because CRGPU_IMAGE_LAYOUT_UNDEFINED (the Vulkan "don't care what it
-	// was" convention this API follows) has no real D3D12 equivalent --
-	// D3D12's strict before/after state tracking means the barrier's
-	// declared "before" state has to match whatever the resource is
-	// actually in, which for a freshly created image is its usage-implied
-	// initial state (not always D3D12_RESOURCE_STATE_COMMON -- see
-	// crgpu_d3d12_get_initial_image_state) and for a recycled resource
-	// (a swap chain back buffer transitioning every frame) is whatever the
-	// last real transition left it at, not the creation-time value. Set at
-	// creation (crgpu_image_create / swap chain back buffer wrapping) and
-	// updated after every barrier -- never re-derived from a static
-	// usage-based guess.
-	D3D12_RESOURCE_STATES _current_state;
-	// Empty while every subresource is in _current_state, which is nearly
-	// always. Once crgpu_command_list_image_barrier_subresource has moved part of
-	// the image somewhere else, or a mixed depth layout (card A11) has put
-	// its depth and stencil planes in different states, it holds the state
-	// of each subresource, at D3D12CalcSubresource(mip, layer, plane)
-	// (planes included since 0.7.0), and _current_state is not read until
-	// the states agree again and this is emptied. A single state for the
-	// whole image can't describe mip N in one layout and mip N + 1 in
-	// another, which is what that call exists for. On the device's
-	// _eq_allocator, given when the image is made.
-	eq::array<D3D12_RESOURCE_STATES> _subresource_states;
+	// No layout of its own (card S108): every barrier takes the caller's
+	// old layout (crgpud3d12renderpass.cpp). A new image is created in
+	// D3D12_BARRIER_LAYOUT_COMMON, a back buffer is COMMON (D3D12's
+	// PRESENT); the caller's first barrier is from UNDEFINED.
 	// nullptr for a committed image; the heap it was placed in otherwise
 	// (crgpu_image_create_placed).
 	crgpu_heap _heap;
@@ -621,8 +613,28 @@ CR_RESULT crgpu_d3d12_create_resource_desc_from_image(
     const crgpu_image_desc *desc,
     uint32_t sample_count,
     D3D12_RESOURCE_DESC *out_d3d_resource_desc);
+// [desc] as the D3D12_RESOURCE_DESC1 that CreateCommittedResource3,
+// CreatePlacedResource2 and GetResourceAllocationInfo3 take (card S108: an
+// image is created with an initial layout, not a state): the same fields,
+// no sampler feedback mip region.
+inline D3D12_RESOURCE_DESC1 crgpu_d3d12_resource_desc1(const D3D12_RESOURCE_DESC &desc) {
+	D3D12_RESOURCE_DESC1 d    = {};
+	d.Dimension                = desc.Dimension;
+	d.Alignment                = desc.Alignment;
+	d.Width                    = desc.Width;
+	d.Height                   = desc.Height;
+	d.DepthOrArraySize         = desc.DepthOrArraySize;
+	d.MipLevels                = desc.MipLevels;
+	d.Format                   = desc.Format;
+	d.SampleDesc               = desc.SampleDesc;
+	d.Layout                   = desc.Layout;
+	d.Flags                    = desc.Flags;
+	d.SamplerFeedbackMipRegion = {};
+	return d;
+}
 // The optimized clear value an image of [desc] is created with, or false if
-// it has none (it is not an attachment).
+// it has none (it is not an attachment, or its clear value's format is
+// CRGPU_FORMAT_UNKNOWN, naming none).
 bool crgpu_d3d12_get_image_clear_value(
     const crgpu_image_desc *desc,
     D3D12_CLEAR_VALUE *out_clear_value);
@@ -711,13 +723,6 @@ typedef struct crgpu_fence_t {
 	Microsoft::WRL::ComPtr<ID3D12Fence1> _d3d_fence;
 } crgpu_fence_d3d12;
 
-typedef struct crgpu_semaphore_t {
-	cr_object_head head;
-	crgpu_device_d3d12 *_device;
-	uint64_t _signal_value;
-	Microsoft::WRL::ComPtr<ID3D12Fence1> _d3d_fence;
-} crgpu_semaphore_d3d12;
-
 // Per-binding heap offsets pre-computed at layout creation time.
 typedef struct crgpu_d3d12_binding_slot {
 	uint32_t cbv_srv_uav_offset; // from set base in the CBV/SRV/UAV heap
@@ -794,25 +799,28 @@ typedef struct crgpu_swap_chain_t {
 	crgpu_image_d3d12 *_back_buffer_images;
 	crgpu_image_view_d3d12 *_back_buffer_image_views;
 
-	// Backs crgpu_command_queue_submit_lists_synced's "signals the in-flight
-	// fence" half of the Vulkan/Metal contract. The other two thirds of that
-	// contract have no D3D12 equivalent to wire up: flip-model DXGI swap
-	// chains hand back a buffer index synchronously (no Vulkan-style
-	// image_available acquire wait), and Present() is queued on the same
-	// command queue the render work was submitted to, so it's already
-	// ordered after that work with no separate render_finished signal
-	// needed. One monotonically increasing fence value per submit, rather
-	// than Vulkan/Metal's per-back-buffer-index tracking, because every
-	// sample built against this backend so far (see HelloTriangle) reuses a
-	// single command allocator/list across frames instead of one per
-	// back-buffer index -- so the only safe wait is against the
-	// immediately preceding submit, not the submit that last touched the
-	// current back-buffer index specifically (which can be a stale,
-	// already-satisfied value that under-waits relative to the shared
-	// allocator's real last use). See crgpu_swap_chain_acquire_next_image
-	// (crgpud3d12swapchain.cpp) for where this gets waited on.
+	// The frames in flight (card S95): every submission synchronized with
+	// the swap chain signals _frame_fence to the next value, kept in the
+	// current frame slot's _slot_values; present advances the slot
+	// (_current_frame, 0 to _desc.max_frames_in_flight - 1); acquire waits
+	// for the value of the slot it reuses, the submission
+	// max_frames_in_flight presents back (0, nothing to wait for, before
+	// that many). No image-available wait is needed: a flip-model swap
+	// chain hands back its buffer index at once, and Present() is queued on
+	// the queue the frame was submitted to, so it follows that work.
 	Microsoft::WRL::ComPtr<ID3D12Fence1> _frame_fence;
 	uint64_t _frame_fence_next_value;
+	uint64_t _slot_values[CRGPU___MAX_FRAMES_IN_FLIGHT];
+	uint32_t _current_frame;
+	// Made with the swap chain, so that acquire makes nothing: the event
+	// _frame_fence's wait sets, and the swap chain's frame latency
+	// waitable object (SetMaximumFrameLatency(max_frames_in_flight)),
+	// waited on in acquire before the fence. Both closed by the release.
+	HANDLE _frame_event;
+	HANDLE _latency_waitable;
+	// Whether the swap chain was made with DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+	// (IMMEDIATE), which every ResizeBuffers and Present must name again.
+	bool _allow_tearing;
 } crgpu_swap_chain_d3d12;
 
 // Made with the device by crgpu_device_create (crgpud3d12context.cpp).

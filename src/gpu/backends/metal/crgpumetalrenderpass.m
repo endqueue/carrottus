@@ -22,8 +22,10 @@
 // COLOR_ATTACHMENT_OPTIMAL, SHADER_READ_ONLY, ...) that Metal has no
 // equivalent to at all - a texture is usable as a render target,
 // shader-read resource, or blit source/destination interchangeably with no
-// transition call, ever. The three barrier functions below are correctly
-// no-ops for any recognized layout value; this only rejects (silently, with
+// transition call, ever. The three barrier functions below make no
+// transition for any recognized layout value (TRANSFER_DST to itself ends
+// the open blit encoder, card S109: crgpumetal___internal_order_transfers);
+// this only rejects (silently, with
 // a diagnostic) a value outside the defined enum range, which is a caller
 // bug (garbage/uninitialized input) on every backend, not a Metal
 // limitation - there is nothing in the recognized range Metal "doesn't
@@ -31,6 +33,18 @@
 static bool crgpumetal___internal_layout_recognized(CRGPU_IMAGE_LAYOUT layout) {
 	// The read-only depth layouts (card A11, 0.7.0) are the enum's last.
 	return layout <= CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY;
+}
+
+// TRANSFER_DST to TRANSFER_DST orders copies and blits (card S109, Q5): it
+// ends the list's open blit encoder, so the next copy or blit opens
+// another. Metal's hazard tracking orders a tracked resource's accesses
+// between encoders; whether it orders two blits of one encoder writing the
+// same bytes Apple doesn't say. Any other pair records nothing. Not verified
+// yet (card X64): written on Fedora, not compiled.
+static void crgpumetal___internal_order_transfers(crgpu_command_list_metal *cmd_list_metal, CRGPU_IMAGE_LAYOUT old_layout,
+                                                  CRGPU_IMAGE_LAYOUT new_layout) {
+	if (old_layout == CRGPU_IMAGE_LAYOUT_TRANSFER_DST && new_layout == CRGPU_IMAGE_LAYOUT_TRANSFER_DST)
+		crgpumetal___internal_end_active_blit_encoder(cmd_list_metal);
 }
 
 void crgpu_command_list_image_barrier(
@@ -50,7 +64,8 @@ void crgpu_command_list_image_barrier(
 		return;
 	}
 
-	// No-op - see the note above crgpumetal___internal_layout_recognized.
+	// Nothing else - see the note above crgpumetal___internal_layout_recognized.
+	crgpumetal___internal_order_transfers((crgpu_command_list_metal *)cmd, old_layout, new_layout);
 }
 
 void crgpu_command_list_image_barrier_view(
@@ -70,7 +85,8 @@ void crgpu_command_list_image_barrier_view(
 		return;
 	}
 
-	// No-op - see the note above crgpumetal___internal_layout_recognized.
+	// Nothing else - see the note above crgpumetal___internal_layout_recognized.
+	crgpumetal___internal_order_transfers((crgpu_command_list_metal *)cmd, old_layout, new_layout);
 }
 
 void crgpu_command_list_image_barrier_subresource(
@@ -91,7 +107,8 @@ void crgpu_command_list_image_barrier_subresource(
 		return;
 	}
 
-	// No-op - see the note above crgpumetal___internal_layout_recognized.
+	// Nothing else - see the note above crgpumetal___internal_layout_recognized.
+	crgpumetal___internal_order_transfers((crgpu_command_list_metal *)cmd, old_layout, new_layout);
 }
 
 // Ends and releases _active_blit_encoder if one is active. Shared with
@@ -660,7 +677,17 @@ void crgpu_command_list_pipeline_barrier(
 		if (cr_struct_check(&image_barriers[image_barriers_i].base, CR_STRUCT_TYPE_GPU_IMAGE_BARRIER) != CR_SUCCESS)
 			return;
 
-	// No-op, deliberately - same underlying reason as the image_barrier
+	// An entry from COPY_DEST to COPY_DEST orders copies and blits (card
+	// S109, Q5): it ends the list's open blit encoder, as
+	// crgpumetal___internal_order_transfers() does for the layout calls.
+	for (uint32_t i = 0; i < buffer_barrier_count; ++i)
+		if (buffer_barriers[i].state_before == CRGPU_RESOURCE_STATE_COPY_DEST && buffer_barriers[i].state_after == CRGPU_RESOURCE_STATE_COPY_DEST)
+			crgpumetal___internal_end_active_blit_encoder((crgpu_command_list_metal *)cmd);
+	for (uint32_t i = 0; i < image_barrier_count; ++i)
+		if (image_barriers[i].state_before == CRGPU_RESOURCE_STATE_COPY_DEST && image_barriers[i].state_after == CRGPU_RESOURCE_STATE_COPY_DEST)
+			crgpumetal___internal_end_active_blit_encoder((crgpu_command_list_metal *)cmd);
+
+	// Nothing else, deliberately - same underlying reason as the image_barrier
 	// functions above (crgpumetal___internal_layout_recognized): resources
 	// created against a device (not a heap, which is the only way to opt out
 	// via MTLHazardTrackingModeUntracked - see crgpumetalbuffer.m/

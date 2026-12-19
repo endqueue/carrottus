@@ -137,16 +137,27 @@ static void test_adapter_properties(crgpu_adapter adapter) {
 		id_nonzero = id_nonzero || properties.adapter_id[i] != 0;
 	CHECK(id_nonzero);
 
-	// Every kind is in exactly one pool, and no pool is empty.
-	CHECK(properties.queue_pool_count >= 1 && properties.queue_pool_count <= 3);
+	// Every kind is in exactly one pool, and no pool is empty, read through
+	// the adapter's own array (card S11 a): any length, the same pointer
+	// from every read of the properties, valid until the instance goes.
+	CHECK(properties.queue_pools != NULL);
+	CHECK(properties.queue_pool_count >= 1);
+#if CRGPU_COMPILE_D3D12_API || CRGPU_COMPILE_METAL_API
+	CHECK(properties.queue_pool_count == 3);
+#endif
 	CRGPU_QUEUE_KINDS seen = 0;
-	for (uint32_t i = 0; i < properties.queue_pool_count && i < 3; ++i) {
+	for (uint32_t i = 0; properties.queue_pools && i < properties.queue_pool_count; ++i) {
 		CHECK(properties.queue_pools[i].kinds != 0);
 		CHECK((seen & properties.queue_pools[i].kinds) == 0);
 		CHECK(properties.queue_pools[i].max_queues > 0);
 		seen |= properties.queue_pools[i].kinds;
 	}
 	CHECK(seen == (CRGPU_QUEUE_KIND_DIRECT | CRGPU_QUEUE_KIND_COMPUTE | CRGPU_QUEUE_KIND_COPY));
+	{
+		const CRGPU_ADAPTER_PROPERTIES again = properties_of(adapter);
+		CHECK(again.queue_pools == properties.queue_pools);
+		CHECK(again.queue_pool_count == properties.queue_pool_count);
+	}
 
 	CHECK(properties.uniform_buffer_offset_alignment > 0);
 	CHECK((properties.uniform_buffer_offset_alignment & (properties.uniform_buffer_offset_alignment - 1)) == 0);

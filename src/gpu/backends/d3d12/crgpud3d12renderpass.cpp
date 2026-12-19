@@ -7,78 +7,19 @@
 #include <cstdio>
 #include "../../../crstructbase.h"
 
-// Maps CRGPU_IMAGE_LAYOUT to D3D12_RESOURCE_STATES.
-static D3D12_RESOURCE_STATES crgpu_d3d12_layout_to_state(CRGPU_IMAGE_LAYOUT layout) {
-	switch (layout) {
-	case CRGPU_IMAGE_LAYOUT_UNDEFINED:
-	case CRGPU_IMAGE_LAYOUT_GENERAL:
-		return D3D12_RESOURCE_STATE_COMMON;
-	case CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-		return D3D12_RESOURCE_STATE_RENDER_TARGET;
-	case CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-		return D3D12_RESOURCE_STATE_DEPTH_WRITE;
-	case CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY:
-		return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-		       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-	case CRGPU_IMAGE_LAYOUT_TRANSFER_SRC:
-		return D3D12_RESOURCE_STATE_COPY_SOURCE;
-	case CRGPU_IMAGE_LAYOUT_TRANSFER_DST:
-		return D3D12_RESOURCE_STATE_COPY_DEST;
-	case CRGPU_IMAGE_LAYOUT_PRESENT_SRC:
-		return D3D12_RESOURCE_STATE_PRESENT;
-	default:
-		return D3D12_RESOURCE_STATE_COMMON;
-	}
-}
-
-// The "before" state always comes from the image's own tracked
-// _current_state (crgpud3d12.hpp), never from old_layout. old_layout
-// follows the Vulkan convention where CRGPU_IMAGE_LAYOUT_UNDEFINED means
-// "whatever it is right now, don't care" -- Vulkan can express that directly
-// (VK_IMAGE_LAYOUT_UNDEFINED), but D3D12's strict before/after state
-// tracking has no "don't care" transition, so the declared "before" state
-// has to be the resource's real current state or the debug layer flags a
-// BEFORE_AFTER_MISMATCH (and the bad transition can corrupt driver-side
-// state badly enough to crash, not just warn). A static usage-based guess
-// only gets this right for the first transition after creation; a resource
-// that's cycled through several transitions already (a swap chain back
-// buffer, every frame) needs the real current value, which is exactly what
-// _current_state holds. Trusting our own tracking over a caller-supplied
-// old_layout is strictly more robust, not a policy decision -- every state
-// change on a crgpu_image goes through these functions, so the tracked
-// value is always accurate as long as the caller doesn't also mutate the
-// resource state via the native escape hatch (crgpu_d3d12_natives.h).
-//
-// The tracked state is one value for the whole image until
-// crgpu_command_list_image_barrier_subresource moves part of it, and one for each
-// (mip, layer) from then until they agree again: see
-// crgpu_image_d3d12::_subresource_states.
-
-// The state [layout] is for [image]. GENERAL is the storage image layout
-// (crgpu.h): for an image that can be a storage image that is
-// UNORDERED_ACCESS, the one state a shader can write a texture in. For any
-// other image GENERAL allows nothing in particular, and stays COMMON.
-static D3D12_RESOURCE_STATES crgpu_d3d12_image_layout_state(
-    const crgpu_image_d3d12 *image,
-    CRGPU_IMAGE_LAYOUT layout) {
-	if (layout == CRGPU_IMAGE_LAYOUT_GENERAL && (image->_desc.usage & CRGPU_IMAGE_USAGE_STORAGE))
-		return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-	return crgpu_d3d12_layout_to_state(layout);
-}
-
-// The header's ordering barrier for a storage image: nothing to transition,
-// and writes before it must be complete before accesses after it. D3D12's
-// UAV barrier is for the resource, not for one subresource of it.
-static D3D12_RESOURCE_BARRIER crgpu_d3d12_uav_barrier(crgpu_image_d3d12 *image) {
-	D3D12_RESOURCE_BARRIER barrier = {};
-	barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-	barrier.Flags                  = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-	barrier.UAV.pResource          = image->_d3d_resource.Get();
-	return barrier;
-}
+// Image barriers (card S108): every one an enhanced texture barrier
+// (ID3D12GraphicsCommandList7::Barrier), its before side translated from the
+// caller's old layout and its after side from the new one, by the table
+// below. Nothing is tracked: the old layout is the caller's word for the
+// layout the image is in when the barrier executes (crgpu.h,
+// crgpu_command_list_image_barrier()), which a recording can't know, since
+// lists may be submitted in any order or never. Not verified yet (card
+// X64): written on Fedora from Microsoft's Enhanced Barriers specification,
+// not compiled.
 
 // How many planes each (mip, layer) of [format] has: a depth format with
-// stencil keeps the two in separate planes, and so in separate subresources.
+// stencil keeps the two in separate planes, depth plane 0 and stencil plane
+// 1, as D3D12's planar depth formats number them.
 static UINT crgpu_d3d12_format_plane_count(DXGI_FORMAT format) {
 	switch (format) {
 	case DXGI_FORMAT_D24_UNORM_S8_UINT:
@@ -91,145 +32,229 @@ static UINT crgpu_d3d12_format_plane_count(DXGI_FORMAT format) {
 	}
 }
 
-// The state [layout] puts plane [plane] of [image] in. The mixed depth
-// layouts (card A11) put the depth plane (0) and the stencil plane (1) in
-// different states; every other layout puts each plane in the same one.
-static D3D12_RESOURCE_STATES crgpu_d3d12_image_plane_state(
-    const crgpu_image_d3d12 *image,
-    CRGPU_IMAGE_LAYOUT layout,
-    UINT plane) {
-	const D3D12_RESOURCE_STATES read =
-	    D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+// One side of a texture barrier: the layout, and the accesses and the work
+// it waits for (before) or that waits for it (after). [recordable] false: a
+// list of this type can't hold the layout (D3D12's queue-type layout
+// tables), and nothing is recorded for the call.
+typedef struct crgpu_d3d12_texture_side {
+	D3D12_BARRIER_LAYOUT layout;
+	D3D12_BARRIER_ACCESS access;
+	D3D12_BARRIER_SYNC sync;
+	bool recordable;
+} crgpu_d3d12_texture_side;
+
+static crgpu_d3d12_texture_side crgpu_d3d12_side(D3D12_BARRIER_LAYOUT layout, D3D12_BARRIER_ACCESS access, D3D12_BARRIER_SYNC sync) {
+	crgpu_d3d12_texture_side side = {layout, access, sync, true};
+	return side;
+}
+
+static crgpu_d3d12_texture_side crgpu_d3d12_unrecordable(void) {
+	crgpu_d3d12_texture_side side = {D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_SYNC_NONE, false};
+	return side;
+}
+
+// The table: [layout] for plane [plane] of an image ([storage]: made with
+// CRGPU_IMAGE_USAGE_STORAGE) on a list of [type], as the barrier's before
+// side ([before]) or its after side. A list's type is its allocator's; a
+// bundle records no barrier, and is read as a direct list.
+//
+// - UNDEFINED, before only: UNDEFINED, no access, SYNC_ALL (a wait with no
+//   flush: the barrier before it on the subresource is unknown, and its
+//   SyncAfter must be contained); on a copy list COMMON, since a copy
+//   queue makes no layout transition. Never an after side.
+// - GENERAL: a storage image's UNORDERED_ACCESS (no copy list); any other
+//   image's COMMON, with the accesses COMMON allows without a barrier
+//   (shader resource and copies; copies alone on a copy list).
+// - The two TRANSFER layouts are COMMON on every list type, so that an image
+//   moved on a copy list and then on a direct list names its real layout.
+// - PRESENT_SRC is COMMON (D3D12's PRESENT), which present requires: no
+//   access either side, SYNC_ALL (as UNDEFINED's before; after, NO_ACCESS
+//   leaves later barriers and accesses in the same ExecuteCommandLists
+//   allowed, which NONE would not).
+// - DEPTH_STENCIL_READ_ONLY is DIRECT_QUEUE_GENERIC_READ, which a pass tests
+//   against and a shader samples at once (DEPTH_STENCIL_READ can't be
+//   sampled). The mixed layouts are a plane each of it and of
+//   DEPTH_STENCIL_WRITE.
+// - SHADER_READ_ONLY is the generic SHADER_RESOURCE, not a DIRECT_QUEUE_
+//   one, so a compute list can hold it too.
+static crgpu_d3d12_texture_side crgpu_d3d12_texture_side_of(CRGPU_IMAGE_LAYOUT layout, UINT plane, CRGPU_COMMAND_LIST_TYPE type, bool storage,
+                                                            bool before) {
+	const bool copy    = type == CRGPU_COMMAND_LIST_TYPE_COPY;
+	const bool compute = type == CRGPU_COMMAND_LIST_TYPE_COMPUTE;
+	const bool direct  = !copy && !compute;
 	switch (layout) {
+	case CRGPU_IMAGE_LAYOUT_UNDEFINED:
+		if (!before)
+			return crgpu_d3d12_unrecordable();
+		return crgpu_d3d12_side(copy ? D3D12_BARRIER_LAYOUT_COMMON : D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_ACCESS_NO_ACCESS,
+		                        D3D12_BARRIER_SYNC_ALL);
+	case CRGPU_IMAGE_LAYOUT_GENERAL:
+		if (storage) {
+			if (copy)
+				return crgpu_d3d12_unrecordable();
+			return crgpu_d3d12_side(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+			                        compute ? D3D12_BARRIER_SYNC_COMPUTE_SHADING : D3D12_BARRIER_SYNC_ALL_SHADING);
+		}
+		if (copy)
+			return crgpu_d3d12_side(D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+			                        D3D12_BARRIER_SYNC_COPY);
+		return crgpu_d3d12_side(D3D12_BARRIER_LAYOUT_COMMON,
+		                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+		                        D3D12_BARRIER_SYNC_ALL);
+	case CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+		if (!direct)
+			return crgpu_d3d12_unrecordable();
+		return crgpu_d3d12_side(D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_SYNC_RENDER_TARGET);
+	case CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+		if (!direct)
+			return crgpu_d3d12_unrecordable();
+		return crgpu_d3d12_side(D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+		                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_SYNC_DEPTH_STENCIL);
+	case CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY:
+		if (copy)
+			return crgpu_d3d12_unrecordable();
+		return crgpu_d3d12_side(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+		                        compute ? D3D12_BARRIER_SYNC_COMPUTE_SHADING : D3D12_BARRIER_SYNC_ALL_SHADING);
+	case CRGPU_IMAGE_LAYOUT_TRANSFER_SRC:
+		return crgpu_d3d12_side(D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_SYNC_COPY);
+	case CRGPU_IMAGE_LAYOUT_TRANSFER_DST:
+		return crgpu_d3d12_side(D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_SYNC_COPY);
+	case CRGPU_IMAGE_LAYOUT_PRESENT_SRC:
+		if (!direct)
+			return crgpu_d3d12_unrecordable();
+		return crgpu_d3d12_side(D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_SYNC_ALL);
 	case CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY:
-		return read;
+		if (!direct)
+			return crgpu_d3d12_unrecordable();
+		return crgpu_d3d12_side(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+		                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+		                        D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_ALL_SHADING);
 	case CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT:
-		return plane == 0 ? read : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+		return crgpu_d3d12_texture_side_of(
+		    plane == 0 ? CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY : CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, type, storage, before);
 	case CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY:
-		return plane == 0 ? D3D12_RESOURCE_STATE_DEPTH_WRITE : read;
+		return crgpu_d3d12_texture_side_of(
+		    plane == 0 ? CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY, 0, type, storage, before);
 	default:
-		return crgpu_d3d12_image_layout_state(image, layout);
+		return crgpu_d3d12_unrecordable();
 	}
 }
 
-// One transition barrier for subresource [index] of [image].
-static D3D12_RESOURCE_BARRIER crgpu_d3d12_transition(
-    crgpu_image_d3d12 *image,
-    UINT index,
-    D3D12_RESOURCE_STATES stateBefore,
-    D3D12_RESOURCE_STATES stateAfter) {
-	D3D12_RESOURCE_BARRIER barrier = {};
-	barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-	barrier.Flags                  = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-	barrier.Transition.pResource   = image->_d3d_resource.Get();
-	barrier.Transition.StateBefore = stateBefore;
-	barrier.Transition.StateAfter  = stateAfter;
-	barrier.Transition.Subresource = index;
-	return barrier;
+static bool crgpu_d3d12_layout_is_mixed(CRGPU_IMAGE_LAYOUT layout) {
+	return layout == CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT || layout == CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY;
 }
 
-// The image's states, one a subresource (D3D12CalcSubresource's numbering,
-// planes included), from its one state; false, nothing changed, if there
-// is no memory for them. Already tracked that way: true.
-static bool crgpu_d3d12_track_subresources(crgpu_image_d3d12 *image) {
-	if (!image->_subresource_states.empty())
-		return true;
-	const size_t count = (size_t)image->_desc.mip_levels * image->_desc.array_layers *
-	                     crgpu_d3d12_format_plane_count(image->_d3d_resource_desc.Format);
-	if (image->_subresource_states.resize(count) != EQ_SUCCESS)
-		return false;
-	for (D3D12_RESOURCE_STATES &state : image->_subresource_states)
-		state = image->_current_state;
-	return true;
-}
-
-// Back to one state for the whole image where every subresource agrees.
-static void crgpu_d3d12_untrack_if_uniform(crgpu_image_d3d12 *image) {
-	const D3D12_RESOURCE_STATES first = image->_subresource_states.data[0];
-	for (D3D12_RESOURCE_STATES state : image->_subresource_states)
-		if (state != first)
-			return;
-	image->_subresource_states.clear();
-	image->_current_state = first;
-}
-
-// Moves mips [mip0, mip0 + mips) of layers [layer0, layer0 + layers) of
-// [image], every plane, to [new_layout], from the states tracked for them
-// (never old_layout: see above). Room for every barrier is made before any
-// tracked state changes; out of memory, nothing is recorded and the
-// tracked states stay as they were.
-static void crgpu_d3d12_move_subresources(
-    crgpu_command_list_d3d12 *cmd,
-    crgpu_image_d3d12 *image,
+UINT crgpu_d3d12___texture_barriers(
+    const crgpu_command_list_d3d12 *cmd,
+    const crgpu_image_d3d12 *image,
     UINT mip0,
     UINT mips,
     UINT layer0,
     UINT layers,
+    CRGPU_IMAGE_LAYOUT old_layout,
     CRGPU_IMAGE_LAYOUT new_layout,
-    const char *call) {
-	const UINT mipLevels = image->_desc.mip_levels;
-	const UINT arraySize = image->_desc.array_layers;
-	const UINT planes    = crgpu_d3d12_format_plane_count(image->_d3d_resource_desc.Format);
-	D3D12_RESOURCE_STATES after[2];
-	for (UINT plane = 0; plane < planes; ++plane)
-		after[plane] = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12_image_plane_state(image, new_layout, plane));
-	const bool whole = mip0 == 0 && mips == mipLevels && layer0 == 0 && layers == arraySize;
-	const bool split = planes == 2 && after[0] != after[1];
-
-	// The whole image, every plane alike, and nothing of it out of step:
-	// one barrier for all of it.
-	if (image->_subresource_states.empty() && whole && !split) {
-		if (image->_current_state == after[0]) {
-			// Already there: for the storage state that is the ordering
-			// barrier, for any other state it is nothing.
-			if (after[0] == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-				D3D12_RESOURCE_BARRIER barrier = crgpu_d3d12_uav_barrier(image);
-				cmd->_d3d_cmd_list->ResourceBarrier(1, &barrier);
-			}
-			return;
-		}
-		D3D12_RESOURCE_BARRIER barrier =
-		    crgpu_d3d12_transition(image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, image->_current_state, after[0]);
-		cmd->_d3d_cmd_list->ResourceBarrier(1, &barrier);
-		image->_current_state = after[0];
-		return;
+    D3D12_TEXTURE_BARRIER out[2]) {
+	const CRGPU_COMMAND_LIST_TYPE type = cmd->_allocator->_type;
+	const bool storage                 = (image->_desc.usage & CRGPU_IMAGE_USAGE_STORAGE) != 0;
+	const UINT planes                  = crgpu_d3d12_format_plane_count(image->_d3d_resource_desc.Format);
+	// Two equal layouts: a storage image's GENERAL is the header's ordering
+	// barrier, UNORDERED_ACCESS to UNORDERED_ACCESS with the row's access and
+	// sync both sides; TRANSFER_DST orders copies and blits (card S109), the
+	// row's COMMON, COPY_DEST and SYNC_COPY both sides, a COPY to COPY
+	// barrier with no discard; any other pair does nothing.
+	const bool ordering = old_layout == new_layout;
+	if (ordering && !(old_layout == CRGPU_IMAGE_LAYOUT_GENERAL && storage) && old_layout != CRGPU_IMAGE_LAYOUT_TRANSFER_DST)
+		return 0;
+	// A mixed depth layout on either side moves each plane by its own row.
+	const bool split = planes == 2 && (crgpu_d3d12_layout_is_mixed(old_layout) || crgpu_d3d12_layout_is_mixed(new_layout));
+	const UINT count = split ? 2 : 1;
+	for (UINT i = 0; i < count; ++i) {
+		const crgpu_d3d12_texture_side before = crgpu_d3d12_texture_side_of(old_layout, i, type, storage, true);
+		const crgpu_d3d12_texture_side after  = crgpu_d3d12_texture_side_of(new_layout, i, type, storage, false);
+		if (!before.recordable || !after.recordable)
+			return 0;
+		D3D12_TEXTURE_BARRIER &b              = out[i];
+		b                                     = {};
+		b.SyncBefore                          = before.sync;
+		b.SyncAfter                           = after.sync;
+		b.AccessBefore                        = before.access;
+		b.AccessAfter                         = after.access;
+		b.LayoutBefore                        = before.layout;
+		b.LayoutAfter                         = after.layout;
+		b.pResource                           = image->_d3d_resource.Get();
+		b.Subresources.IndexOrFirstMipLevel   = mip0;
+		b.Subresources.NumMipLevels           = mips;
+		b.Subresources.FirstArraySlice        = layer0;
+		b.Subresources.NumArraySlices         = layers;
+		b.Subresources.FirstPlane             = split ? i : 0;
+		b.Subresources.NumPlanes              = split ? 1 : planes;
+		// Out of UNDEFINED the contents are the caller's to lose, and a
+		// discard initialises the compression metadata a render target,
+		// depth or storage image has; a copy list makes no transition and
+		// takes none.
+		b.Flags = old_layout == CRGPU_IMAGE_LAYOUT_UNDEFINED && type != CRGPU_COMMAND_LIST_TYPE_COPY ? D3D12_TEXTURE_BARRIER_FLAG_DISCARD
+		                                                                                              : D3D12_TEXTURE_BARRIER_FLAG_NONE;
 	}
-
-	eq::array<D3D12_RESOURCE_BARRIER> &barriers = cmd->_scratch_barriers;
-	barriers.clear();
-	// One more than the transitions, for the ordering barrier below.
-	if (barriers.reserve((size_t)mips * layers * planes + 1) != EQ_SUCCESS || !crgpu_d3d12_track_subresources(image)) {
-		printf("crgpu: %s - out of memory building barriers; nothing recorded\n", call);
-		return;
-	}
-	for (UINT plane = 0; plane < planes; ++plane) {
-		for (UINT layer = layer0; layer < layer0 + layers; ++layer) {
-			for (UINT mip = mip0; mip < mip0 + mips; ++mip) {
-				const UINT index               = D3D12CalcSubresource(mip, layer, plane, mipLevels, arraySize);
-				D3D12_RESOURCE_STATES &tracked = image->_subresource_states.data[index];
-				if (tracked == after[plane])
-					continue;
-				// Room was made above, so the push can't fail.
-				(void)barriers.push(crgpu_d3d12_transition(image, index, tracked, after[plane]));
-				tracked = after[plane];
-			}
-		}
-	}
-	// Nothing had to move and it is in the storage state: the header's
-	// ordering barrier.
-	if (barriers.empty() && !split && after[0] == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-		(void)barriers.push(crgpu_d3d12_uav_barrier(image));
-	if (!barriers.empty())
-		cmd->_d3d_cmd_list->ResourceBarrier((UINT)barriers.size(), barriers.data);
-	crgpu_d3d12_untrack_if_uniform(image);
+	return count;
 }
 
-static void crgpu_d3d12_resource_barrier(
+void crgpu_d3d12___record_texture_barriers(crgpu_command_list_d3d12 *cmd, const D3D12_TEXTURE_BARRIER *barriers, UINT count) {
+	if (count == 0)
+		return;
+	D3D12_BARRIER_GROUP group = {};
+	group.Type                = D3D12_BARRIER_TYPE_TEXTURE;
+	group.NumBarriers         = count;
+	group.pTextureBarriers    = barriers;
+	cmd->_d3d_cmd_list->Barrier(1, &group);
+}
+
+// A resolve's barrier (card A4) of one subresource of [resource] (mip
+// [mip], layer [layer], plane 0): between [attachment_layout] (the
+// attachment's: DEPTH_STENCIL_WRITE for [depth], else RENDER_TARGET) and [resolve_layout]
+// (RESOLVE_DEST, or RESOLVE_SOURCE), towards it when [to_resolve], back
+// otherwise. The attachment's side waits for, or is waited for by, the
+// attachment's work; the resolve's, SYNC_RESOLVE.
+static D3D12_TEXTURE_BARRIER crgpu_d3d12_resolve_barrier(
+    ID3D12Resource *resource,
+    UINT mip,
+    UINT layer,
+    D3D12_BARRIER_LAYOUT attachment_layout,
+    bool depth,
+    bool to_resolve,
+    D3D12_BARRIER_LAYOUT resolve_layout,
+    bool destination) {
+	const D3D12_BARRIER_ACCESS attachment_access =
+	    depth ? D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ : D3D12_BARRIER_ACCESS_RENDER_TARGET;
+	const D3D12_BARRIER_SYNC attachment_sync = depth ? D3D12_BARRIER_SYNC_DEPTH_STENCIL : D3D12_BARRIER_SYNC_RENDER_TARGET;
+	const D3D12_BARRIER_ACCESS resolve_access = destination ? D3D12_BARRIER_ACCESS_RESOLVE_DEST : D3D12_BARRIER_ACCESS_RESOLVE_SOURCE;
+	D3D12_TEXTURE_BARRIER b             = {};
+	b.SyncBefore                        = to_resolve ? attachment_sync : D3D12_BARRIER_SYNC_RESOLVE;
+	b.SyncAfter                         = to_resolve ? D3D12_BARRIER_SYNC_RESOLVE : attachment_sync;
+	b.AccessBefore                      = to_resolve ? attachment_access : resolve_access;
+	b.AccessAfter                       = to_resolve ? resolve_access : attachment_access;
+	b.LayoutBefore                      = to_resolve ? attachment_layout : resolve_layout;
+	b.LayoutAfter                       = to_resolve ? resolve_layout : attachment_layout;
+	b.pResource                         = resource;
+	b.Subresources.IndexOrFirstMipLevel = mip;
+	b.Subresources.NumMipLevels         = 1;
+	b.Subresources.FirstArraySlice      = layer;
+	b.Subresources.NumArraySlices       = 1;
+	b.Subresources.FirstPlane           = 0;
+	b.Subresources.NumPlanes            = 1;
+	b.Flags                             = D3D12_TEXTURE_BARRIER_FLAG_NONE;
+	return b;
+}
+
+// The whole of [image] from [old_layout] to [new_layout].
+static void crgpu_d3d12_image_barrier_whole(
     crgpu_command_list_d3d12 *cmd,
     crgpu_image_d3d12 *image,
+    CRGPU_IMAGE_LAYOUT old_layout,
     CRGPU_IMAGE_LAYOUT new_layout) {
-	crgpu_d3d12_move_subresources(cmd, image, 0, image->_desc.mip_levels, 0, image->_desc.array_layers, new_layout,
-	                              "crgpu_command_list_image_barrier");
+	D3D12_TEXTURE_BARRIER barriers[2];
+	const UINT count = crgpu_d3d12___texture_barriers(cmd, image, 0, image->_desc.mip_levels, 0, image->_desc.array_layers, old_layout, new_layout,
+	                                                  barriers);
+	crgpu_d3d12___record_texture_barriers(cmd, barriers, count);
 }
 
 extern "C" {
@@ -239,14 +264,13 @@ void crgpu_command_list_image_barrier(
     crgpu_image image,
     CRGPU_IMAGE_LAYOUT old_layout,
     CRGPU_IMAGE_LAYOUT new_layout) {
-	(void)old_layout;
 	if (!cmd || !image)
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_image_barrier", "cmd"))
 		return;
 	if (CR_STALE(image, "crgpu_command_list_image_barrier", "image"))
 		return;
-	crgpu_d3d12_resource_barrier(cmd, image, new_layout);
+	crgpu_d3d12_image_barrier_whole(cmd, image, old_layout, new_layout);
 }
 
 void crgpu_command_list_image_barrier_view(
@@ -254,7 +278,6 @@ void crgpu_command_list_image_barrier_view(
     crgpu_image_view image_view,
     CRGPU_IMAGE_LAYOUT old_layout,
     CRGPU_IMAGE_LAYOUT new_layout) {
-	(void)old_layout;
 	if (!cmd || !image_view)
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_image_barrier_view", "cmd"))
@@ -263,7 +286,7 @@ void crgpu_command_list_image_barrier_view(
 		return;
 	if (!image_view->_image)
 		return;
-	crgpu_d3d12_resource_barrier(cmd, image_view->_image, new_layout);
+	crgpu_d3d12_image_barrier_whole(cmd, image_view->_image, old_layout, new_layout);
 }
 
 void crgpu_command_list_image_barrier_subresource(
@@ -272,7 +295,6 @@ void crgpu_command_list_image_barrier_subresource(
     const crgpu_image_view_desc_subresource_range *range,
     CRGPU_IMAGE_LAYOUT old_layout,
     CRGPU_IMAGE_LAYOUT new_layout) {
-	(void)old_layout;
 	if (!cmd || !image || !range)
 		return;
 	if (CR_STALE(cmd, "crgpu_command_list_image_barrier_subresource", "cmd"))
@@ -291,9 +313,16 @@ void crgpu_command_list_image_barrier_subresource(
 		return;
 	if (range->array_layer_count > arraySize - range->base_array_layer)
 		return;
+	// A range of no mips or no layers moves nothing. D3D12 would read
+	// NumMipLevels 0 as "IndexOrFirstMipLevel is a subresource index",
+	// another subresource.
+	if (range->mip_level_count == 0 || range->array_layer_count == 0)
+		return;
 
-	crgpu_d3d12_move_subresources(cmd, image, (UINT)range->base_mip_level, (UINT)range->mip_level_count, (UINT)range->base_array_layer,
-	                              (UINT)range->array_layer_count, new_layout, "crgpu_command_list_image_barrier_subresource");
+	D3D12_TEXTURE_BARRIER barriers[2];
+	const UINT count = crgpu_d3d12___texture_barriers(cmd, image, (UINT)range->base_mip_level, (UINT)range->mip_level_count,
+	                                                  (UINT)range->base_array_layer, (UINT)range->array_layer_count, old_layout, new_layout, barriers);
+	crgpu_d3d12___record_texture_barriers(cmd, barriers, count);
 }
 
 // A copy's buffer offset is a placed footprint's Offset, whatever the
@@ -759,14 +788,16 @@ void crgpu_command_list_begin_rendering(
 		}
 	}
 
-	// The resolves (card A4): each destination subresource from its tracked
-	// state (the attachment's, by the contract) to RESOLVE_DEST, back after
-	// the pass. A pass through BeginRenderPass resolves in the ending access
-	// (AVERAGE for colour, the mode for depth); the source stays in its
-	// attachment state, and its own contents are kept only with STORE.
+	// The resolves (card A4): each destination subresource from the
+	// attachment's layout, which crgpu_rendering_resolve_desc promises it is
+	// in when the pass begins, to RESOLVE_DEST, back after the pass (card
+	// S108: from the contract, not from a tracked state). A pass through
+	// BeginRenderPass resolves in the ending access (AVERAGE for colour, the
+	// mode for depth); the source stays in its attachment layout, and its
+	// own contents are kept only with STORE.
 	cmd->_resolve_count = 0;
 	if (resolve) {
-		D3D12_RESOURCE_BARRIER barriers[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
+		D3D12_TEXTURE_BARRIER barriers[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
 		for (UINT i = 0; i <= colorCount; ++i) {
 			const bool depth = i == colorCount;
 			const crgpu_image_view_d3d12 *src =
@@ -776,20 +807,24 @@ void crgpu_command_list_begin_rendering(
 			if (!dst)
 				continue;
 			crgpu_image_d3d12 *dstImage = dst->_image;
-			const UINT dstIndex = D3D12CalcSubresource(dst->_desc.subresource_range.base_mip_level, dst->_desc.subresource_range.base_array_layer, 0,
-			                                           dstImage->_desc.mip_levels, dstImage->_desc.array_layers);
+			const UINT dstMip           = (UINT)dst->_desc.subresource_range.base_mip_level;
+			const UINT dstLayer         = (UINT)dst->_desc.subresource_range.base_array_layer;
+			const UINT dstIndex         = D3D12CalcSubresource(dstMip, dstLayer, 0, dstImage->_desc.mip_levels, dstImage->_desc.array_layers);
 			const UINT n                                   = cmd->_resolve_count++;
 			crgpu_command_list_d3d12::resolve &r           = cmd->_resolves[n];
 			r.src                                          = src->_image->_d3d_resource.Get();
 			r.dst                                          = dstImage->_d3d_resource.Get();
+			r.dst_mip                                      = dstMip;
+			r.dst_layer                                    = dstLayer;
 			r.dst_subresource                              = dstIndex;
-			r.src_state                                    = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
-			r.dst_state = dstImage->_subresource_states.empty() ? dstImage->_current_state : dstImage->_subresource_states.data[dstIndex];
-			r.format    = depth ? src->_d3d_view_desc._dsv.Format : src->_d3d_view_desc._rtv.Format;
-			r.mode      = !depth                                                      ? D3D12_RESOLVE_MODE_AVERAGE
-			              : resolve->depth_resolve_mode == CRGPU_RESOLVE_MODE_MIN ? D3D12_RESOLVE_MODE_MIN
-			                                                                      : D3D12_RESOLVE_MODE_MAX;
-			barriers[n] = crgpu_d3d12_transition(dstImage, dstIndex, r.dst_state, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+			r.depth                                        = depth;
+			r.src_layout = depth ? D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE : D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+			r.dst_layout = r.src_layout;
+			r.format     = depth ? src->_d3d_view_desc._dsv.Format : src->_d3d_view_desc._rtv.Format;
+			r.mode       = !depth                                                      ? D3D12_RESOLVE_MODE_AVERAGE
+			               : resolve->depth_resolve_mode == CRGPU_RESOLVE_MODE_MIN ? D3D12_RESOLVE_MODE_MIN
+			                                                                       : D3D12_RESOLVE_MODE_MAX;
+			barriers[n] = crgpu_d3d12_resolve_barrier(r.dst, dstMip, dstLayer, r.dst_layout, depth, true, D3D12_BARRIER_LAYOUT_RESOLVE_DEST, true);
 
 			D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS &region = cmd->_resolve_regions[n];
 			region.SrcSubresource                                                = 0;
@@ -810,8 +845,7 @@ void crgpu_command_list_begin_rendering(
 			ending->Resolve.ResolveMode             = r.mode;
 			ending->Resolve.PreserveResolveSource   = keep ? TRUE : FALSE;
 		}
-		if (cmd->_resolve_count)
-			cmdList->ResourceBarrier(cmd->_resolve_count, barriers);
+		crgpu_d3d12___record_texture_barriers(cmd, barriers, cmd->_resolve_count);
 	}
 
 	// The pass's start, written before it begins; its end after it ends.
@@ -881,39 +915,29 @@ void crgpu_command_list_end_rendering(crgpu_command_list cmd) {
 	// it was in at the begin.
 	if (cmd->_resolve_count) {
 		ID3D12GraphicsCommandList4 *cmdList = cmd->_d3d_cmd_list.Get();
-		D3D12_RESOURCE_BARRIER barriers[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
+		D3D12_TEXTURE_BARRIER barriers[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
 		if (!cmd->_using_render_pass) {
-			for (UINT n = 0; n < cmd->_resolve_count; ++n) {
-				D3D12_RESOURCE_BARRIER &b = barriers[n];
-				b                         = {};
-				b.Type                    = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-				b.Transition.pResource    = cmd->_resolves[n].src;
-				b.Transition.StateBefore  = cmd->_resolves[n].src_state;
-				b.Transition.StateAfter   = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
-				b.Transition.Subresource  = 0;
-			}
-			cmdList->ResourceBarrier(cmd->_resolve_count, barriers);
+			// Each source's first mip, layer and plane, from its attachment
+			// layout to RESOLVE_SOURCE and back around the resolves.
+			for (UINT n = 0; n < cmd->_resolve_count; ++n)
+				barriers[n] =
+				    crgpu_d3d12_resolve_barrier(cmd->_resolves[n].src, 0, 0, cmd->_resolves[n].src_layout, cmd->_resolves[n].depth, true, D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE, false);
+			crgpu_d3d12___record_texture_barriers(cmd, barriers, cmd->_resolve_count);
 			for (UINT n = 0; n < cmd->_resolve_count; ++n) {
 				const crgpu_command_list_d3d12::resolve &r = cmd->_resolves[n];
 				D3D12_RECT rect                            = cmd->_resolve_regions[n].SrcRect;
 				cmdList->ResolveSubresourceRegion(r.dst, r.dst_subresource, 0, 0, r.src, 0, &rect, r.format, r.mode);
 			}
-			for (UINT n = 0; n < cmd->_resolve_count; ++n) {
-				barriers[n].Transition.StateBefore = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
-				barriers[n].Transition.StateAfter  = cmd->_resolves[n].src_state;
-			}
-			cmdList->ResourceBarrier(cmd->_resolve_count, barriers);
+			for (UINT n = 0; n < cmd->_resolve_count; ++n)
+				barriers[n] =
+				    crgpu_d3d12_resolve_barrier(cmd->_resolves[n].src, 0, 0, cmd->_resolves[n].src_layout, cmd->_resolves[n].depth, false, D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE, false);
+			crgpu_d3d12___record_texture_barriers(cmd, barriers, cmd->_resolve_count);
 		}
 		for (UINT n = 0; n < cmd->_resolve_count; ++n) {
-			D3D12_RESOURCE_BARRIER &b = barriers[n];
-			b                         = {};
-			b.Type                    = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-			b.Transition.pResource    = cmd->_resolves[n].dst;
-			b.Transition.StateBefore  = D3D12_RESOURCE_STATE_RESOLVE_DEST;
-			b.Transition.StateAfter   = cmd->_resolves[n].dst_state;
-			b.Transition.Subresource  = cmd->_resolves[n].dst_subresource;
+			const crgpu_command_list_d3d12::resolve &r = cmd->_resolves[n];
+			barriers[n] = crgpu_d3d12_resolve_barrier(r.dst, r.dst_mip, r.dst_layer, r.dst_layout, r.depth, false, D3D12_BARRIER_LAYOUT_RESOLVE_DEST, true);
 		}
-		cmdList->ResourceBarrier(cmd->_resolve_count, barriers);
+		crgpu_d3d12___record_texture_barriers(cmd, barriers, cmd->_resolve_count);
 		cmd->_resolve_count = 0;
 	}
 	if (cmd->_end_timestamp_heap) {

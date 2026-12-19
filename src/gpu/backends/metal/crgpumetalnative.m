@@ -100,13 +100,6 @@ id<MTLSharedEvent> crgpu_get_mtl_shared_event(crgpu_fence fence) {
 	return fence_metal->_shared_event_mtl;
 }
 
-id<MTLEvent> crgpu_get_mtl_event_from_semaphore(crgpu_semaphore semaphore) {
-	crgpu_semaphore_metal *semaphore_metal = (crgpu_semaphore_metal *)semaphore;
-	if (!semaphore_metal)
-		return nil;
-	return semaphore_metal->_event_mtl;
-}
-
 MTLPixelFormat crgpu_get_mtl_swap_chain_format(crgpu_swap_chain swap_chain) {
 	crgpu_swap_chain_metal *swap_chain_metal = (crgpu_swap_chain_metal *)swap_chain;
 	if (!swap_chain_metal)

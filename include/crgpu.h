@@ -321,8 +321,6 @@ typedef struct crgpu_shader_module_t *crgpu_shader_module;
 typedef struct crgpu_compute_pipeline_t *crgpu_compute_pipeline;
 /** Opaque handle to a window surface a swap chain presents to. */
 typedef struct crgpu_surface_t *crgpu_surface;
-/** Opaque handle to a semaphore, for GPU-to-GPU synchronization. */
-typedef struct crgpu_semaphore_t *crgpu_semaphore;
 /** Opaque handle to a fence, for CPU-to-GPU synchronization. */
 typedef struct crgpu_fence_t *crgpu_fence;
 /** Opaque handle to a set of GPU timestamps, written as rendering passes start and end. */
@@ -697,7 +695,7 @@ enum {
 /**
  * @brief One pool of queues, as CRGPU_ADAPTER_PROPERTIES lists them.
  */
-/* Frozen: an array element, held by value in CRGPU_ADAPTER_PROPERTIES. It never changes; a new need gets a new type. */
+/* Frozen: an array element, an element of the adapter's array CRGPU_ADAPTER_PROPERTIES points to. It never changes; a new need gets a new type. */
 typedef struct CRGPU_QUEUE_POOL {
 	/** The kinds made from this pool. Every kind is in exactly one pool. */
 	CRGPU_QUEUE_KINDS kinds;
@@ -911,11 +909,18 @@ typedef struct CRGPU_ADAPTER_PROPERTIES {
 	 */
 	uint32_t max_samplers;
 
-	/** The pools a device's queues come from, #queue_pool_count of them (1
-	 * to 3). Vulkan: one per family the rule in crgpu_device_desc picks.
-	 * D3D12 and Metal: three, one kind each. */
-	CRGPU_QUEUE_POOL queue_pools[3];
-	/** The number of entries of #queue_pools in use. */
+	/** The pools a device's queues come from, #queue_pool_count of them:
+	 * the adapter's own array, made when the instance listed its adapters
+	 * and never changed (as crgpu_adapter_enumerate() hands out the
+	 * instance's), valid until the instance is destroyed; do not free it.
+	 * Every queue kind the backend makes is in exactly one pool. How many
+	 * there are is the API's: Vulkan one per queue family the device desc's
+	 * rule takes kinds from; D3D12 and Metal three, one kind each. A kind
+	 * added later adds pools here, with no change to the struct.
+	 * @warning A copy of the properties kept past the instance's life
+	 * points at freed memory. Since 0.7.0 a pointer (card S11 a). */
+	const CRGPU_QUEUE_POOL *queue_pools;
+	/** The number of entries of #queue_pools, 1 or more. */
 	uint32_t queue_pool_count;
 
 	/*
@@ -1064,7 +1069,8 @@ typedef struct CRGPU_RAY_QUERY_LIMITS {
  * neither sorts nor filters it by preference. An adapter is listed only if a
  * device can be created on it (Vulkan: the physical device's `apiVersion`
  * is 1.3 or later; D3D12: a device of feature level 12_0 can be created on
- * it; Metal: the GPU is in `MTLGPUFamilyMetal3`). Software adapters are
+ * it, and it supports enhanced barriers
+ * (`D3D12_FEATURE_DATA_D3D12_OPTIONS12::EnhancedBarriersSupported`); Metal: the GPU is in `MTLGPUFamilyMetal3`). Software adapters are
  * listed, with CRGPU_ADAPTER_TYPE_SOFTWARE. No adapter is a count of 0, not
  * a failure.
  *
@@ -1511,7 +1517,7 @@ CR_RESULT crgpu_command_queue_get(
  *
  * Performs no synchronization with a swap chain; use
  * crgpu_command_queue_submit_lists_synced() when rendering to one, or
- * crgpu_command_queue_submit() to name the semaphores and fence yourself.
+ * crgpu_command_queue_submit() to wait on fences and signal one yourself.
  *
  * A queue is an object of its own, used by one caller at a time on every
  * backend (@ref cr_threads "Threads"), and independent of its device and
@@ -1587,19 +1593,26 @@ typedef struct crgpu_submit_desc {
 	/** Number of elements in cmd_lists. */
 	uint32_t cmd_list_count;
 
-	/** GPU-to-GPU sync: semaphores to wait on before executing. */
-	crgpu_semaphore *wait_semaphores;
-	/** Number of elements in wait_semaphores. */
-	uint32_t wait_semaphore_count;
 	/**
-	 * One CRGPU_PIPELINE_STAGE mask per wait semaphore. Required when
-	 * wait_semaphore_count > 0.
+	 * GPU-to-GPU sync: fences this submission waits on, each until it
+	 * reaches its value in #wait_fence_values, before any of its commands
+	 * runs. A fence may be waited on by any queue of its device. The
+	 * submission that signals a value is submitted before any submission
+	 * that waits on it: waiting on a value nothing has been asked to signal
+	 * is outside the contract (Vulkan, D3D12 and Metal each allow it, with
+	 * rules that differ; a value never signaled stops the queue for good).
+	 * Vulkan: a timeline semaphore wait at
+	 * VK_PIPELINE_STAGE_ALL_COMMANDS_BIT (the backend submits with
+	 * vkQueueSubmit); D3D12: ID3D12CommandQueue::Wait; Metal: the waits
+	 * encoded in a command buffer of their own, holding nothing else,
+	 * committed ahead of the lists' buffers on the same queue. Borrowed for
+	 * the call. Since 0.7.0 (card S11 f, in place of the semaphores).
 	 */
-	uint32_t *wait_stage_masks;
-	/** GPU-to-GPU sync: semaphores to signal when execution completes. */
-	crgpu_semaphore *signal_semaphores;
-	/** Number of elements in signal_semaphores. */
-	uint32_t signal_semaphore_count;
+	crgpu_fence *wait_fences;
+	/** One value per entry of #wait_fences. Borrowed for the call. */
+	const uint64_t *wait_fence_values;
+	/** Number of entries of #wait_fences and #wait_fence_values. */
+	uint32_t wait_fence_count;
 
 	/**
 	 * CPU-to-GPU sync: fence to signal when execution completes. Optional,
@@ -1622,7 +1635,8 @@ typedef struct crgpu_submit_desc {
 	 * crgpu_command_queue_submit_lists_synced() does - it waits for the acquired
 	 * image and signals what crgpu_swap_chain_present() and the next
 	 * crgpu_swap_chain_acquire_next_image() wait on - in addition to the
-	 * semaphores and the fence above.
+	 * fence waits and the fence above. The swap chain's own sync stays
+	 * inside it.
 	 */
 	crgpu_swap_chain swap_chain;
 } crgpu_submit_desc;
@@ -1631,9 +1645,9 @@ typedef struct crgpu_submit_desc {
  * @brief Submits command lists with caller-chosen synchronization.
  *
  * @param[in] queue Queue to submit to.
- * @param[in] desc  Command lists to submit, the semaphores to wait on and
- *                  signal, the fence to signal and the value to signal it
- *                  to, and the swap chain to synchronize with.
+ * @param[in] desc  Command lists to submit, the fences and values to wait
+ *                  on, the fence to signal and the value to signal it to,
+ *                  and the swap chain to synchronize with.
  *
  * @retval CR_SUCCESS The command lists were submitted.
  * @retval CR_RESULT_GPU_INVALID_COMMAND_QUEUE `queue` is NULL.
@@ -1643,6 +1657,11 @@ typedef struct crgpu_submit_desc {
  * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL.
  * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST `desc->cmd_lists` is NULL.
  * @retval CR_RESULT_ZERO_SIZE `desc->cmd_list_count` is 0.
+ * @retval CR_RESULT_GPU_INVALID_FENCE `desc->wait_fence_count` is not 0 and
+ *         `desc->wait_fences` or `desc->wait_fence_values` is NULL, or an
+ *         entry of `desc->wait_fences` is NULL (or, in a Debug build,
+ *         destroyed). A fence of another device is outside the contract, as
+ *         `signal_fence` of another device is (no check, no result).
  * @retval CR_RESULT_GPU_DEVICE_LOST The device was lost: nothing is
  *         submitted.
  * @return Another CR_RESULT if the backend fails, such as
@@ -1959,31 +1978,6 @@ CR_RESULT crgpu_fence_wait(
     uint64_t timeout_ns);
 
 /**
- * @brief Creates a binary semaphore for GPU-to-GPU synchronization.
- *
- * @param[in]  device        Device that owns the semaphore.
- * @param[out] out_semaphore Receives the new semaphore on success.
- *
- * @retval CR_SUCCESS The semaphore was created.
- * @retval CR_RESULT_GPU_INVALID_DEVICE `device` is NULL.
- * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_semaphore` is NULL.
- * @return Another CR_RESULT if the backend fails, such as
- *         CR_RESULT_OUT_OF_MEMORY or CR_RESULT_API_SPECIFIC_FAILURE.
- *
- * @see crgpu_semaphore_destroy()
- */
-CR_RESULT crgpu_semaphore_create(
-    crgpu_device device,
-    crgpu_semaphore *out_semaphore);
-
-/**
- * @brief Destroys a semaphore.
- *
- * @param[in] semaphore Semaphore to destroy.
- */
-void crgpu_semaphore_destroy(crgpu_semaphore semaphore);
-
-/**
  * @brief The kind of memory a buffer is allocated in.
  *
  * One value, not a bitmask. Each kind is a contract that holds on every
@@ -2070,9 +2064,13 @@ enum {
 	 * only thing the GPU does with it is copy into it
 	 * (crgpu_command_list_copy_buffer(), crgpu_command_list_copy_image_to_buffer()). The
 	 * CPU invalidates and reads through the mapping; writing through it is
-	 * outside the contract. The buffer is never given to
-	 * crgpu_command_list_pipeline_barrier(): it is a copy destination from creation
-	 * on.
+	 * outside the contract. It is a copy destination from creation on, and
+	 * is given to crgpu_command_list_pipeline_barrier() only in an entry
+	 * from CRGPU_RESOURCE_STATE_COPY_DEST to COPY_DEST, between two copies
+	 * into the same bytes of it: in one submission, or in a later one the
+	 * caller hasn't waited for. It is never in COMMON: crgpu_buffer_barrier's
+	 * rules for a submission's first barrier don't apply to it, and an entry
+	 * naming COMMON for it is outside the contract.
 	 *
 	 * Vulkan: a memory type with `VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT`, one
 	 * that is also `VK_MEMORY_PROPERTY_HOST_CACHED_BIT` if the buffer can
@@ -2628,11 +2626,16 @@ typedef struct CRGPU_DEPTH_STENCIL_VALUE {
 
 /**
  * @brief The value an image is expected to be cleared to: a color, or a
- * depth/stencil pair, depending on `format`.
+ * depth/stencil pair, depending on the format it is taken in; a `format` of
+ * CRGPU_FORMAT_UNKNOWN names none.
  */
 /* Frozen: a value, held by value in crgpu_image_desc. It never changes; a new need gets a new type. */
 typedef struct CRGPU_CLEAR_VALUE {
-	/** The format the value is for. */
+	/**
+	 * The format the value is for, or CRGPU_FORMAT_UNKNOWN to name no value.
+	 * Where a call takes the value as optional (crgpu_image_desc::clear_value),
+	 * UNKNOWN is how none is named, so a zeroed CRGPU_CLEAR_VALUE names none.
+	 */
 	CRGPU_FORMAT format;
 	union {
 		/** RGBA, for a color format. */
@@ -2669,10 +2672,27 @@ typedef struct crgpu_image_desc {
 	CRGPU_IMAGE_TYPE type;
 
 	/**
-	 * The value an attachment will most often be cleared to. D3D12 creates
-	 * a color or depth/stencil attachment with it as the optimized clear
-	 * value, taking the format from #format and not from
-	 * CRGPU_CLEAR_VALUE::format. Vulkan and Metal do not read it.
+	 * A hint of speed: the value an attachment will most often be cleared
+	 * to, or none. Never a value any clear uses, and it changes no result:
+	 * what an image is cleared to is the pass's
+	 * (crgpu_color_attachment_desc::clear_color,
+	 * crgpu_depth_attachment_desc::clear_depth and ::clear_stencil) or the
+	 * clear call's (crgpu_command_list_clear_color_attachment(),
+	 * crgpu_command_list_clear_depth_attachment()), on every backend.
+	 * - A CRGPU_CLEAR_VALUE::format of CRGPU_FORMAT_UNKNOWN names none: a
+	 *   zeroed desc names none.
+	 * - Any other format names a value, the color for a color #format and
+	 *   the depth and stencil for a depth/stencil one, taken in #format
+	 *   (the value's own format is not otherwise read).
+	 * - Read only for an image whose usage has
+	 *   CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT or
+	 *   CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT. No backend refuses a
+	 *   desc for it.
+	 *
+	 * Today only D3D12 takes the hint, as the image's optimized clear value:
+	 * it may clear faster to exactly the value named, and a clear to another
+	 * value, or of an image with none named, may be slower, and D3D12's
+	 * debug layer may warn of it. Vulkan and Metal have no such hint.
 	 */
 	CRGPU_CLEAR_VALUE clear_value;
 
@@ -2785,7 +2805,8 @@ typedef struct crgpu_image_multisample_desc {
  * storage view, a draw that loads, a copy out, a read in a shader) reads or
  * leaves behind is undefined. (D3D12 requires a render target or
  * depth/stencil resource whose memory isn't zeroed to be initialized by a
- * clear, a full copy or a discard before any other use.)
+ * clear, a full copy or a discard, which a barrier from UNDEFINED records on
+ * a direct or compute list, before any other use.)
  *
  * @param[in]  device    Device the image is allocated on.
  * @param[in]  desc      Image configuration.
@@ -3485,7 +3506,9 @@ typedef uint32_t CRGPU_IMAGE_LAYOUT;
 enum {
 	/**
 	 * No layout: what a new image is in. As the old layout of a barrier, it
-	 * says the image's contents need not be kept.
+	 * says the contents of what the barrier moves need not be kept: after the
+	 * barrier they are undefined, whatever layout they were in. Never a new
+	 * layout.
 	 */
 	CRGPU_IMAGE_LAYOUT_UNDEFINED                        = 0,
 	/**
@@ -3508,7 +3531,12 @@ enum {
 	CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY                 = 4,
 	/** The source of a copy or blit. */
 	CRGPU_IMAGE_LAYOUT_TRANSFER_SRC                     = 5,
-	/** The destination of a copy or blit. */
+	/**
+	 * The destination of a copy or blit.
+	 *
+	 * A barrier whose old and new layouts are both this is not a no-op: see
+	 * crgpu_command_list_image_barrier().
+	 */
 	CRGPU_IMAGE_LAYOUT_TRANSFER_DST                     = 6,
 	/** Ready to present: what a swap chain image is handed back in. */
 	CRGPU_IMAGE_LAYOUT_PRESENT_SRC                      = 7,
@@ -3524,9 +3552,8 @@ enum {
 	 * names this layout (crgpu_descriptor_image_info::image_layout).
 	 *
 	 * Maps to: VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL (Vulkan);
-	 * D3D12_RESOURCE_STATE_DEPTH_READ with PIXEL_SHADER_RESOURCE and
-	 * NON_PIXEL_SHADER_RESOURCE (D3D12); nothing on Metal, which has no
-	 * layouts. Since 0.7.0 (card A11).
+	 * D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ (D3D12); nothing on
+	 * Metal, which has no layouts. Since 0.7.0 (card A11).
 	 */
 	CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY          = 8,
 	/**
@@ -3537,9 +3564,9 @@ enum {
 	 * CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT.
 	 *
 	 * Maps to: VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
-	 * (Vulkan); the depth plane in DEPTH_READ with the two shader-resource
-	 * states and the stencil plane in DEPTH_WRITE (D3D12); nothing on
-	 * Metal. Since 0.7.0 (card A11).
+	 * (Vulkan); the depth plane in D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ
+	 * and the stencil plane in D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE
+	 * (D3D12); nothing on Metal. Since 0.7.0 (card A11).
 	 */
 	CRGPU_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT = 9,
 	/**
@@ -3549,9 +3576,9 @@ enum {
 	 * CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT.
 	 *
 	 * Maps to: VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL
-	 * (Vulkan); the depth plane in DEPTH_WRITE and the stencil plane in
-	 * DEPTH_READ with the two shader-resource states (D3D12); nothing on
-	 * Metal. Since 0.7.0 (card A11).
+	 * (Vulkan); the depth plane in D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE
+	 * and the stencil plane in D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ
+	 * (D3D12); nothing on Metal. Since 0.7.0 (card A11).
 	 */
 	CRGPU_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY = 10,
 };
@@ -3575,19 +3602,33 @@ enum {
  *   them, use crgpu_command_list_image_barrier_subresource(); once that has left
  *   them in different layouts, this call's `old_layout` can no longer be
  *   true of all of them, and the caller moves each range from its own.
- * - `old_layout` is the layout the image is in, or
- *   CRGPU_IMAGE_LAYOUT_UNDEFINED to say its contents need not be kept.
+ * - `old_layout` is the layout the image is in when the barrier
+ *   executes, or CRGPU_IMAGE_LAYOUT_UNDEFINED to say its contents need
+ *   not be kept. That is the layout the barrier before it left it in, in
+ *   the order the GPU runs them: recording order within a list, the
+ *   lists' order within a submission, the submissions' order on the
+ *   queue, and across queues the order the caller's fence waits make.
+ *   A list recorded and never submitted moves nothing. Every
+ *   backend takes `old_layout` as given and keeps no layout of its own;
+ *   a barrier naming a layout the image isn't in (other than UNDEFINED)
+ *   is undefined, not corrected.
  * - A barrier from CRGPU_IMAGE_LAYOUT_GENERAL to
  *   CRGPU_IMAGE_LAYOUT_GENERAL is not a no-op. It moves the image
  *   nowhere and orders its accesses: every write a shader made to it
  *   through a storage slot before the barrier is complete before any read
  *   or write after it. It is the caller's to record between two draws or
  *   dispatches when the second reads or overwrites what the first wrote.
+ *   A barrier from CRGPU_IMAGE_LAYOUT_TRANSFER_DST to
+ *   CRGPU_IMAGE_LAYOUT_TRANSFER_DST is not a no-op either: it orders the
+ *   image's copies and blits, as an entry from CRGPU_RESOURCE_STATE_COPY_DEST to
+ *   COPY_DEST does (crgpu_command_list_pipeline_barrier()), for the mip
+ *   levels and array layers the call moves.
  *   A barrier between any other two equal layouts does nothing.
  *
  * @param[in] cmd        Command list being recorded.
  * @param[in] image      Image whose layout is changed.
- * @param[in] old_layout Layout the image is in now.
+ * @param[in] old_layout Layout the image is in when the barrier executes,
+ *                       or CRGPU_IMAGE_LAYOUT_UNDEFINED.
  * @param[in] new_layout Layout to transition into.
  */
 void crgpu_command_list_image_barrier(
@@ -3600,11 +3641,13 @@ void crgpu_command_list_image_barrier(
  * @brief Variant of crgpu_command_list_image_barrier() that takes an image view.
  *
  * For swap chain images, which are not created through crgpu_image_create()
- * and so have no crgpu_image handle.
+ * and so have no crgpu_image handle. The three rules of
+ * crgpu_command_list_image_barrier() hold.
  *
  * @param[in] cmd        Command list being recorded.
  * @param[in] image_view View whose parent image is transitioned.
- * @param[in] old_layout Layout the image is in now.
+ * @param[in] old_layout Layout the image is in when the barrier executes,
+ *                       or CRGPU_IMAGE_LAYOUT_UNDEFINED.
  * @param[in] new_layout Layout to transition into.
  */
 void crgpu_command_list_image_barrier_view(
@@ -3626,7 +3669,10 @@ void crgpu_command_list_image_barrier_view(
  * @param[in] cmd        Command list being recorded.
  * @param[in] image      Image whose subresource range is changed.
  * @param[in] range      Mip levels and array layers to transition.
- * @param[in] old_layout Layout the range is in now.
+ * @param[in] old_layout Layout every subresource in the range is in when the
+ *                       barrier executes (see
+ *                       crgpu_command_list_image_barrier()), or
+ *                       CRGPU_IMAGE_LAYOUT_UNDEFINED.
  * @param[in] new_layout Layout to transition into.
  */
 void crgpu_command_list_image_barrier_subresource(
@@ -3641,7 +3687,7 @@ void crgpu_command_list_image_barrier_subresource(
  */
 typedef uint32_t CRGPU_RESOURCE_STATE;
 enum {
-	CRGPU_RESOURCE_STATE_COMMON = 0,       /**< No particular use; what a new CRGPU_MEMORY_KIND_DEVICE buffer is in, and what every buffer is in at the start of each submission (see crgpu_buffer_barrier) */
+	CRGPU_RESOURCE_STATE_COMMON = 0,       /**< No particular use; what a new CRGPU_MEMORY_KIND_DEVICE buffer is in, and what every buffer but a READBACK one is in at the start of each submission (see crgpu_buffer_barrier) */
 	CRGPU_RESOURCE_STATE_VERTEX_BUFFER,    /**< Bound as a vertex or uniform buffer */
 	CRGPU_RESOURCE_STATE_INDEX_BUFFER,     /**< Bound as an index buffer */
 	CRGPU_RESOURCE_STATE_RENDER_TARGET,    /**< Rendered into as a color attachment */
@@ -3651,7 +3697,7 @@ enum {
 	CRGPU_RESOURCE_STATE_PRESENT,          /**< Ready to present */
 	CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT, /**< Read by an indirect draw or dispatch (crgpu_command_list_draw_indirect(), _draw_indexed_indirect(), _dispatch_indirect()) */
 	CRGPU_RESOURCE_STATE_COPY_SOURCE,       /**< Read by a copy command */
-	CRGPU_RESOURCE_STATE_COPY_DEST,         /**< Written by a copy command */
+	CRGPU_RESOURCE_STATE_COPY_DEST,         /**< Written by a copy or blit; an entry from it to itself orders those writes (crgpu_command_list_pipeline_barrier()) */
 	/** Read by an acceleration structure build: its vertices, indices,
 	 * AABBs or instances (CRGPU_EXT_RAY_QUERY). D3D12
 	 * `NON_PIXEL_SHADER_RESOURCE`; Vulkan a shader read at the build stage. */
@@ -3674,18 +3720,18 @@ enum {
 	 * image together, so they are reached through
 	 * crgpu_command_list_image_barrier() alone. Vulkan
 	 * `DEPTH_STENCIL_READ_ONLY_OPTIMAL`, read at the fragment tests and by
-	 * shaders; D3D12 `DEPTH_READ` with `PIXEL_SHADER_RESOURCE` and
-	 * `NON_PIXEL_SHADER_RESOURCE`. Since 0.7.0 (card A11).
+	 * shaders; D3D12 `D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ`. Since
+	 * 0.7.0 (card A11).
 	 */
 	CRGPU_RESOURCE_STATE_DEPTH_READ = 14
 };
 
 /**
- * @brief Pipeline stage flags used in semaphore wait masks on queue submission.
+ * @brief Pipeline stage flags, bit-compatible with VkPipelineStageFlagBits
+ * and OR'd together.
  *
- * Values are bit-compatible with VkPipelineStageFlagBits and may be OR'd
- * together. One mask must be provided per wait semaphore in
- * crgpu_submit_desc.
+ * No call takes them since a submission waits on fence values at every
+ * stage (card S11 f, crgpu_submit_desc::wait_fences); kept, unchanged.
  */
 typedef uint32_t CRGPU_PIPELINE_STAGE;
 enum {
@@ -3715,9 +3761,11 @@ enum {
  * crgpu_command_queue_submit_lists(), crgpu_command_queue_submit_lists_synced() or
  * crgpu_command_queue_submit(): within it, a state set by one command list is the
  * state the next list in the call starts in. At the start of each
- * submission every buffer is in CRGPU_RESOURCE_STATE_COMMON, whatever an
- * earlier submission left it in, so the first barrier a submission records
- * for a buffer has `state_before` COMMON.
+ * submission every buffer but a READBACK one is in
+ * CRGPU_RESOURCE_STATE_COMMON (a READBACK buffer is always in COPY_DEST),
+ * whatever an earlier submission left it in, so the first barrier a
+ * submission records for a buffer has `state_before` COMMON (COPY_DEST for
+ * a READBACK buffer).
  *
  * A barrier out of COMMON is ordered after everything earlier submissions
  * on the queue did with the buffer: their writes are complete and visible,
@@ -3728,8 +3776,8 @@ enum {
  * The rule is buffers only. An image stays in the state or layout it was
  * last moved to, across submissions, until the caller moves it again.
  *
- * Maps to: D3D12's buffer state decay, at the end of each
- * ExecuteCommandLists; on Vulkan, a barrier out of COMMON waits on every
+ * Maps to: on D3D12, a barrier out of COMMON waits on every earlier
+ * command (SyncBefore ALL); on Vulkan, a barrier out of COMMON waits on every
  * earlier command and makes every earlier write available. Metal records no
  * barriers.
  */
@@ -3738,13 +3786,14 @@ typedef struct crgpu_buffer_barrier {
 	 * this struct yet). Set by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/**
-	 * The buffer to move. Never one of CRGPU_MEMORY_KIND_UPLOAD or
-	 * CRGPU_MEMORY_KIND_READBACK, which stay in the state they are
-	 * created in.
+	 * The buffer to move. Never a CRGPU_MEMORY_KIND_UPLOAD buffer, which
+	 * stays in the state it is created in; a CRGPU_MEMORY_KIND_READBACK
+	 * buffer only in an entry from COPY_DEST to COPY_DEST.
 	 */
 	crgpu_buffer buffer;
 	/** The state the buffer is in when the barrier executes: COMMON for the
-	 * first barrier of a buffer in a submission (see above). */
+	 * first barrier of a buffer in a submission (COPY_DEST for a READBACK
+	 * buffer; see above). */
 	CRGPU_RESOURCE_STATE state_before;
 	/** The state the buffer is in after it. */
 	CRGPU_RESOURCE_STATE state_after;
@@ -3756,6 +3805,20 @@ typedef struct crgpu_buffer_barrier {
  * The whole image is moved: there is no range of mip levels or array layers
  * here. crgpu_command_list_image_barrier_subresource() moves a range between
  * layouts.
+ *
+ * `state_before` is the state the image is in when the barrier executes, as
+ * crgpu_command_list_image_barrier()'s `old_layout` is. An image's state and
+ * its layout are one: an image moved to a state here is in that state's
+ * layout for the next image barrier, and an image in one of the layouts
+ * named here is in its state. CRGPU_RESOURCE_STATE_RENDER_TARGET is
+ * CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; DEPTH_WRITE,
+ * DEPTH_STENCIL_ATTACHMENT_OPTIMAL; DEPTH_READ, DEPTH_STENCIL_READ_ONLY;
+ * SHADER_RESOURCE, SHADER_READ_ONLY; UNORDERED_ACCESS, GENERAL;
+ * COPY_SOURCE, TRANSFER_SRC; COPY_DEST, TRANSFER_DST; PRESENT,
+ * PRESENT_SRC. COMMON, or any state not named here, as `state_before` is
+ * UNDEFINED (the image's contents need not be kept); neither is ever a
+ * `state_after`, and an entry from one to itself is not the equal states'
+ * "does nothing" but outside the contract.
  */
 typedef struct crgpu_image_barrier {
 	/** `type` is CR_STRUCT_TYPE_GPU_IMAGE_BARRIER; `next` is NULL (nothing is chained onto
@@ -3773,7 +3836,7 @@ typedef struct crgpu_image_barrier {
  * @brief Records an execution and memory barrier moving buffers and images
  * between resource states.
  *
- * Three rules hold on every backend, whatever the graphics API underneath
+ * These rules hold on every backend, whatever the graphics API underneath
  * does with a given pair of states:
  *
  * - An entry whose `state_before` and `state_after` are both
@@ -3794,15 +3857,55 @@ typedef struct crgpu_image_barrier {
  *   crgpu_command_list_build_acceleration_structures() call never share a range
  *   (the caller's to keep apart; nothing checks it); two calls that do need
  *   this barrier between them.
- * - An entry whose two states are equal and are anything else does nothing.
+ * - An entry whose `state_before` and `state_after` are both
+ *   CRGPU_RESOURCE_STATE_COPY_DEST is not a no-op either. It moves the
+ *   resource nowhere, and orders its copies and blits: every write a copy
+ *   or blit made to it before the barrier (into a buffer:
+ *   crgpu_command_list_copy_buffer(), _copy_image_to_buffer(); into an
+ *   image: _copy_buffer_to_image(), _blit_image()) is complete before any
+ *   copy or blit writes it after. A copy reading what a copy wrote follows
+ *   a move to COPY_SOURCE (the state it is used in after,
+ *   crgpu_command_list_copy_buffer()), which orders it. An image entry
+ *   orders the whole image, which is then in COPY_DEST whole; a range is
+ *   ordered by crgpu_command_list_image_barrier_subresource().
+ * - That barrier is the caller's to record between two such writes to the
+ *   same bytes; without it, what those bytes hold is undefined. Across
+ *   submissions, a buffer's barrier out of COMMON orders it after every
+ *   earlier one (crgpu_buffer_barrier): a later submission copying into
+ *   bytes an earlier one wrote, which the caller hasn't waited for, first
+ *   moves the buffer out of COMMON to COPY_DEST, even where
+ *   crgpu_command_list_copy_buffer() would allow the copy in COMMON. An
+ *   image or a READBACK buffer needs this barrier whenever the second write
+ *   runs after the first on the same queue (recording order within a list,
+ *   the lists' order in a submission, the submissions' order), in the same
+ *   submission or a later one the caller hasn't waited for. Waited for: the
+ *   caller saw the fence reach a value the first write's submission signals
+ *   (crgpu_fence_wait() returned CR_SUCCESS, or crgpu_fence_get_value()
+ *   returned that value or more), or the queue's wait-idle returned. A
+ *   write on another queue is ordered by the caller's fence wait
+ *   (crgpu_submit_desc::wait_fences); this entry orders its own queue's
+ *   writes only. It is never recorded on the caller's
+ *   behalf: writes to bytes that don't overlap need none, and only the
+ *   caller knows which they are.
+ * - An entry whose two states are equal and are none of UNORDERED_ACCESS,
+ *   ACCELERATION_STRUCTURE_SCRATCH and COPY_DEST moves nothing and orders
+ *   nothing; for an image, COMMON and the states with no layout are outside
+ *   the contract (crgpu_image_barrier), and for a buffer DEPTH_READ
+ *   (CRGPU_RESOURCE_STATE_DEPTH_READ).
  *
- * Maps to: vkCmdPipelineBarrier (Vulkan); ID3D12GraphicsCommandList::
- * ResourceBarrier, with a transition barrier between two states and a UAV
- * barrier between any two states that are both D3D12's UNORDERED_ACCESS
- * (UNORDERED_ACCESS, ACCELERATION_STRUCTURE_SCRATCH and
- * ACCELERATION_STRUCTURE_SIZE_DEST, equal or not), which D3D12 has no
- * transition between (D3D12). Records nothing on Metal, which orders access
- * to a resource itself.
+ * Maps to: vkCmdPipelineBarrier (Vulkan; COPY_DEST to itself: transfer
+ * writes to transfer writes). ID3D12GraphicsCommandList7::Barrier (D3D12): a
+ * buffer barrier per buffer entry, each state its access and sync, equal
+ * states that are both D3D12's UNORDERED_ACCESS (UNORDERED_ACCESS,
+ * ACCELERATION_STRUCTURE_SCRATCH and ACCELERATION_STRUCTURE_SIZE_DEST, equal
+ * or not) an UNORDERED_ACCESS to UNORDERED_ACCESS barrier, COPY_DEST to
+ * itself a COPY to COPY one; a texture barrier per image entry, between the
+ * two states' layouts (crgpu_image_barrier; UNORDERED_ACCESS to
+ * UNORDERED_ACCESS as an UNORDERED_ACCESS to UNORDERED_ACCESS texture
+ * barrier), COPY_DEST to itself in COMMON both sides. Metal orders access to
+ * a resource itself, and records nothing but for an entry from COPY_DEST to
+ * COPY_DEST, which ends the list's open blit encoder, so that the next copy
+ * opens another.
  *
  * Nothing is recorded if an element of `buffer_barriers` has a `base` other than {CR_STRUCT_TYPE_GPU_BUFFER_BARRIER, NULL} or an element of `image_barriers` has a `base` other than {CR_STRUCT_TYPE_GPU_IMAGE_BARRIER, NULL}
  * (see CR_STRUCT_BASE).
@@ -3907,53 +4010,90 @@ crgpu_surface crgpu_surface_create_from_callback(
     crgpu_surface_create_fn create_fn);
 
 /**
- * @brief Dictates the sync relationship between the GPU frame completion and
- * the monitor's refresh cycle.
+ * @brief When a presented image is shown, against the display's refresh.
  *
- * Governs whether presentation waits for the display to prevent tearing or
- * uses extra back buffers to reduce input latency.
+ * A swap chain names exactly one (crgpu_swap_chain_desc::present_mode), and
+ * one its surface offers (crgpu_surface_get_present_modes()): taken exactly
+ * or refused, on every backend. There is no default.
  *
  * @see CRGPU_PRESENT_MODE_Constants
  */
 typedef uint32_t CRGPU_PRESENT_MODE;
 
 /**
- * @name Presentation Sync Modes
+ * @name Present Modes
  * @anchor CRGPU_PRESENT_MODE_Constants
  *
- * Configurations mapped to underlying driver swap rules (e.g.,
- * VkPresentModeKHR or NSOpenGLContext).
+ * Since 0.7.0, 0 is NONE and IMMEDIATE is 3 (card S95; IMMEDIATE was 0, so
+ * that a zeroed desc had chosen tearing). A value appended later takes the
+ * CRGPU_PRESENT_MODES bit of its value.
  */
 /** @{ */
 enum {
-	/**
-	 * @brief Immediate Mode (V-Sync Disabled).
-	 *
-	 * The GPU transfers completed frames to the screen instantly. Offers the
-	 * lowest possible input latency but results in visible screen tearing as
-	 * the monitor splits images mid-refresh.
-	 */
-	CRGPU_PRESENT_MODE_IMMEDIATE = 0,
+	/** Refused with CR_RESULT_GPU_INVALID_PRESENT_MODE: a zeroed desc has
+	 *  not chosen. Since 0.7.0 (card S95). */
+	CRGPU_PRESENT_MODE_NONE = 0,
 
 	/**
-	 * @brief FIFO Mode (V-Sync Enabled - First In, First Out).
+	 * @brief Every presented image is shown, in order, each for at least
+	 * one refresh of the display; a present waits while the queue of
+	 * images is full. Never tears. Offered by every surface.
 	 *
-	 * Frames are queued up and synchronized strictly with the display's
-	 * vertical refresh rate (e.g., 60Hz/144Hz). Completely eliminates screen
-	 * tearing, but will throttle the CPU/GPU thread if the queue fills up.
+	 * Maps to: VK_PRESENT_MODE_FIFO_KHR (Vulkan); Present(1, 0) (D3D12);
+	 * displaySyncEnabled YES (Metal, macOS; the only mode on iOS).
 	 */
 	CRGPU_PRESENT_MODE_FIFO = 1,
 
 	/**
-	 * @brief Mailbox Mode (Triple Buffering / Ultra-Low Latency V-Sync).
+	 * @brief Shown at a refresh, never tearing; a present never waits for
+	 * the display: an image presented while another waits to be shown
+	 * replaces it, and the one replaced is never shown.
 	 *
-	 * Synchronizes with the vertical refresh rate to eliminate tearing, but
-	 * does not block the application when the queue is full. Instead, the
-	 * newest completed frame continuously replaces unrendered frames in the
-	 * queue, ensuring the monitor always pulls the absolute freshest data.
+	 * Maps to: VK_PRESENT_MODE_MAILBOX_KHR (Vulkan); Present(0, 0) on a
+	 * flip-model swap chain made without ALLOW_TEARING (D3D12); never
+	 * offered on Metal.
 	 */
-	CRGPU_PRESENT_MODE_MAILBOX = 2
+	CRGPU_PRESENT_MODE_MAILBOX = 2,
+
+	/**
+	 * @brief Shown as soon as possible, without waiting for a refresh: it
+	 * may tear. Whether it does is the presentation engine's (a composed
+	 * window may show it at the next refresh).
+	 *
+	 * Maps to: VK_PRESENT_MODE_IMMEDIATE_KHR (Vulkan); the swap chain made
+	 * with DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING and Present(0,
+	 * DXGI_PRESENT_ALLOW_TEARING) (D3D12); displaySyncEnabled NO (Metal,
+	 * macOS only). Was 0 before 0.7.0 (card S95).
+	 */
+	CRGPU_PRESENT_MODE_IMMEDIATE = 3,
 };
+/** @} */
+
+/**
+ * @brief A set of present modes, one bit each: bit `1u << m` for
+ * CRGPU_PRESENT_MODE `m`. Reported by crgpu_surface_get_present_modes().
+ * Since 0.7.0 (card S95).
+ * @see CRGPU_PRESENT_MODES_Constants
+ */
+typedef uint32_t CRGPU_PRESENT_MODES;
+
+/**
+ * @name Present mode bits
+ * @anchor CRGPU_PRESENT_MODES_Constants
+ * Each bit is `1u <<` its CRGPU_PRESENT_MODE value, so a mode found in a
+ * set is `(modes >> mode) & 1`. A mode appended later takes the bit of its
+ * value.
+ */
+/** @{ */
+enum {
+	/** CRGPU_PRESENT_MODE_FIFO. Always set. */
+	CRGPU_PRESENT_MODES_FIFO      = 1u << 1,
+	/** CRGPU_PRESENT_MODE_MAILBOX. */
+	CRGPU_PRESENT_MODES_MAILBOX   = 1u << 2,
+	/** CRGPU_PRESENT_MODE_IMMEDIATE. */
+	CRGPU_PRESENT_MODES_IMMEDIATE = 1u << 3,
+};
+/** @} */
 
 /**
  * @brief How a swap chain's window occupies the display.
@@ -3967,8 +4107,6 @@ enum {
 	/** A borderless window covering the display. */
 	CRGPU_FULLSCREEN_MODE_BORDERLESS = 2,
 };
-
-/** @} */
 
 /**
  * @brief How the compositor shows a back buffer whose size isn't the
@@ -4026,6 +4164,76 @@ enum {
 /** @} */
 
 /**
+ * @brief How the display reads a swap chain's pixel values: the colour
+ * primaries, the transfer function and the range together.
+ *
+ * Not the format's business, and the two never stand in for each other:
+ * - CRGPU_FORMAT says how a pixel is laid out and what the GPU does to a
+ *   value as a shader reads or writes it. An `_SRGB` format has the GPU
+ *   apply the sRGB curve itself (a shader writes linear values, memory
+ *   holds encoded ones); it says nothing of what colour the numbers are.
+ * - CRGPU_COLOR_SPACE says what the compositor and the display take the
+ *   numbers in memory to mean: which red 1.0 is (Rec.709 or Rec.2020), how a
+ *   number becomes light (the sRGB curve, linear, PQ), and whether values
+ *   past 1.0 count.
+ *
+ * So B8G8R8A8_UNORM and B8G8R8A8_UNORM_SRGB are both SRGB_NONLINEAR: in the
+ * first the shader writes encoded values, in the second the GPU encodes
+ * them. A surface takes some pairs and not others, which
+ * crgpu_surface_get_formats() reports.
+ *
+ * Exactly one value; NONE is refused (a zeroed desc has not chosen). The
+ * names are Vulkan's:
+ * - SRGB_NONLINEAR: Rec.709 primaries, the sRGB curve. Vulkan
+ *   `VK_COLOR_SPACE_SRGB_NONLINEAR_KHR`; DXGI
+ *   `DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709`; Metal `kCGColorSpaceSRGB`.
+ * - EXTENDED_SRGB_LINEAR: Rec.709 primaries, linear, values outside [0, 1]
+ *   kept (1.0 the SDR white). Vulkan
+ *   `VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT`; DXGI
+ *   `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`; Metal
+ *   `kCGColorSpaceExtendedLinearSRGB` with `wantsExtendedDynamicRangeContent`.
+ * - HDR10_ST2084: Rec.2020 primaries, the PQ curve (SMPTE ST 2084). Vulkan
+ *   `VK_COLOR_SPACE_HDR10_ST2084_EXT`; DXGI
+ *   `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`; Metal
+ *   `kCGColorSpaceITUR_2100_PQ` with `wantsExtendedDynamicRangeContent`.
+ *
+ * Vulkan's last two need the instance extension
+ * `VK_EXT_swapchain_colorspace`, enabled where the loader has it; without it
+ * a surface reports SRGB_NONLINEAR only. A value appended later (HLG,
+ * Display P3) breaks nothing.
+ *
+ * Metal tags its layer with the colour space (it set none before 0.7.0, so
+ * sRGB content showed over-saturated on a P3 display); a little less
+ * saturated there now, as the other backends already were.
+ *
+ * Since 0.7.0 (card S11 c).
+ */
+typedef uint32_t CRGPU_COLOR_SPACE;
+enum {
+	/** Refused with CR_RESULT_GPU_INVALID_COLOR_SPACE: a zeroed desc has not
+	 *  chosen. */
+	CRGPU_COLOR_SPACE_NONE                 = 0,
+	/** Rec.709 primaries, the sRGB curve. */
+	CRGPU_COLOR_SPACE_SRGB_NONLINEAR       = 1,
+	/** Rec.709 primaries, linear, values outside [0, 1] kept. */
+	CRGPU_COLOR_SPACE_EXTENDED_SRGB_LINEAR = 2,
+	/** Rec.2020 primaries, the PQ curve (SMPTE ST 2084). */
+	CRGPU_COLOR_SPACE_HDR10_ST2084         = 3,
+};
+
+/**
+ * @brief A back buffer format and the colour space a surface takes it in,
+ * as crgpu_surface_get_formats() reports them. Since 0.7.0 (card S11 c).
+ */
+/* Frozen: an array element, filled in by crgpu_surface_get_formats(). It never changes; a new need gets a new type. */
+typedef struct CRGPU_SURFACE_FORMAT {
+	/** A back buffer format the surface takes with #color_space. */
+	CRGPU_FORMAT format;
+	/** The colour space the surface takes it in. */
+	CRGPU_COLOR_SPACE color_space;
+} CRGPU_SURFACE_FORMAT;
+
+/**
  * @brief Configuration descriptor used to initialize a rendering surface target
  * linked to the OS windowing system.
  *
@@ -4065,10 +4273,11 @@ typedef struct crgpu_swap_chain_desc {
 	uint32_t height;
 
 	/**
-	 * @brief Total number of images in the swap chain ring buffer.
-	 *
-	 * Typically configured as `2` for simple Double Buffering or `3` for
-	 * Mailbox Triple Buffering layouts.
+	 * @brief The number of back buffers, within what
+	 * crgpu_surface_get_image_count_range() reports: taken exactly or
+	 * refused (since 0.7.0, card S95 c). The presentation engine may make
+	 * more (Vulkan's rule); crgpu_swap_chain_get_desc() reports how many
+	 * were made.
 	 */
 	uint32_t buffer_count;
 
@@ -4079,8 +4288,18 @@ typedef struct crgpu_swap_chain_desc {
 	CRGPU_FORMAT format;
 
 	/**
-	 * The sync and presentation timing rule to apply when presenting completed
-	 * frames.
+	 * How the display reads the back buffers: exactly one
+	 * CRGPU_COLOR_SPACE, and with #format a pair
+	 * crgpu_surface_get_formats() reports. Required: NONE is refused.
+	 * HDR metadata (mastering display, content light levels) is a struct
+	 * chained later. Since 0.7.0 (card S11 c).
+	 */
+	CRGPU_COLOR_SPACE color_space;
+
+	/**
+	 * @brief The present mode: exactly one CRGPU_PRESENT_MODE, and one the
+	 * surface offers (crgpu_surface_get_present_modes()). Required: NONE
+	 * is refused. Taken exactly or refused, on every backend (card S95).
 	 * @see CRGPU_PRESENT_MODE
 	 */
 	CRGPU_PRESENT_MODE present_mode;
@@ -4111,6 +4330,37 @@ typedef struct crgpu_swap_chain_desc {
 	 * @see CRGPU_IMAGE_USAGE
 	 */
 	CRGPU_IMAGE_USAGE usage;
+
+	/**
+	 * @brief How many frames may be in flight on the GPU: what
+	 * crgpu_swap_chain_acquire_next_image() waits for.
+	 *
+	 * 1 to 16 (DXGI's SetMaximumFrameLatency range, the narrowest every API
+	 * takes). Acquire returns only once the
+	 * submission synchronized with this swap chain
+	 * (crgpu_command_queue_submit_lists_synced(), or
+	 * crgpu_submit_desc::swap_chain) `max_frames_in_flight` presents back
+	 * has completed on the GPU: with 1, the previous frame's; with 2, the
+	 * one before it. Resources the caller rewrites every frame are safe to
+	 * rewrite after acquire if it keeps `max_frames_in_flight` copies, one
+	 * a frame slot, the slot advancing at every crgpu_swap_chain_present().
+	 * Required: 0 is refused. Independent of `buffer_count`: a count above
+	 * it makes acquire wait for an image instead (the presentation
+	 * engine's, not Carrottus GPU's).
+	 *
+	 * Maps to: that many VkFences and acquire semaphores, the fence of the
+	 * slot reused waited on (Vulkan); a wait on the swap chain's frame
+	 * fence for the value signalled `max_frames_in_flight` presents back,
+	 * and SetMaximumFrameLatency with the same number through
+	 * DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, its waitable
+	 * object waited on in acquire (D3D12); a CPU wait on the in-flight
+	 * MTLSharedEvent for the value signalled that many presents back, and
+	 * CAMetalLayer.maximumDrawableCount set to the smaller of 3 and
+	 * `max_frames_in_flight` + 1 (Metal).
+	 *
+	 * Since 0.7.0 (card S95).
+	 */
+	uint32_t max_frames_in_flight;
 } crgpu_swap_chain_desc;
 
 /**
@@ -4154,6 +4404,132 @@ CR_RESULT crgpu_surface_get_present_scalings(
     uint32_t *out_scalings);
 
 /**
+ * @brief Reports the format and colour space pairs a swap chain on a
+ * surface may name.
+ *
+ * Per surface and per device, as crgpu_surface_get_present_scalings() is;
+ * ask again for a surface made again, and after the window moves to another
+ * display (whether a display shows HDR is the display's). Writes at most
+ * `capacity` pairs and always sets `*out_count` to how many there are, so
+ * a call with `capacity` 0 and `out_formats` NULL asks the count. The order
+ * is the API's, and means nothing. A pair whose format has no
+ * CRGPU_FORMAT is left out.
+ * - Vulkan: vkGetPhysicalDeviceSurfaceFormatsKHR, translated.
+ * - D3D12: with SRGB_NONLINEAR, B8G8R8A8_UNORM, B8G8R8A8_UNORM_SRGB,
+ *   R8G8B8A8_UNORM, R8G8B8A8_UNORM_SRGB, R10G10B10A2_UNORM and
+ *   R16G16B16A16_FLOAT; with EXTENDED_SRGB_LINEAR, R16G16B16A16_FLOAT; with
+ *   HDR10_ST2084, R10G10B10A2_UNORM, where the window's output reports an
+ *   HDR colour space (IDXGIOutput6::GetDesc1). The flip model refuses an
+ *   `_SRGB` buffer format, so an `_SRGB` swap chain's buffers are made in
+ *   the UNORM format and its back buffer views in the `_SRGB` one (DXGI's
+ *   own practice): the same pairs as Vulkan and Metal. DXGI checks a colour
+ *   space only on a swap chain (CheckColorSpaceSupport): creation checks
+ *   again, and refuses what DXGI refuses.
+ * - Metal: with SRGB_NONLINEAR, BGRA8_UNORM, BGRA8_UNORM_SRGB and
+ *   RGBA16_FLOAT; with EXTENDED_SRGB_LINEAR, RGBA16_FLOAT; with
+ *   HDR10_ST2084, RGB10A2_UNORM and RGBA16_FLOAT, where the screen's
+ *   maximum EDR value is above 1.
+ *
+ * Since 0.7.0 (card S11 c).
+ *
+ * @param[in]  device      Device a swap chain would be created on.
+ * @param[in]  surface     Surface it would present to.
+ * @param[in]  capacity    The number of entries of `out_formats`.
+ * @param[out] out_formats Receives up to `capacity` pairs; may be NULL when
+ *                         `capacity` is 0.
+ * @param[out] out_count   Receives the number of pairs the surface takes.
+ *
+ * @retval CR_SUCCESS `*out_count` was written, and `min(capacity,
+ *         *out_count)` pairs.
+ * @retval CR_RESULT_GPU_INVALID_DEVICE `device` is NULL.
+ * @retval CR_RESULT_GPU_INVALID_SURFACE `surface` is NULL.
+ * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_count` is NULL, or
+ *         `out_formats` is NULL and `capacity` isn't 0.
+ * @retval CR_RESULT_GPU_FEATURE_NOT_SUPPORTED The device was created without
+ *         CRGPU_FEATURE_PRESENT.
+ * @return CR_RESULT_API_SPECIFIC_FAILURE if the graphics API fails, or
+ *         CR_RESULT_OUT_OF_MEMORY.
+ */
+CR_RESULT crgpu_surface_get_formats(
+    crgpu_device device,
+    crgpu_surface surface,
+    uint32_t capacity,
+    CRGPU_SURFACE_FORMAT *out_formats,
+    uint32_t *out_count);
+
+/**
+ * @brief Reports which present modes a swap chain on a surface may name.
+ *
+ * Per surface and per device, as crgpu_surface_get_present_scalings() is;
+ * ask again for a surface made again. A mode reported is taken by
+ * crgpu_swap_chain_create() with any `present_scaling` the scaling query
+ * reports and any `fullscreen_mode`.
+ *
+ * - Vulkan: what vkGetPhysicalDeviceSurfacePresentModesKHR lists among
+ *   the three (FIFO always). Others it lists (FIFO_RELAXED, the shared
+ *   modes) are not reported: no CRGPU_PRESENT_MODE names them.
+ * - D3D12: FIFO and MAILBOX always; IMMEDIATE where
+ *   IDXGIFactory5::CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING)
+ *   reports TRUE.
+ * - Metal: FIFO; on macOS also IMMEDIATE.
+ *
+ * Since 0.7.0 (card S95).
+ *
+ * @param[in]  device    Device a swap chain would be created on.
+ * @param[in]  surface   Surface it would present to.
+ * @param[out] out_modes Receives the CRGPU_PRESENT_MODES bits the surface
+ *                       takes; never 0 on success (FIFO is always set).
+ *
+ * @retval CR_SUCCESS `out_modes` was written.
+ * @retval CR_RESULT_GPU_INVALID_DEVICE `device` is NULL.
+ * @retval CR_RESULT_GPU_INVALID_SURFACE `surface` is NULL.
+ * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_modes` is NULL.
+ * @retval CR_RESULT_GPU_FEATURE_NOT_SUPPORTED The device was created without
+ *         CRGPU_FEATURE_PRESENT.
+ * @return CR_RESULT_API_SPECIFIC_FAILURE if the graphics API fails, or
+ *         CR_RESULT_OUT_OF_MEMORY.
+ */
+CR_RESULT crgpu_surface_get_present_modes(
+    crgpu_device device,
+    crgpu_surface surface,
+    CRGPU_PRESENT_MODES *out_modes);
+
+/**
+ * @brief Reports how many back buffers a swap chain on a surface may have.
+ *
+ * Per surface and per device; ask again for a surface made again. A count
+ * in [*out_min, *out_max] is taken by crgpu_swap_chain_create() with any
+ * present mode and scaling the surface reports.
+ *
+ * - Vulkan: VkSurfaceCapabilitiesKHR::minImageCount and maxImageCount
+ *   (0, no limit, reported as CR_UINT32_MAX).
+ * - D3D12: 2 to DXGI_MAX_SWAP_CHAIN_BUFFERS (16), the flip model's.
+ * - Metal: 1 to 1: the backend addresses one drawable at a time
+ *   (maximumDrawableCount is crgpu_swap_chain_desc::max_frames_in_flight's).
+ *
+ * Since 0.7.0 (card S95 c).
+ *
+ * @param[in]  device  Device a swap chain would be created on.
+ * @param[in]  surface Surface it would present to.
+ * @param[out] out_min Receives the fewest back buffers; at least 1.
+ * @param[out] out_max Receives the most; at least *out_min, CR_UINT32_MAX
+ *                     where there is no limit.
+ *
+ * @retval CR_SUCCESS Both were written.
+ * @retval CR_RESULT_GPU_INVALID_DEVICE `device` is NULL.
+ * @retval CR_RESULT_GPU_INVALID_SURFACE `surface` is NULL.
+ * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_min` or `out_max` is NULL.
+ * @retval CR_RESULT_GPU_FEATURE_NOT_SUPPORTED The device was created without
+ *         CRGPU_FEATURE_PRESENT.
+ * @return CR_RESULT_API_SPECIFIC_FAILURE if the graphics API fails.
+ */
+CR_RESULT crgpu_surface_get_image_count_range(
+    crgpu_device device,
+    crgpu_surface surface,
+    uint32_t *out_min,
+    uint32_t *out_max);
+
+/**
  * @brief Creates a swap chain for rendering to a surface.
  *
  * @param[in]  device         Device to create the swap chain on.
@@ -4174,12 +4550,30 @@ CR_RESULT crgpu_surface_get_present_scalings(
  * @retval CR_RESULT_GPU_INVALID_PRESENT_SCALING `desc->present_scaling` is
  *         CRGPU_PRESENT_SCALING_NONE or not exactly one
  *         CRGPU_PRESENT_SCALING. Checked before the surface is read.
- * @retval CR_RESULT_DESC_INVALID_PARAMETERS The backend cannot create a swap
- *         chain with this configuration (Metal: `desc->buffer_count` other than
- *         1, or CRGPU_PRESENT_MODE_MAILBOX).
+ * @retval CR_RESULT_GPU_INVALID_COLOR_SPACE `desc->color_space` is
+ *         CRGPU_COLOR_SPACE_NONE or not one CRGPU_COLOR_SPACE. Checked
+ *         before the surface is read.
+ * @retval CR_RESULT_GPU_INVALID_PRESENT_MODE `desc->present_mode` is
+ *         CRGPU_PRESENT_MODE_NONE or not one CRGPU_PRESENT_MODE. Checked
+ *         before the surface is read. Since 0.7.0 (card S95).
+ * @retval CR_RESULT_DESC_INVALID_PARAMETERS `desc->max_frames_in_flight` is
+ *         0 or above 16, checked here, before the surface is read; or,
+ *         checked last, after CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED,
+ *         `desc->buffer_count` is outside what
+ *         crgpu_surface_get_image_count_range() reports. Since 0.7.0 (card
+ *         S95, S95 c).
  * @retval CR_RESULT_GPU_PRESENT_SCALING_NOT_SUPPORTED The surface doesn't
  *         take `desc->present_scaling`: it is not among what
  *         crgpu_surface_get_present_scalings() reports.
+ * @retval CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED The surface doesn't
+ *         take `desc->format` in `desc->color_space`: the pair is not among
+ *         what crgpu_surface_get_formats() reports (D3D12: or DXGI's
+ *         CheckColorSpaceSupport refuses it). The pair is taken exactly or
+ *         refused; no other format is chosen.
+ * @retval CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED The surface doesn't take
+ *         `desc->present_mode`: it is not among what
+ *         crgpu_surface_get_present_modes() reports. No other mode is
+ *         chosen. Since 0.7.0 (card S95).
  * @return Another CR_RESULT if the backend fails, such as
  *         CR_RESULT_OUT_OF_MEMORY or CR_RESULT_API_SPECIFIC_FAILURE.
  *
@@ -4191,8 +4585,8 @@ CR_RESULT crgpu_swap_chain_create(
     crgpu_swap_chain *out_swap_chain);
 
 /**
- * @brief Destroys a swap chain with its back buffer images, views,
- * semaphores and fences.
+ * @brief Destroys a swap chain with its back buffer images and views and
+ * its own sync objects.
  *
  * @param[in] swap_chain Swap chain to destroy.
  */
@@ -4207,7 +4601,8 @@ void crgpu_swap_chain_destroy(crgpu_swap_chain swap_chain);
  * `VK_KHR_swapchain_maintenance1` scaling, otherwise the request clamped to
  * the range the surface takes; on Metal the size of the drawable last
  * acquired), and `buffer_count` the real image count where a backend
- * reports it.
+ * reports it. `color_space`, `present_mode` and `max_frames_in_flight` are
+ * the caller's, as created: none is changed.
  *
  * @param[in]  swap_chain Swap chain to query.
  * @param[out] out_desc   Receives the swap chain's descriptor.
@@ -4223,7 +4618,13 @@ CR_RESULT crgpu_swap_chain_get_desc(
 /**
  * @brief Acquires the next back buffer image to render into.
  *
- * Blocks while the GPU is still working on the frame slot being reused.
+ * Blocks until the submission synchronized with this swap chain
+ * crgpu_swap_chain_desc::max_frames_in_flight presents back has completed
+ * on the GPU (nothing to wait for before that many have been made), then
+ * until the presentation engine hands over an image. The frame slot
+ * advances at every crgpu_swap_chain_present(), not at acquire: an acquire
+ * that fails (CR_UINT32_MAX) leaves it where it was, and the caller
+ * presents nothing for it. Since 0.7.0 (card S95).
  *
  * @param[in] swap_chain Swap chain to acquire from.
  *
@@ -4234,6 +4635,20 @@ CR_RESULT crgpu_swap_chain_get_desc(
 uint32_t crgpu_swap_chain_acquire_next_image(crgpu_swap_chain swap_chain);
 
 /**
+ * @brief What a present asks beyond the swap chain's current image.
+ *
+ * Nothing of its own yet: the struct exists so that what a present may later
+ * take is chained onto it (a time to present at, when a frame was shown,
+ * per-frame HDR metadata). Since 0.7.0 (card S11 d).
+ */
+typedef struct crgpu_present_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_PRESENT_DESC; `next` is NULL (nothing
+	 * is chained onto this struct yet). Set by the caller. See
+	 * CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+} crgpu_present_desc;
+
+/**
  * @brief Presents the current back buffer to the screen.
  *
  * Call after recording and submitting the frame's commands to the queue given
@@ -4242,11 +4657,31 @@ uint32_t crgpu_swap_chain_acquire_next_image(crgpu_swap_chain swap_chain);
  *
  * A use of that queue like a submit, under the same rule (see
  * crgpu_command_queue_submit_lists()). The swap chain itself is used by one
- * caller at a time, as every object is.
+ * caller at a time, as every object is. Since 0.7.0 it takes a desc and
+ * returns the API's result, translated (card S11 d).
  *
  * @param[in] swap_chain Swap chain holding the image to display.
+ * @param[in] desc       What the present asks beyond it; required.
+ *
+ * @retval CR_SUCCESS The image was queued for presentation. Vulkan's
+ *         VK_SUBOPTIMAL_KHR is a success: the image is presented.
+ * @retval CR_RESULT_GPU_INVALID_SWAP_CHAIN `swap_chain` is NULL.
+ * @retval CR_RESULT_NULL_DESC `desc` is NULL.
+ * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
+ *         CR_STRUCT_TYPE_GPU_PRESENT_DESC.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL.
+ * @retval CR_RESULT_GPU_SWAP_CHAIN_OUT_OF_DATE The surface changed so that
+ *         the swap chain can no longer present to it (Vulkan's
+ *         VK_ERROR_OUT_OF_DATE_KHR; D3D12 and Metal never return it). Make
+ *         the swap chain again.
+ * @retval CR_RESULT_GPU_SURFACE_LOST The surface is gone (Vulkan's
+ *         VK_ERROR_SURFACE_LOST_KHR).
+ * @retval CR_RESULT_GPU_DEVICE_LOST The device was lost.
+ * @return CR_RESULT_API_SPECIFIC_FAILURE if the graphics API fails.
  */
-void crgpu_swap_chain_present(crgpu_swap_chain swap_chain);
+CR_RESULT crgpu_swap_chain_present(
+    crgpu_swap_chain swap_chain,
+    const crgpu_present_desc *desc);
 
 /**
  * @brief Returns the image view of one of a swap chain's back buffers.
@@ -4264,36 +4699,6 @@ crgpu_image_view crgpu_swap_chain_get_image_view(
     crgpu_swap_chain swap_chain,
     uint32_t image_index);
 
-/**
- * @brief Returns the image-available semaphore of the swap chain's current
- * frame slot.
- *
- * It is signaled when the acquired image is ready to render into. Pass it as a
- * wait semaphore in crgpu_submit_desc. The swap chain owns it; do not destroy
- * it.
- *
- * @note Not implemented by the D3D12 backend, where it returns NULL.
- *
- * @param[in] swap_chain Swap chain to get the semaphore from.
- *
- * @return The semaphore, or NULL if `swap_chain` is NULL.
- */
-crgpu_semaphore crgpu_swap_chain_get_image_available_semaphore(crgpu_swap_chain swap_chain);
-
-/**
- * @brief Returns the render-finished semaphore of the swap chain's current
- * frame slot.
- *
- * Pass it as a signal semaphore in crgpu_submit_desc so presentation waits
- * for rendering. The swap chain owns it; do not destroy it.
- *
- * @note Not implemented by the D3D12 backend, where it returns NULL.
- *
- * @param[in] swap_chain Swap chain to get the semaphore from.
- *
- * @return The semaphore, or NULL if `swap_chain` is NULL.
- */
-crgpu_semaphore crgpu_swap_chain_get_render_finished_semaphore(crgpu_swap_chain swap_chain);
 
 // ============================================================================
 //  Descriptor Set Layout
@@ -6284,12 +6689,38 @@ typedef struct CRGPU_VIEWPORT {
 } CRGPU_VIEWPORT;
 
 /**
- * @brief Sets viewports for subsequent draws.
+ * @brief Sets viewports for the draws that follow it in the same rendering
+ * pass.
  *
  * A viewport's (x, y) is its top-left corner in framebuffer coordinates,
  * which run right and down from the target's top left, on every backend;
  * clip space's +Y is toward the viewport's top (crgpu_shader_module_desc).
  * The Vulkan backend gives Vulkan y + height and -height to keep that.
+ *
+ * One rule holds on every backend, whatever the graphics API underneath
+ * keeps from one pass to the next. A rendering pass starts with no viewport
+ * and no scissor rectangle. A draw reads the viewport last set by this call
+ * and the scissor rectangle last set by
+ * crgpu_command_list_set_scissor_rects(), each at index 0, since its pass
+ * began: since the later of the crgpu_command_list_begin_rendering() that
+ * began the pass and the last crgpu_command_list_execute_bundle() in it
+ * before that draw. A draw with either not set since then is undefined, not
+ * only in what it draws; nothing set in an earlier pass, or outside a pass,
+ * is carried into this one. So set both after
+ * crgpu_command_list_begin_rendering() and before the pass's first draw, and
+ * again after each crgpu_command_list_execute_bundle(). A pipeline bind
+ * leaves both as set. A set outside a pass is allowed, and no draw may rely
+ * on it.
+ *
+ * "A draw" here is each of crgpu_command_list_draw(),
+ * crgpu_command_list_draw_indexed(), crgpu_command_list_draw_instanced(),
+ * crgpu_command_list_draw_indexed_instanced(),
+ * crgpu_command_list_draw_indirect(),
+ * crgpu_command_list_draw_indexed_indirect(),
+ * crgpu_command_list_dispatch_mesh() (CRGPU_EXT_MESH_SHADING) and
+ * crgpu_command_list_execute_bundle() (CRGPU_EXT_BUNDLES), whose bundle's
+ * draws use the pair the direct list has set
+ * (crgpu_bundle_inheritance_desc names the same).
  *
  * @param[in] cmd            Command list being recorded.
  * @param[in] first_viewport Index of the first viewport slot to set.
@@ -6326,7 +6757,11 @@ typedef struct CRGPU_SCISSOR_RECT {
 } CRGPU_SCISSOR_RECT;
 
 /**
- * @brief Sets scissor rectangles for subsequent draws.
+ * @brief Sets scissor rectangles for the draws that follow it in the same
+ * rendering pass.
+ *
+ * A draw with no scissor rectangle set at index 0 since its pass began is
+ * undefined (the rule on crgpu_command_list_set_viewports()).
  *
  * @param[in] cmd                Command list being recorded.
  * @param[in] first_scissor_rect Index of the first scissor slot to set.
@@ -6411,6 +6846,10 @@ void crgpu_command_list_set_index_buffer(
 /**
  * @brief Records a non-indexed, non-instanced draw.
  *
+ * Reads the viewport and scissor rectangle set at index 0 since its pass
+ * began; a draw with either not set since then is undefined.
+ * @see crgpu_command_list_set_viewports()
+ *
  * @param[in] cmd                   Command list being recorded.
  * @param[in] vertex_count          Number of vertices to draw.
  * @param[in] start_vertex_location Index of the first vertex.
@@ -6422,6 +6861,10 @@ void crgpu_command_list_draw(
 
 /**
  * @brief Records an indexed, non-instanced draw.
+ *
+ * Reads the viewport and scissor rectangle set at index 0 since its pass
+ * began; a draw with either not set since then is undefined.
+ * @see crgpu_command_list_set_viewports()
  *
  * @param[in] cmd                  Command list being recorded.
  * @param[in] index_count          Number of indices to read from the bound
@@ -6438,6 +6881,10 @@ void crgpu_command_list_draw_indexed(
 
 /**
  * @brief Records a non-indexed, instanced draw.
+ *
+ * Reads the viewport and scissor rectangle set at index 0 since its pass
+ * began; a draw with either not set since then is undefined.
+ * @see crgpu_command_list_set_viewports()
  *
  * @param[in] cmd                       Command list being recorded.
  * @param[in] vertex_count_per_instance Number of vertices to draw per
@@ -6456,6 +6903,10 @@ void crgpu_command_list_draw_instanced(
 
 /**
  * @brief Records an indexed, instanced draw.
+ *
+ * Reads the viewport and scissor rectangle set at index 0 since its pass
+ * began; a draw with either not set since then is undefined.
+ * @see crgpu_command_list_set_viewports()
  *
  * @param[in] cmd                      Command list being recorded.
  * @param[in] index_count_per_instance Number of indices to read per instance.
@@ -6521,6 +6972,10 @@ typedef struct crgpu_draw_indexed_indirect_args {
  * @brief Records `draw_count` non-indexed draws, each reading its arguments
  * from a consecutive crgpu_draw_indirect_args entry in a buffer.
  *
+ * Reads the viewport and scissor rectangle set at index 0 since its pass
+ * began; a draw with either not set since then is undefined.
+ * @see crgpu_command_list_set_viewports()
+ *
  * The buffer must be in CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT (see
  * crgpu_command_list_pipeline_barrier()) and have been created with
  * CRGPU_BUFFER_USAGE_INDIRECT.
@@ -6555,6 +7010,10 @@ void crgpu_command_list_draw_indirect(
 
 /**
  * @brief Indexed variant of crgpu_command_list_draw_indirect().
+ *
+ * Reads the viewport and scissor rectangle set at index 0 since its pass
+ * began; a draw with either not set since then is undefined.
+ * @see crgpu_command_list_set_viewports()
  *
  * Reads crgpu_draw_indexed_indirect_args entries and draws with the index
  * buffer bound by crgpu_command_list_set_index_buffer().
@@ -6687,7 +7146,8 @@ typedef struct CRGPU_MESH_SHADING_LIMITS {
  *   the Apple7 column), the smaller. What a dispatch past that does is
  *   undefined. A 0 in any dispatches nothing.
  * - A mesh dispatch reads the graphics pipeline and state bound in the
- *   pass, as a draw does.
+ *   pass, as a draw does, the viewport and scissor rectangle set at index 0
+ *   since its pass began included (crgpu_command_list_set_viewports()).
  *
  * @param[in] cmd           Command list being recorded.
  * @param[in] group_count_x Number of mesh shader workgroups in X.
@@ -7686,8 +8146,10 @@ typedef struct crgpu_acceleration_structure_barrier {
  * Kept apart from crgpu_command_list_pipeline_barrier(): a structure moves between
  * accesses no resource state names. Vulkan one memory barrier from the
  * stages before (the build stage, or compute and fragment shaders) to the
- * stages after; D3D12 a UAV barrier on each structure's buffer; Metal
- * nothing beyond its own tracking. Void, as crgpu_command_list_pipeline_barrier()
+ * stages after; D3D12 a buffer barrier on each structure's buffer,
+ * BUILD_RAYTRACING_ACCELERATION_STRUCTURE sync (with a copy's and a size
+ * write's; a trace's the shading's), RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+ * to _READ access; Metal nothing beyond its own tracking. Void, as crgpu_command_list_pipeline_barrier()
  * is: nothing is recorded if `cmd` is NULL (or destroyed), the device wasn't
  * created with CRGPU_FEATURE_RAY_QUERY, `barriers` is NULL with a count,
  * or an element has a `base` other than
@@ -8070,11 +8532,14 @@ typedef struct crgpu_image_buffer_copy_desc {
  * `src_buffer` must have been created with CRGPU_BUFFER_USAGE_TRANSFER_SRC,
  * `dst_buffer` with CRGPU_BUFFER_USAGE_TRANSFER_DST. The caller is
  * responsible for any pipeline barrier `dst_buffer` needs after the copy
- * before a later stage reads or writes it (see crgpu_command_list_pipeline_barrier());
- * this call does no synchronization beyond ordering the copy within the
- * command list. To use `dst_buffer` in the same submission as the copy, move
- * it into CRGPU_RESOURCE_STATE_COPY_DEST before the copy and into the state
- * it is used in after.
+ * before a later stage reads or writes it (see crgpu_command_list_pipeline_barrier()).
+ * This call orders nothing. Two writes into the same bytes of `dst_buffer`
+ * need an entry from CRGPU_RESOURCE_STATE_COPY_DEST to COPY_DEST between
+ * them unless the caller waited for the first:
+ * crgpu_command_list_pipeline_barrier() says when. To use `dst_buffer` in
+ * the same submission as the copy, move it into
+ * CRGPU_RESOURCE_STATE_COPY_DEST before the copy and into the state it is
+ * used in after.
  *
  * The primary use is writing data into a CRGPU_MEMORY_KIND_DEVICE buffer,
  * which is never mapped: create a CRGPU_MEMORY_KIND_UPLOAD staging buffer
@@ -8110,6 +8575,11 @@ void crgpu_command_list_copy_buffer(
  * CRGPU_IMAGE_LAYOUT_TRANSFER_SRC (not checked: the layout is the caller's
  * to track). Use crgpu_image_get_buffer_copy_size() to size the destination
  * buffer first.
+ *
+ * This call orders nothing. Two writes into the same bytes of `dst_buffer`
+ * need an entry from CRGPU_RESOURCE_STATE_COPY_DEST to COPY_DEST between
+ * them unless the caller waited for the first:
+ * crgpu_command_list_pipeline_barrier() says when.
  *
  * Maps to: vkCmdCopyImageToBuffer (Vulkan), CopyTextureRegion (D3D12),
  * copyFromTexture:toBuffer: (Metal).
@@ -8170,6 +8640,12 @@ CR_RESULT crgpu_command_list_copy_image_to_buffer(
  * nothing on a refusal. The image must be in
  * CRGPU_IMAGE_LAYOUT_TRANSFER_DST. Use crgpu_image_get_buffer_copy_size()
  * for the expected source row pitch and total size.
+ *
+ * This call orders nothing. Two writes into the same texels of `dst_image`
+ * need a barrier from CRGPU_IMAGE_LAYOUT_TRANSFER_DST to TRANSFER_DST over
+ * their mip level and layers between them
+ * (crgpu_command_list_image_barrier_subresource()) unless the caller waited
+ * for the first: crgpu_command_list_pipeline_barrier() says when.
  *
  * Maps to: vkCmdCopyBufferToImage (Vulkan), CopyTextureRegion (D3D12),
  * copyFromBuffer:toTexture: (Metal).
@@ -8342,6 +8818,12 @@ typedef struct crgpu_image_blit_desc {
  * CRGPU_IMAGE_LAYOUT_TRANSFER_DST. They may be the same image. Neither image
  * may be in a block-compressed format: no API blits into one, and Vulkan's
  * blit from one depends on format features Carrottus GPU doesn't report.
+ *
+ * This call orders nothing. Two writes into the same texels of `dst_image`
+ * need a barrier from CRGPU_IMAGE_LAYOUT_TRANSFER_DST to TRANSFER_DST over
+ * their mip level and layers between them
+ * (crgpu_command_list_image_barrier_subresource()) unless the caller waited
+ * for the first: crgpu_command_list_pipeline_barrier() says when.
  *
  * Maps to: vkCmdBlitImage (Vulkan). Neither D3D12 nor Metal exposes a direct
  * blit command with filtering equivalent to Vulkan's.
@@ -8629,7 +9111,7 @@ typedef struct crgpu_rendering_depth_read_only_desc {
  * `resolveImageLayout` (`VK_RESOLVE_MODE_AVERAGE_BIT` for colour) (Vulkan);
  * an ending access of `D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE`, its
  * `PreserveResolveSource` from the store operation, the resolve image
- * moved to `D3D12_RESOURCE_STATE_RESOLVE_DEST` for the pass and back after
+ * moved to `D3D12_BARRIER_LAYOUT_RESOLVE_DEST` for the pass and back after
  * it (D3D12); `resolveTexture` with `MTLStoreActionMultisampleResolve` or
  * `MTLStoreActionStoreAndMultisampleResolve`, and for depth the
  * `depthResolveFilter` (Metal).
@@ -8657,6 +9139,9 @@ typedef struct crgpu_rendering_resolve_desc {
  *
  * Must be matched with crgpu_command_list_end_rendering() before submitting. Bind a
  * pipeline with crgpu_command_list_bind_graphics_pipeline() after this call, not before.
+ * The pass starts with no viewport and no scissor rectangle: set both after
+ * this call and before the pass's first draw (the rule on
+ * crgpu_command_list_set_viewports()).
  *
  * Nothing is recorded if, checked in this order:
  * - `desc->base.type` is not CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC, or
@@ -8778,15 +9263,16 @@ void crgpu_command_list_clear_depth_attachment(
  *
  * - A bundle draws with one viewport and one scissor rectangle, named when
  *   it is recorded (crgpu_bundle_inheritance_desc), and the direct list
- *   has set the same two, at index 0, when it executes the bundle. A bundle
+ *   has set the same two at index 0 since its pass began
+ *   (crgpu_command_list_set_viewports()) when it executes the bundle. A bundle
  *   never calls crgpu_command_list_set_viewports() or
  *   crgpu_command_list_set_scissor_rects(): D3D12 refuses both in a bundle and
  *   takes them from the direct list; a Vulkan secondary command buffer
  *   inherits neither and is given them when its recording begins.
  * - After crgpu_command_list_execute_bundle(), the direct list's pipeline, vertex
- *   and index buffers, descriptor sets and push constants are undefined
- *   until set again: D3D12 leaves the bundle's in place and Vulkan leaves
- *   none.
+ *   and index buffers, descriptor sets, push constants, viewport and scissor
+ *   rectangle are undefined until set again: D3D12 leaves the bundle's in
+ *   place and Vulkan leaves none.
  *
  * Maps to `ID3D12GraphicsCommandList::ExecuteBundle` (D3D12) and to
  * `vkCmdExecuteCommands` over a secondary command buffer (Vulkan).
@@ -8989,8 +9475,8 @@ CR_RESULT crgpu_timestamp_set_get(
  * a secondary command buffer inherits no viewport or scissor. Mirrors
  * the attachment format fields on crgpu_graphics_pipeline_desc; must match
  * whatever the direct command list's crgpu_command_list_begin_rendering call
- * actually binds, and the viewport and scissor it has set, when the bundle
- * is executed.
+ * actually binds, and the viewport and scissor it has set at index 0 since
+ * its pass began, when the bundle is executed.
  */
 typedef struct crgpu_bundle_inheritance_desc {
 	/** `type` is CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC; `next` is NULL
@@ -9014,8 +9500,8 @@ typedef struct crgpu_bundle_inheritance_desc {
 
 	/**
 	 * The viewport the bundle's draws use: the one the direct list has set
-	 * at index 0 when it executes the bundle. Vulkan records it into the
-	 * bundle; D3D12 takes it from the direct list.
+	 * at index 0 since its pass began when it executes the bundle. Vulkan
+	 * records it into the bundle; D3D12 takes it from the direct list.
 	 */
 	CRGPU_VIEWPORT viewport;
 	/**
@@ -9080,12 +9566,13 @@ void crgpu_command_list_begin_bundle(
  * Must be called between crgpu_command_list_begin_rendering() (with
  * will_execute_bundles set true) and crgpu_command_list_end_rendering() on `cmd`,
  * with attachment formats matching the bundle's
- * crgpu_bundle_inheritance_desc, and with its viewport and scissor
- * rectangle set at index 0. Afterwards, the direct list's pipeline, vertex
- * and index buffers, descriptor sets and push constants are undefined until
- * set again. The bundle must already be closed
- * (crgpu_command_list_end() called on it) and must not be re-recorded while
- * a submission that references it is in flight.
+ * crgpu_bundle_inheritance_desc, and with `cmd`'s viewport and scissor
+ * rectangle set at index 0 since its pass began
+ * (crgpu_command_list_set_viewports()). Afterwards, the direct list's
+ * pipeline, vertex and index buffers, descriptor sets, push constants,
+ * viewport and scissor rectangle are undefined until set again. The bundle
+ * must already be closed (crgpu_command_list_end() called on it) and must
+ * not be re-recorded while a submission that references it is in flight.
  *
  * Maps to: ID3D12GraphicsCommandList::ExecuteBundle (D3D12),
  * vkCmdExecuteCommands (Vulkan).

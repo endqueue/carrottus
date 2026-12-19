@@ -21,7 +21,9 @@
  *   alignment asked first as a caller sizing the copy does.
  * - Carrottus GPU's indirect dispatch (card A15): a dispatch writing the
  *   group counts, a barrier to INDIRECT_ARGUMENT, and a dispatch reading
- *   them (crgpu_command_list_dispatch_indirect()), submitted and waited.
+ *   them (crgpu_command_list_dispatch_indirect()), submitted and waited;
+ *   with two copies into one buffer and the COPY_DEST to COPY_DEST entry
+ *   between (card S109).
  * - Carrottus GPU's submit and present loop: the same frame drawn into a swap
  *   chain's image, acquired, submitted with
  *   crgpu_command_queue_submit_lists_synced() and presented. Windows presents to
@@ -346,7 +348,16 @@ static bool block_copy_frame(block_copy *b) {
 	crgpu_command_list_image_barrier(
 	    b->f.cmd, b->image, b->frame == 0 ? CRGPU_IMAGE_LAYOUT_UNDEFINED : CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
 	const CR_RESULT copied = crgpu_command_list_copy_buffer_to_image(b->f.cmd, b->upload, b->image, &copy);
-	crgpu_command_list_image_barrier(b->f.cmd, b->image, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
+	/* Card S108: back by a pipeline barrier's image entry, whose scratch
+	 * grows once (in the warm-up) and then never; the next frame's layout
+	 * barrier names its state's layout, SHADER_READ_ONLY. */
+	crgpu_image_barrier entry;
+	memset(&entry, 0, sizeof(entry));
+	entry.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_BARRIER;
+	entry.image        = b->image;
+	entry.state_before = CRGPU_RESOURCE_STATE_COPY_DEST;
+	entry.state_after  = CRGPU_RESOURCE_STATE_SHADER_RESOURCE;
+	crgpu_command_list_pipeline_barrier(b->f.cmd, NULL, 0, &entry, 1);
 	crgpu_command_list_end(b->f.cmd);
 	++b->frame;
 	crgpu_submit_desc submit;
@@ -445,6 +456,10 @@ typedef struct indirect_dispatch {
 	crgpu_descriptor_set dynamic_sets[2];
 	crgpu_buffer dynamic_output;
 	uint32_t stride;
+	/* Card S109: a small DEVICE buffer copied into twice each frame, a
+	 * COPY_DEST to COPY_DEST entry between (D3D12's buffer barriers grow
+	 * their scratch once, then never). */
+	crgpu_buffer copied, copy_source;
 } indirect_dispatch;
 
 static void indirect_barrier(crgpu_command_list cmd, crgpu_buffer buffer, CRGPU_RESOURCE_STATE before, CRGPU_RESOURCE_STATE after) {
@@ -488,6 +503,12 @@ static bool indirect_dispatch_frame(indirect_dispatch *d) {
 		crgpu_command_list_push_compute_constants(cmd, d->dynamic, 0, sizeof(k), &k);
 		crgpu_command_list_dispatch(cmd, 1, 1, 1);
 		indirect_barrier(cmd, d->dynamic_output, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_COMMON);
+	}
+	if (d->copied) {
+		indirect_barrier(cmd, d->copied, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(cmd, d->copy_source, d->copied, 0, 0, 16);
+		indirect_barrier(cmd, d->copied, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(cmd, d->copy_source, d->copied, 0, 0, 16);
 	}
 	crgpu_command_list_end(cmd);
 	++d->frame;
@@ -658,6 +679,22 @@ static void test_gpu_dispatch_indirect(gpu_frame f) {
 		CHECK(crgpu_buffer_create(f.device, &desc, &dyn_uniform) == CR_SUCCESS);
 	}
 	d.dynamic_output = indirect_buffer(f, CRGPU_BUFFER_USAGE_STORAGE, 64, "noalloc dynamic output");
+	d.copied = indirect_buffer(f, CRGPU_BUFFER_USAGE_TRANSFER_DST, 16, "noalloc copied twice");
+	{
+		crgpu_buffer_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type   = CR_STRUCT_TYPE_GPU_BUFFER_DESC;
+		desc.usage       = CRGPU_BUFFER_USAGE_TRANSFER_SRC;
+		desc.memory_kind = CRGPU_MEMORY_KIND_UPLOAD;
+		desc.size        = 16;
+		desc.debug_name  = "noalloc copy source";
+		CHECK(crgpu_buffer_create(f.device, &desc, &d.copy_source) == CR_SUCCESS);
+	}
+	if (!d.copy_source) {
+		crgpu_buffer_destroy(d.copied);
+		d.copied = NULL;
+	}
+	CHECK(d.copied != NULL);
 	if (dyn_pool && dyn_layouts[0] && dyn_layouts[1] && dyn_uniform && d.dynamic_output) {
 		crgpu_descriptor_set_desc set_desc;
 		memset(&set_desc, 0, sizeof(set_desc));
@@ -699,7 +736,7 @@ static void test_gpu_dispatch_indirect(gpu_frame f) {
 			ok = indirect_dispatch_frame(&d);
 		alloc_trace_stop();
 		CHECK(ok);
-		report("Carrottus GPU writing a dispatch's counts and dispatching from them, and a dynamic bind (card A3)");
+		report("Carrottus GPU writing a dispatch's counts and dispatching from them, a dynamic bind (card A3), and two copies into one buffer ordered (card S109)");
 		uint64_t best = UINT64_MAX;
 		for (int run = 0; run < TIMED_RUNS && ok; ++run) {
 			const uint64_t start = crperf_get_monotonic_time_ns();
@@ -715,6 +752,8 @@ static void test_gpu_dispatch_indirect(gpu_frame f) {
 		crgpu_fence_wait(f.device, &d.fence, &value, 1, true, UINT64_MAX);
 	}
 	crgpu_fence_destroy(d.fence);
+	crgpu_buffer_destroy(d.copy_source);
+	crgpu_buffer_destroy(d.copied);
 	crgpu_buffer_destroy(d.dynamic_output);
 	crgpu_buffer_destroy(dyn_uniform);
 	crgpu_descriptor_pool_destroy(dyn_pool);
@@ -735,9 +774,18 @@ static void test_gpu_dispatch_indirect(gpu_frame f) {
 #if defined(_WIN32) || CRGPU_COMPILE_METAL_API
 #define NOALLOC_PRESENT 1
 
+/* The most frames in flight the present loop runs at (card S95: 1, 2, 3). */
+#define PRESENT_MAX_FRAMES 3u
+
 typedef struct presenting {
 	gpu_frame f;
 	crgpu_swap_chain swap_chain;
+	/* One allocator and list a frame slot (card S95): slot 0 is f's, the
+	 * rest made for the loop. The slot advances at every present. */
+	crgpu_command_allocator allocators[PRESENT_MAX_FRAMES];
+	crgpu_command_list lists[PRESENT_MAX_FRAMES];
+	uint32_t frames_in_flight;
+	uint32_t slot;
 	uint32_t width, height;
 	uint64_t frame;
 	/* Of the timed runs: recording and the synced submit only, no acquire
@@ -752,45 +800,62 @@ static bool present_frame(presenting *p) {
 	if (!view)
 		return false;
 	const uint64_t start = crperf_get_monotonic_time_ns();
-	if (crgpu_command_allocator_reset(p->f.allocator) != CR_SUCCESS)
+	/* The slot's own allocator: acquire waited for its last submission. */
+	crgpu_command_list cmd = p->lists[p->slot];
+	if (crgpu_command_allocator_reset(p->allocators[p->slot]) != CR_SUCCESS)
 		return false;
-	record_frame(p->f.cmd, view, p->width, p->height, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_PRESENT_SRC, p->frame++, NULL);
+	record_frame(cmd, view, p->width, p->height, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_PRESENT_SRC, p->frame++, NULL);
 	const uint64_t submit_start = crperf_get_monotonic_time_ns();
-	const CR_RESULT submitted  = crgpu_command_queue_submit_lists_synced(p->f.queue, &p->f.cmd, 1, p->swap_chain);
+	const CR_RESULT submitted  = crgpu_command_queue_submit_lists_synced(p->f.queue, &cmd, 1, p->swap_chain);
 	const uint64_t end          = crperf_get_monotonic_time_ns();
 	p->recording_and_submit_ns += end - start;
 	p->submit_ns += end - submit_start;
 	if (submitted != CR_SUCCESS)
 		return false;
-	crgpu_swap_chain_present(p->swap_chain);
-	return true;
+	/* A present with a desc, its result returned (card S11 d). */
+	const crgpu_present_desc present = {.base = {CR_STRUCT_TYPE_GPU_PRESENT_DESC, NULL}};
+	const bool shown = crgpu_swap_chain_present(p->swap_chain, &present) == CR_SUCCESS;
+	p->slot          = (p->slot + 1) % p->frames_in_flight;
+	return shown;
 }
 
-static void test_gpu_present(crgpu_instance instance, gpu_frame f, void *window) {
+/* The present loop at [frames] frames in flight (card S95). */
+static void present_loop(gpu_frame f, crgpu_surface surface, uint32_t frames) {
 	presenting p;
 	memset(&p, 0, sizeof(p));
-	p.f                     = f;
-	crgpu_surface surface = NULL;
-	CHECK(crgpu_surface_create(instance, window, NULL, &surface) == CR_SUCCESS);
-	if (!surface)
-		return;
+	p.f                = f;
+	p.frames_in_flight = frames;
+	p.allocators[0]    = f.allocator;
+	p.lists[0]         = f.cmd;
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type      = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	bool ok                  = true;
+	for (uint32_t i = 1; i < frames && ok; ++i) {
+		CHECK(crgpu_command_allocator_create(f.device, &allocator_desc, &p.allocators[i]) == CR_SUCCESS);
+		if (p.allocators[i])
+			CHECK(crgpu_command_list_create(p.allocators[i], &p.lists[i]) == CR_SUCCESS);
+		ok = p.lists[i] != NULL;
+	}
+	uint32_t least = 0, most = 0;
+	CHECK(crgpu_surface_get_image_count_range(f.device, surface, &least, &most) == CR_SUCCESS);
 	crgpu_swap_chain_desc desc;
 	memset(&desc, 0, sizeof(desc));
-	desc.base.type = CR_STRUCT_TYPE_GPU_SWAP_CHAIN_DESC;
-	desc.surface   = surface;
-	desc.queue     = f.queue;
-	desc.width     = TARGET_SIZE;
-	desc.height    = TARGET_SIZE;
-#if CRGPU_COMPILE_METAL_API
-	desc.buffer_count = 1;
-#else
-	desc.buffer_count = 2;
-#endif
-	desc.format          = CRGPU_FORMAT_B8G8R8A8_UNORM;
-	desc.present_mode    = CRGPU_PRESENT_MODE_FIFO;
-	desc.present_scaling = CRGPU_PRESENT_SCALING_ONE_TO_ONE;
-	desc.fullscreen_mode = CRGPU_FULLSCREEN_MODE_WINDOWED;
-	CHECK(crgpu_swap_chain_create(f.device, &desc, &p.swap_chain) == CR_SUCCESS);
+	desc.base.type            = CR_STRUCT_TYPE_GPU_SWAP_CHAIN_DESC;
+	desc.surface              = surface;
+	desc.queue                = f.queue;
+	desc.width                = TARGET_SIZE;
+	desc.height               = TARGET_SIZE;
+	desc.buffer_count         = least;
+	desc.format               = CRGPU_FORMAT_B8G8R8A8_UNORM;
+	desc.color_space          = CRGPU_COLOR_SPACE_SRGB_NONLINEAR;
+	desc.present_mode         = CRGPU_PRESENT_MODE_FIFO;
+	desc.present_scaling      = CRGPU_PRESENT_SCALING_ONE_TO_ONE;
+	desc.fullscreen_mode      = CRGPU_FULLSCREEN_MODE_WINDOWED;
+	desc.max_frames_in_flight = frames;
+	if (ok)
+		CHECK(crgpu_swap_chain_create(f.device, &desc, &p.swap_chain) == CR_SUCCESS);
 	if (p.swap_chain) {
 		crgpu_swap_chain_desc created;
 		memset(&created, 0, sizeof(created));
@@ -798,7 +863,6 @@ static void test_gpu_present(crgpu_instance instance, gpu_frame f, void *window)
 		CHECK(crgpu_swap_chain_get_desc(p.swap_chain, &created) == CR_SUCCESS);
 		p.width  = created.width;
 		p.height = created.height;
-		bool ok  = true;
 		for (int i = 0; i < WARM_UP && ok; ++i)
 			ok = present_frame(&p);
 		CHECK(ok);
@@ -807,6 +871,7 @@ static void test_gpu_present(crgpu_instance instance, gpu_frame f, void *window)
 			ok = present_frame(&p);
 		alloc_trace_stop();
 		CHECK(ok);
+		printf("cr_noalloc_tests: present loop at %u frame%s in flight\n", (unsigned)frames, frames == 1 ? "" : "s");
 		report("Carrottus GPU's frame into a swap chain: acquire, record, synced submit, present");
 
 		uint64_t best = UINT64_MAX, best_recording = UINT64_MAX, best_submit = UINT64_MAX;
@@ -832,6 +897,19 @@ static void test_gpu_present(crgpu_instance instance, gpu_frame f, void *window)
 		crgpu_command_queue_wait_idle(f.queue);
 		crgpu_swap_chain_destroy(p.swap_chain);
 	}
+	for (uint32_t i = 1; i < frames; ++i) {
+		crgpu_command_list_destroy(p.lists[i]);
+		crgpu_command_allocator_destroy(p.allocators[i]);
+	}
+}
+
+static void test_gpu_present(crgpu_instance instance, gpu_frame f, void *window) {
+	crgpu_surface surface = NULL;
+	CHECK(crgpu_surface_create(instance, window, NULL, &surface) == CR_SUCCESS);
+	if (!surface)
+		return;
+	for (uint32_t frames = 1; frames <= PRESENT_MAX_FRAMES; ++frames)
+		present_loop(f, surface, frames);
 	crgpu_surface_destroy(surface);
 }
 #else

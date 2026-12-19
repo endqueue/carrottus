@@ -539,6 +539,8 @@ CR_RESULT crgpu___internal_get_adapter_properties(
 	*out_properties                 = facts->properties;
 	out_properties->base            = base;
 	out_properties->shader_formats  = 1u << crgpu___internal_shader_format();
+	// The adapter's own array, the same pointer from every read (card S11 a).
+	out_properties->queue_pools     = facts->queue_pools;
 
 	for (CR_STRUCT_BASE_OUT *link = out_properties->base.next; link; link = link->next) {
 #if CRGPU_EXT_MESH_SHADING
@@ -590,10 +592,77 @@ CR_RESULT crgpu___internal_check_swap_chain_desc(
 	case CRGPU_PRESENT_SCALING_ONE_TO_ONE:
 	case CRGPU_PRESENT_SCALING_STRETCH:
 	case CRGPU_PRESENT_SCALING_ASPECT_FIT:
-		return CR_SUCCESS;
+		break;
 	default:
 		return CR_RESULT_GPU_INVALID_PRESENT_SCALING;
 	}
+	switch (desc->color_space) {
+	case CRGPU_COLOR_SPACE_SRGB_NONLINEAR:
+	case CRGPU_COLOR_SPACE_EXTENDED_SRGB_LINEAR:
+	case CRGPU_COLOR_SPACE_HDR10_ST2084:
+		break;
+	default:
+		return CR_RESULT_GPU_INVALID_COLOR_SPACE;
+	}
+	switch (desc->present_mode) {
+	case CRGPU_PRESENT_MODE_FIFO:
+	case CRGPU_PRESENT_MODE_MAILBOX:
+	case CRGPU_PRESENT_MODE_IMMEDIATE:
+		break;
+	default:
+		return CR_RESULT_GPU_INVALID_PRESENT_MODE;
+	}
+	if (desc->max_frames_in_flight == 0)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	if (desc->max_frames_in_flight > CRGPU___MAX_FRAMES_IN_FLIGHT)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_swap_chain_image_count(
+    uint32_t buffer_count,
+    uint32_t least,
+    uint32_t most) {
+	if (buffer_count < least)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	if (buffer_count > most)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_surface_present_modes(
+    CRGPU_FEATURES features,
+    const void *surface,
+    const CRGPU_PRESENT_MODES *out_modes) {
+	if (!surface)
+		return CR_RESULT_GPU_INVALID_SURFACE;
+	// The surface's struct is the backend's; its head is first in every one.
+	if (CR_STALE_HEAD((const cr_object_head *)surface, "crgpu_surface_get_present_modes", "surface"))
+		return CR_RESULT_GPU_INVALID_SURFACE;
+	if (!out_modes)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	if (!(features & CRGPU_FEATURE_PRESENT))
+		return CR_RESULT_GPU_FEATURE_NOT_SUPPORTED;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_surface_image_count_range(
+    CRGPU_FEATURES features,
+    const void *surface,
+    const uint32_t *out_min,
+    const uint32_t *out_max) {
+	if (!surface)
+		return CR_RESULT_GPU_INVALID_SURFACE;
+	// The surface's struct is the backend's; its head is first in every one.
+	if (CR_STALE_HEAD((const cr_object_head *)surface, "crgpu_surface_get_image_count_range", "surface"))
+		return CR_RESULT_GPU_INVALID_SURFACE;
+	if (!out_min)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	if (!out_max)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	if (!(features & CRGPU_FEATURE_PRESENT))
+		return CR_RESULT_GPU_FEATURE_NOT_SUPPORTED;
+	return CR_SUCCESS;
 }
 
 CR_RESULT crgpu___internal_check_surface_present_scalings(
@@ -609,6 +678,70 @@ CR_RESULT crgpu___internal_check_surface_present_scalings(
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 	if (!(features & CRGPU_FEATURE_PRESENT))
 		return CR_RESULT_GPU_FEATURE_NOT_SUPPORTED;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_surface_formats(
+    CRGPU_FEATURES features,
+    const void *surface,
+    uint32_t capacity,
+    const CRGPU_SURFACE_FORMAT *out_formats,
+    const uint32_t *out_count) {
+	if (!surface)
+		return CR_RESULT_GPU_INVALID_SURFACE;
+	// The surface's struct is the backend's; its head is first in every one.
+	if (CR_STALE_HEAD((const cr_object_head *)surface, "crgpu_surface_get_formats", "surface"))
+		return CR_RESULT_GPU_INVALID_SURFACE;
+	// Both mean there is nowhere to write the answer.
+	if (!out_count || (!out_formats && capacity != 0))
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	if (!(features & CRGPU_FEATURE_PRESENT))
+		return CR_RESULT_GPU_FEATURE_NOT_SUPPORTED;
+	return CR_SUCCESS;
+}
+
+void crgpu___internal_write_surface_formats(
+    const CRGPU_SURFACE_FORMAT *pairs,
+    uint32_t count,
+    uint32_t capacity,
+    CRGPU_SURFACE_FORMAT *out_formats,
+    uint32_t *out_count) {
+	const uint32_t written = capacity < count ? capacity : count;
+	for (uint32_t i = 0; i < written; ++i)
+		out_formats[i] = pairs[i];
+	*out_count = count;
+}
+
+bool crgpu___internal_surface_formats_have(
+    const CRGPU_SURFACE_FORMAT *pairs,
+    uint32_t count,
+    CRGPU_FORMAT format,
+    CRGPU_COLOR_SPACE color_space) {
+	for (uint32_t i = 0; i < count; ++i)
+		if (pairs[i].format == format && pairs[i].color_space == color_space)
+			return true;
+	return false;
+}
+
+CR_RESULT crgpu___internal_check_present_desc(const crgpu_present_desc *desc) {
+	if (!desc)
+		return CR_RESULT_NULL_DESC;
+	return cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_PRESENT_DESC);
+}
+
+CR_RESULT crgpu___internal_check_submit_waits(const crgpu_submit_desc *desc) {
+	if (desc->wait_fence_count == 0)
+		return CR_SUCCESS;
+	// Each means a fence the submission can't wait on.
+	if (!desc->wait_fences || !desc->wait_fence_values)
+		return CR_RESULT_GPU_INVALID_FENCE;
+	for (uint32_t i = 0; i < desc->wait_fence_count; ++i) {
+		if (!desc->wait_fences[i])
+			return CR_RESULT_GPU_INVALID_FENCE;
+		// The fence's struct is the backend's; its head is first in every one.
+		if (CR_STALE_HEAD((const cr_object_head *)(const void *)desc->wait_fences[i], "crgpu_command_queue_submit", "wait_fences"))
+			return CR_RESULT_GPU_INVALID_FENCE;
+	}
 	return CR_SUCCESS;
 }
 
@@ -646,7 +779,7 @@ CR_RESULT crgpu___internal_check_device_desc(
 	if (desc->direct_queue_count == 0 && desc->compute_queue_count == 0 && desc->copy_queue_count == 0)
 		return CR_RESULT_ZERO_SIZE;
 	for (uint32_t i = 0; i < properties->queue_pool_count; ++i) {
-		const CRGPU_QUEUE_POOL *pool = &properties->queue_pools[i];
+		const CRGPU_QUEUE_POOL *pool = &facts->queue_pools[i];
 		// 64 bits: three counts near UINT32_MAX don't wrap into a small sum.
 		uint64_t asked = 0;
 		if (pool->kinds & CRGPU_QUEUE_KIND_DIRECT)
@@ -1586,8 +1719,6 @@ static const char *crgpu___object_kind_name(CRGPU___OBJECT_KIND kind) {
 		return "command list";
 	case CRGPU___OBJECT_FENCE:
 		return "fence";
-	case CRGPU___OBJECT_SEMAPHORE:
-		return "semaphore";
 	case CRGPU___OBJECT_SWAP_CHAIN:
 		return "swap chain";
 	case CRGPU___OBJECT_TIMESTAMP_SET:

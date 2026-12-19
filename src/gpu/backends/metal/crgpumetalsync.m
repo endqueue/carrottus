@@ -1,7 +1,6 @@
 //
-// Carrottus GPU Metal backend - fences (id<MTLSharedEvent>) and semaphores
-// (plain id<MTLEvent> - crgpu_semaphore never exposes a CPU-side accessor,
-// so it doesn't need MTLSharedEvent's CPU-visibility on top). Implemented and
+// Carrottus GPU Metal backend - fences (id<MTLSharedEvent>); a submission
+// waits on their values (card S11 f, crgpumetalcommand.m). Implemented and
 // verified against real Apple hardware.
 //
 
@@ -244,59 +243,6 @@ CR_RESULT crgpu_fence_wait(
 	if (result == CR_SUCCESS && atomic_load(&device_metal->_lost))
 		return CR_RESULT_GPU_DEVICE_LOST;
 	return result;
-}
-
-CR_RESULT crgpu_semaphore_create(
-    crgpu_device device,
-    crgpu_semaphore *out_semaphore) {
-	if (!device)
-		return CR_RESULT_GPU_INVALID_DEVICE;
-	if (CR_STALE(device, "crgpu_semaphore_create", "device"))
-		return CR_RESULT_GPU_INVALID_DEVICE;
-	if (!out_semaphore)
-		return CR_RESULT_NULL_OUTPUT_PARAMETER;
-
-	CR_RESULT sr = CR_SUCCESS;
-
-	crgpu_semaphore_metal *semaphore_metal = CR_NEW_ZEROED(&device->head.allocator, crgpu_semaphore_metal);
-	if (!semaphore_metal) {
-		sr = CR_RESULT_GENERAL_FAILURE;
-		goto failedattempt;
-	}
-	semaphore_metal->head.allocator = device->head.allocator;
-	CR_BIRTH_IN(semaphore_metal, &device->_quarantine);
-	semaphore_metal->_parent_device = (crgpu_device_metal *)device;
-
-	semaphore_metal->_event_mtl = [semaphore_metal->_parent_device->_device_mtl newEvent];
-	if (!semaphore_metal->_event_mtl) {
-		sr = CR_RESULT_API_SPECIFIC_FAILURE;
-		goto failedattempt;
-	}
-
-	CRGPU___LIVE_ADD(&semaphore_metal->_parent_device->_live, CRGPU___OBJECT_SEMAPHORE);
-	*out_semaphore = (crgpu_semaphore)semaphore_metal;
-
-	return sr;
-
-failedattempt:
-	CR_DELETE(&device->head.allocator, crgpu_semaphore_metal, semaphore_metal);
-	return sr;
-}
-
-void crgpu_semaphore_destroy(crgpu_semaphore semaphore) {
-	crgpu_semaphore_metal *semaphore_metal = (crgpu_semaphore_metal *)semaphore;
-	if (semaphore_metal) {
-		if (CR_STALE(semaphore, "crgpu_semaphore_destroy", "semaphore"))
-			return;
-		if (semaphore_metal->_event_mtl) {
-			[semaphore_metal->_event_mtl release];
-		}
-		CRGPU___LIVE_REMOVE(&semaphore_metal->_parent_device->_live, CRGPU___OBJECT_SEMAPHORE);
-		CR_KILL(semaphore);
-		const CR_ALLOCATOR allocator = semaphore_metal->head.allocator;
-		cr_string_free(&allocator, semaphore_metal->head.debug_name);
-		CR_RETIRE(CR_QUARANTINE_OF(semaphore_metal), &allocator, crgpu_semaphore_metal, semaphore_metal);
-	}
 }
 
 #endif // CRGPU_COMPILE_METAL_API

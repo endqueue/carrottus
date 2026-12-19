@@ -15,7 +15,84 @@
 #include "crcore.h"
 #include "crgpumetal.h"
 #include <Metal/Metal.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include <AppKit/AppKit.h>
+#else
+#include <UIKit/UIKit.h>
+#endif
 #include "../../../crstructbase.h"
+
+// How far past SDR white the screen [layer] is on can show (EDR): above 1
+// on an HDR screen. The window's screen where the layer is a view's on
+// macOS, else the main screen; read when asked, since it is the display's.
+static CGFloat crgpumetal___edr_headroom(CAMetalLayer *layer) {
+#if TARGET_OS_OSX
+	NSScreen *screen = nil;
+	id delegate      = layer.delegate;
+	if ([delegate isKindOfClass:[NSView class]])
+		screen = ((NSView *)delegate).window.screen;
+	if (!screen)
+		screen = [NSScreen mainScreen];
+	return screen ? screen.maximumPotentialExtendedDynamicRangeColorComponentValue : 1.0;
+#else
+	(void)layer;
+	return UIScreen.mainScreen.potentialEDRHeadroom;
+#endif
+}
+
+// The most pairs crgpumetal___surface_formats writes.
+#define CRGPUMETAL___MAX_SURFACE_FORMATS 6
+
+// The pairs a CAMetalLayer takes (crgpu.h, crgpu_surface_get_formats):
+// three with SRGB_NONLINEAR, and the HDR three where the screen's EDR
+// headroom is above 1. Writes [out] and returns the count.
+static uint32_t crgpumetal___surface_formats(CAMetalLayer *layer, CRGPU_SURFACE_FORMAT *out) {
+	uint32_t count = 0;
+	out[count++]   = (CRGPU_SURFACE_FORMAT){CRGPU_FORMAT_B8G8R8A8_UNORM, CRGPU_COLOR_SPACE_SRGB_NONLINEAR};
+	out[count++]   = (CRGPU_SURFACE_FORMAT){CRGPU_FORMAT_B8G8R8A8_UNORM_SRGB, CRGPU_COLOR_SPACE_SRGB_NONLINEAR};
+	out[count++]   = (CRGPU_SURFACE_FORMAT){CRGPU_FORMAT_R16G16B16A16_FLOAT, CRGPU_COLOR_SPACE_SRGB_NONLINEAR};
+	if (crgpumetal___edr_headroom(layer) > 1.0) {
+		out[count++] = (CRGPU_SURFACE_FORMAT){CRGPU_FORMAT_R16G16B16A16_FLOAT, CRGPU_COLOR_SPACE_EXTENDED_SRGB_LINEAR};
+		out[count++] = (CRGPU_SURFACE_FORMAT){CRGPU_FORMAT_R10G10B10A2_UNORM, CRGPU_COLOR_SPACE_HDR10_ST2084};
+		out[count++] = (CRGPU_SURFACE_FORMAT){CRGPU_FORMAT_R16G16B16A16_FLOAT, CRGPU_COLOR_SPACE_HDR10_ST2084};
+	}
+	return count;
+}
+
+// The present modes a CAMetalLayer takes (crgpu.h,
+// crgpu_surface_get_present_modes): FIFO, and IMMEDIATE where the layer
+// has displaySyncEnabled (macOS). No MAILBOX.
+static CRGPU_PRESENT_MODES crgpumetal___present_modes(void) {
+#if TARGET_OS_OSX
+	return CRGPU_PRESENT_MODES_FIFO | CRGPU_PRESENT_MODES_IMMEDIATE;
+#else
+	return CRGPU_PRESENT_MODES_FIFO;
+#endif
+}
+
+// The back buffer counts a CAMetalLayer takes (crgpu.h,
+// crgpu_surface_get_image_count_range): one drawable addressed at a time.
+#define CRGPUMETAL___MIN_BUFFERS 1u
+#define CRGPUMETAL___MAX_BUFFERS 1u
+
+// The most drawables Core Animation lets a layer hold
+// (CAMetalLayer.maximumDrawableCount: 2 or 3).
+#define CRGPUMETAL___MAX_DRAWABLES 3u
+
+// The layer's colorspace for [space], which has passed the desc's checks; a
+// new reference the caller releases.
+static CGColorSpaceRef crgpumetal___color_space(CRGPU_COLOR_SPACE space) {
+	switch (space) {
+	case CRGPU_COLOR_SPACE_EXTENDED_SRGB_LINEAR:
+		return CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+	case CRGPU_COLOR_SPACE_HDR10_ST2084:
+		return CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+	case CRGPU_COLOR_SPACE_SRGB_NONLINEAR:
+	default:
+		return CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	}
+}
 
 // The layer's contentsGravity for [scaling], which has passed
 // crgpu___internal_check_swap_chain_desc. Core Animation names the
@@ -40,28 +117,12 @@ static void crgpumetal___internal_destroy_swap_chain(crgpu_swap_chain_metal *swa
 		return;
 	// Everything below was made through the swap chain's allocator.
 	const CR_ALLOCATOR allocator = swap_chain_metal->head.allocator;
-	// A destroyed swap chain's semaphores, fence, images and views go to its
+	// A destroyed swap chain's fence, images and views go to its
 	// device's quarantine with it (crstale.h); NULL on a create's failure
 	// path, which frees them at once.
 	CR_QUARANTINE_KEEP(quarantine, swap_chain_metal);
 	if (swap_chain_metal->_current_drawable) {
 		[swap_chain_metal->_current_drawable release];
-	}
-	if (swap_chain_metal->_image_available_semaphore) {
-		CR_KILL(swap_chain_metal->_image_available_semaphore);
-		if (swap_chain_metal->_image_available_semaphore->_event_mtl) {
-			[swap_chain_metal->_image_available_semaphore->_event_mtl release];
-		}
-		cr_string_free(&allocator, swap_chain_metal->_image_available_semaphore->head.debug_name);
-		CR_RETIRE(quarantine, &allocator, crgpu_semaphore_metal, swap_chain_metal->_image_available_semaphore);
-	}
-	if (swap_chain_metal->_render_finished_semaphore) {
-		CR_KILL(swap_chain_metal->_render_finished_semaphore);
-		if (swap_chain_metal->_render_finished_semaphore->_event_mtl) {
-			[swap_chain_metal->_render_finished_semaphore->_event_mtl release];
-		}
-		cr_string_free(&allocator, swap_chain_metal->_render_finished_semaphore->head.debug_name);
-		CR_RETIRE(quarantine, &allocator, crgpu_semaphore_metal, swap_chain_metal->_render_finished_semaphore);
 	}
 	if (swap_chain_metal->_in_flight_fence) {
 		CR_KILL(swap_chain_metal->_in_flight_fence);
@@ -175,6 +236,63 @@ CR_RESULT crgpu_surface_get_present_scalings(
 	return CR_SUCCESS;
 }
 
+CR_RESULT crgpu_surface_get_present_modes(
+    crgpu_device device,
+    crgpu_surface surface,
+    CRGPU_PRESENT_MODES *out_modes) {
+	if (!device)
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_surface_get_present_modes", "device"))
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT sr = crgpu___internal_check_surface_present_modes(device->_features, surface, out_modes);
+	if (sr != CR_SUCCESS)
+		return sr;
+	*out_modes = crgpumetal___present_modes();
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu_surface_get_image_count_range(
+    crgpu_device device,
+    crgpu_surface surface,
+    uint32_t *out_min,
+    uint32_t *out_max) {
+	if (!device)
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_surface_get_image_count_range", "device"))
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT sr = crgpu___internal_check_surface_image_count_range(device->_features, surface, out_min, out_max);
+	if (sr != CR_SUCCESS)
+		return sr;
+	*out_min = CRGPUMETAL___MIN_BUFFERS;
+	*out_max = CRGPUMETAL___MAX_BUFFERS;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu_surface_get_formats(
+    crgpu_device device,
+    crgpu_surface surface,
+    uint32_t capacity,
+    CRGPU_SURFACE_FORMAT *out_formats,
+    uint32_t *out_count) {
+	if (!device)
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_surface_get_formats", "device"))
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT sr = crgpu___internal_check_surface_formats(device->_features, surface, capacity, out_formats, out_count);
+	if (sr != CR_SUCCESS)
+		return sr;
+	CAMetalLayer *layer = ((crgpu_surface_metal *)surface)->_metal_layer;
+	if (!layer)
+		return CR_RESULT_GPU_INVALID_SURFACE;
+	CRGPU_SURFACE_FORMAT pairs[CRGPUMETAL___MAX_SURFACE_FORMATS];
+	uint32_t count = 0;
+	@autoreleasepool {
+		count = crgpumetal___surface_formats(layer, pairs);
+	}
+	crgpu___internal_write_surface_formats(pairs, count, capacity, out_formats, out_count);
+	return CR_SUCCESS;
+}
+
 CR_RESULT crgpu_swap_chain_create(
     crgpu_device device,
     const crgpu_swap_chain_desc *desc,
@@ -186,30 +304,39 @@ CR_RESULT crgpu_swap_chain_create(
 	const CR_RESULT desc_sr = crgpu___internal_check_swap_chain_desc(device->_features, desc, out_swap_chain);
 	if (desc_sr != CR_SUCCESS)
 		return desc_sr;
-	// Metal has no stable, enumerable N-image array the way Vulkan/D3D12 do -
-	// CAMetalLayer hands out one drawable at a time from an internal pool, so
-	// there is exactly one addressable image at any moment. Reject anything
-	// else rather than silently reinterpreting the caller's request.
-	if (desc->buffer_count != 1)
-		return CR_RESULT_DESC_INVALID_PARAMETERS;
-	// MAILBOX has no CAMetalLayer equivalent - there is no "replace the
-	// queued frame instead of blocking" toggle distinct from vsync. FIFO and
-	// IMMEDIATE are both accepted but not distinguished from one another on
-	// this backend (no displaySyncEnabled wiring in this pass).
-	if (desc->present_mode == CRGPU_PRESENT_MODE_MAILBOX)
-		return CR_RESULT_DESC_INVALID_PARAMETERS;
-
 	crgpu_surface_metal *surface_metal = (crgpu_surface_metal *)desc->surface;
 	if (!surface_metal->_metal_layer)
 		return CR_RESULT_GPU_INVALID_SURFACE;
 	// Every layer takes all three (crgpu_surface_get_present_scalings), so
 	// none is refused with CR_RESULT_GPU_PRESENT_SCALING_NOT_SUPPORTED here.
 
-	// The format table's presentable formats: the ones a CAMetalLayer takes.
+	// The pair, as crgpu_surface_get_formats reports the layer's (card
+	// S11 c): taken exactly or refused.
+	{
+		CRGPU_SURFACE_FORMAT pairs[CRGPUMETAL___MAX_SURFACE_FORMATS];
+		uint32_t count = 0;
+		@autoreleasepool {
+			count = crgpumetal___surface_formats(surface_metal->_metal_layer, pairs);
+		}
+		if (!crgpu___internal_surface_formats_have(pairs, count, desc->format, desc->color_space))
+			return CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED;
+	}
+	// The mode as the layer takes it (card S95): no MAILBOX, and IMMEDIATE
+	// on macOS only.
+	if (!((crgpumetal___present_modes() >> desc->present_mode) & 1u))
+		return CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED;
+	// Metal has no stable, enumerable N-image array the way Vulkan/D3D12
+	// do - CAMetalLayer hands out one drawable at a time from an internal
+	// pool, so there is exactly one addressable image at any moment
+	// (crgpu_surface_get_image_count_range).
+	{
+		const CR_RESULT count_sr =
+		    crgpu___internal_check_swap_chain_image_count(desc->buffer_count, CRGPUMETAL___MIN_BUFFERS, CRGPUMETAL___MAX_BUFFERS);
+		if (count_sr != CR_SUCCESS)
+			return count_sr;
+	}
 	const crgpumetal_format_info *format_info = crgpumetal___format_info(desc->format);
-	if (!format_info->presentable)
-		return CR_RESULT_DESC_INVALID_PARAMETERS;
-	MTLPixelFormat pixel_format = format_info->pixel;
+	MTLPixelFormat pixel_format               = format_info->pixel;
 
 	CR_RESULT sr = CR_SUCCESS;
 
@@ -222,7 +349,6 @@ CR_RESULT crgpu_swap_chain_create(
 	CR_BIRTH_IN(swap_chain_metal, &device->_quarantine);
 	swap_chain_metal->_parent_device    = (crgpu_device_metal *)device;
 	swap_chain_metal->_desc             = *desc;
-	swap_chain_metal->_desc.buffer_count = 1; // Truthful, not the caller's raw request - see above.
 	swap_chain_metal->_metal_layer      = surface_metal->_metal_layer;
 	swap_chain_metal->_present_queue    = (crgpu_command_queue_metal *)desc->queue;
 
@@ -232,12 +358,34 @@ CR_RESULT crgpu_swap_chain_create(
 	// framebufferOnly drawables can only be rendered into; any other usage
 	// (blit source/destination, sampling, storage) needs it off.
 	swap_chain_metal->_metal_layer.framebufferOnly = desc->usage == 0 ? YES : NO;
+	// The frames in flight (card S95, Q5 a): one drawable shown, the rest in
+	// flight, from the caller's number, at most Core Animation's 3.
+	{
+		const uint32_t drawables = desc->max_frames_in_flight + 1u;
+		swap_chain_metal->_metal_layer.maximumDrawableCount =
+		    drawables < CRGPUMETAL___MAX_DRAWABLES ? drawables : CRGPUMETAL___MAX_DRAWABLES;
+	}
+#if TARGET_OS_OSX
+	// FIFO waits for the display; IMMEDIATE shows a drawable at once and may
+	// tear (card S95). iOS has FIFO only, and no such property.
+	swap_chain_metal->_metal_layer.displaySyncEnabled = desc->present_mode == CRGPU_PRESENT_MODE_FIFO ? YES : NO;
+#endif
 	// How a drawable of another size than the layer's bounds is shown. No
 	// magnificationFilter: no filter is promised on any backend.
 	[CATransaction begin];
 	[CATransaction setDisableActions:YES];
 	swap_chain_metal->_metal_layer.contentsGravity =
 	    crgpumetal___contents_gravity(swap_chain_metal->_metal_layer, desc->present_scaling);
+	// The colour space, tagged (card S11 c): no colour matching before, so
+	// sRGB content showed over-saturated on a P3 display. EDR for the two
+	// past SDR.
+	{
+		CGColorSpaceRef color_space = crgpumetal___color_space(desc->color_space);
+		swap_chain_metal->_metal_layer.colorspace = color_space;
+		CGColorSpaceRelease(color_space);
+		swap_chain_metal->_metal_layer.wantsExtendedDynamicRangeContent =
+		    desc->color_space == CRGPU_COLOR_SPACE_SRGB_NONLINEAR ? NO : YES;
+	}
 	[CATransaction commit];
 
 	// _desc.buffer_count (1) long each, the count they are freed with.
@@ -269,59 +417,9 @@ CR_RESULT crgpu_swap_chain_create(
 	swap_chain_metal->_back_buffer_image_views[0]._desc.type         = CRGPU_IMAGE_VIEW_TYPE_2D;
 	swap_chain_metal->_back_buffer_image_views[0]._desc.parent_image = (crgpu_image)&swap_chain_metal->_back_buffer_images[0];
 
-	// image_available: attach it to the struct before doing anything that
-	// can fail, so crgpumetal___internal_destroy_swap_chain always finds
-	// and cleans it up regardless of where creation stops.
-	swap_chain_metal->_image_available_semaphore = CR_NEW_ZEROED(&swap_chain_metal->head.allocator, crgpu_semaphore_metal);
-	if (!swap_chain_metal->_image_available_semaphore) {
-		sr = CR_RESULT_GENERAL_FAILURE;
-		goto failedattempt;
-	}
-	swap_chain_metal->_image_available_semaphore->head.allocator = swap_chain_metal->head.allocator;
-	CR_BIRTH(swap_chain_metal->_image_available_semaphore);
-	swap_chain_metal->_image_available_semaphore->_parent_device = swap_chain_metal->_parent_device;
-	swap_chain_metal->_image_available_semaphore->_event_mtl =
-	    [swap_chain_metal->_parent_device->_device_mtl newEvent];
-	if (!swap_chain_metal->_image_available_semaphore->_event_mtl) {
-		sr = CR_RESULT_API_SPECIFIC_FAILURE;
-		goto failedattempt;
-	}
-	// Signal it exactly once, right now, and never touch it again - Metal's
-	// nextDrawable already blocks until an image is genuinely available
-	// before crgpu_swap_chain_acquire_next_image returns, so every
-	// subsequent wait against this value is, and should be, a permanent
-	// no-op. Blocking briefly here at creation is fine; this never runs
-	// per-frame.
-	swap_chain_metal->_image_available_semaphore->_signal_value = 1;
-	// The buffer is autoreleased, and a caller in plain C may have no pool
-	// that ever drains: one of its own frees it here.
-	@autoreleasepool {
-		id<MTLCommandBuffer> init_buffer =
-		    [swap_chain_metal->_present_queue->_command_queue_mtl commandBuffer];
-		[init_buffer encodeSignalEvent:swap_chain_metal->_image_available_semaphore->_event_mtl value:1];
-		[init_buffer commit];
-		[init_buffer waitUntilCompleted];
-	}
-
-	// render_finished / in_flight: real, usable objects (a caller can signal
-	// render_finished via crgpu_command_queue_submit same as on Vulkan/D3D12), but
-	// crgpu_swap_chain_present below never consumes either of them itself -
-	// see crgpu_swap_chain_metal's struct comment for why.
-	swap_chain_metal->_render_finished_semaphore = CR_NEW_ZEROED(&swap_chain_metal->head.allocator, crgpu_semaphore_metal);
-	if (!swap_chain_metal->_render_finished_semaphore) {
-		sr = CR_RESULT_GENERAL_FAILURE;
-		goto failedattempt;
-	}
-	swap_chain_metal->_render_finished_semaphore->head.allocator = swap_chain_metal->head.allocator;
-	CR_BIRTH(swap_chain_metal->_render_finished_semaphore);
-	swap_chain_metal->_render_finished_semaphore->_parent_device = swap_chain_metal->_parent_device;
-	swap_chain_metal->_render_finished_semaphore->_event_mtl =
-	    [swap_chain_metal->_parent_device->_device_mtl newEvent];
-	if (!swap_chain_metal->_render_finished_semaphore->_event_mtl) {
-		sr = CR_RESULT_API_SPECIFIC_FAILURE;
-		goto failedattempt;
-	}
-
+	// in_flight: signaled by each submission made with the swap chain
+	// (crgpumetalcommand.m); crgpu_swap_chain_present itself consumes
+	// nothing - see crgpu_swap_chain_metal's struct comment.
 	swap_chain_metal->_in_flight_fence = CR_NEW_ZEROED(&swap_chain_metal->head.allocator, crgpu_fence_metal);
 	if (!swap_chain_metal->_in_flight_fence) {
 		sr = CR_RESULT_GENERAL_FAILURE;
@@ -379,9 +477,16 @@ uint32_t crgpu_swap_chain_acquire_next_image(crgpu_swap_chain swap_chain) {
 	if (CR_STALE(swap_chain, "crgpu_swap_chain_acquire_next_image", "swap_chain"))
 		return CR_UINT32_MAX;
 
-	// Blocks until a drawable is genuinely available - this is exactly what
-	// makes _image_available_semaphore a permanent no-op wait everywhere
-	// else in this backend (see crgpu_swap_chain_create).
+	// The submission max_frames_in_flight presents back: the value of the
+	// slot this frame reuses, waited for on the CPU (card S95). 0 is
+	// nothing yet.
+	const uint64_t pending = swap_chain_metal->_slot_values[swap_chain_metal->_current_frame];
+	if (pending != 0 &&
+	    ![swap_chain_metal->_in_flight_fence->_shared_event_mtl waitUntilSignaledValue:pending timeoutMS:CR_UINT64_MAX])
+		return CR_UINT32_MAX;
+
+	// Blocks until a drawable is genuinely available, so a submission needs
+	// no image-available wait on this backend.
 	id<CAMetalDrawable> drawable = [swap_chain_metal->_metal_layer nextDrawable];
 	if (!drawable)
 		return 0;
@@ -413,14 +518,21 @@ uint32_t crgpu_swap_chain_acquire_next_image(crgpu_swap_chain swap_chain) {
 	return 0;
 }
 
-void crgpu_swap_chain_present(crgpu_swap_chain swap_chain) {
+CR_RESULT crgpu_swap_chain_present(crgpu_swap_chain swap_chain, const crgpu_present_desc *desc) {
 	crgpu_swap_chain_metal *swap_chain_metal = (crgpu_swap_chain_metal *)swap_chain;
 	if (!swap_chain_metal)
-		return;
+		return CR_RESULT_GPU_INVALID_SWAP_CHAIN;
 	if (CR_STALE(swap_chain, "crgpu_swap_chain_present", "swap_chain"))
-		return;
+		return CR_RESULT_GPU_INVALID_SWAP_CHAIN;
+	const CR_RESULT desc_sr = crgpu___internal_check_present_desc(desc);
+	if (desc_sr != CR_SUCCESS)
+		return desc_sr;
+	if (atomic_load(&swap_chain_metal->_parent_device->_lost))
+		return CR_RESULT_GPU_DEVICE_LOST;
+	// No drawable: nextDrawable gave none at the acquire. Metal has no
+	// out-of-date swap chain (crgpu.h).
 	if (!swap_chain_metal->_current_drawable)
-		return;
+		return CR_RESULT_API_SPECIFIC_FAILURE;
 
 	// No explicit wait needed: this buffer is committed to
 	// _desc.queue - the same queue the caller was required to render this
@@ -441,6 +553,9 @@ void crgpu_swap_chain_present(crgpu_swap_chain swap_chain) {
 		[present_buffer commit];
 	}
 	crgpumetal___queue_leave(swap_chain_metal->_present_queue);
+	// The frame slot advances at every present (card S95).
+	swap_chain_metal->_current_frame = (swap_chain_metal->_current_frame + 1) % swap_chain_metal->_desc.max_frames_in_flight;
+	return CR_SUCCESS;
 }
 
 crgpu_image_view crgpu_swap_chain_get_image_view(
@@ -456,24 +571,6 @@ crgpu_image_view crgpu_swap_chain_get_image_view(
 	if (!swap_chain_metal->_back_buffer_image_views)
 		return NULL;
 	return (crgpu_image_view)&swap_chain_metal->_back_buffer_image_views[image_index];
-}
-
-crgpu_semaphore crgpu_swap_chain_get_image_available_semaphore(crgpu_swap_chain swap_chain) {
-	crgpu_swap_chain_metal *swap_chain_metal = (crgpu_swap_chain_metal *)swap_chain;
-	if (!swap_chain_metal)
-		return NULL;
-	if (CR_STALE(swap_chain, "crgpu_swap_chain_get_image_available_semaphore", "swap_chain"))
-		return NULL;
-	return (crgpu_semaphore)swap_chain_metal->_image_available_semaphore;
-}
-
-crgpu_semaphore crgpu_swap_chain_get_render_finished_semaphore(crgpu_swap_chain swap_chain) {
-	crgpu_swap_chain_metal *swap_chain_metal = (crgpu_swap_chain_metal *)swap_chain;
-	if (!swap_chain_metal)
-		return NULL;
-	if (CR_STALE(swap_chain, "crgpu_swap_chain_get_render_finished_semaphore", "swap_chain"))
-		return NULL;
-	return (crgpu_semaphore)swap_chain_metal->_render_finished_semaphore;
 }
 
 #endif // CRGPU_COMPILE_METAL_API

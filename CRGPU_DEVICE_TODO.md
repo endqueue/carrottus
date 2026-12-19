@@ -1167,7 +1167,9 @@ refused where the surface can't take it, with a query to choose by:
   of `buffer_count` (a listed break: a caller asking for fewer than its
   surface's minimum now fails), its tests (the range on a hidden window's
   surface on every adapter, a count past each end refused, the count got
-  back). Each caller asks the query and chooses. Not built.
+  back). Each caller asks the query and chooses. **Carried by card S95
+  (its Q6 a) and built with it on the Fedora desktop 2026-12-18**
+  (`drafts/built/crgpu_swap_chain_frames_draft.h`, section C).
 
 ## Later, not in this change
 
@@ -1923,16 +1925,37 @@ refused where the surface can't take it, with a query to choose by:
   revised when presented).** What would otherwise break to add hardware
   decode and encode, HDR output, presentation timing or shared resources
   after 1.0:
-  - Changed before 1.0, in `crgpu_room_before_1_0_draft.h` (approved
-    2026-11-01, not built):
+  - Changed before 1.0, in `drafts/built/crgpu_room_before_1_0_draft.h`
+    (approved 2026-11-01; SHA-256 with carriage returns removed, its text
+    as committed at `3a34dfd`:
+    `d5d3fe8ca46f74a591b79050299a4767c3d90aeb989093fb908c50971f553321`).
+    **Built on the Fedora desktop 2026-12-18** (`prompts/owed_builds_09_s11_record.md`):
+    the header, the shared checks, the Vulkan backend run on RADV and
+    llvmpipe (an X11 window never mapped and a role-less Wayland surface
+    made in `crgpu_objects_test`), and every caller in the workspace,
+    changed and run in the same step. **Not verified
+    yet:** the D3D12 half (the pairs and the HDR output's reading,
+    `_SRGB` buffers made UNORM with `_SRGB` views,
+    `CheckColorSpaceSupport`/`SetColorSpace1`, Present's HRESULT, the
+    queue's `Wait`), written, not compiled, and the hidden window's checks
+    and the resize until OUT_OF_DATE, for a Windows pass at the user's
+    call; the Metal half (the pairs with the screen's EDR headroom, the
+    layer's colorspace and EDR, present's result, the fence waits in a
+    command buffer of their own, whose holding of later buffers the
+    two-queue test settles, else the draft's fallback), written, not
+    compiled, and `cr_noalloc_tests`' present loop, for the Mac's port
+    pass; HDR swap chains on an HDR display (the MacBook's XDR screen; a
+    Windows display in HDR).
     - (a) `CRGPU_ADAPTER_PROPERTIES::queue_pools` becomes a pointer to
       the adapter's own array, of any length, same names (a fixed `[8]`
       would still guess at drivers' families);
     - (c) `crgpu_swap_chain_desc::color_space`, required
       (`CRGPU_COLOR_SPACE`, Vulkan's names: `SRGB_NONLINEAR`,
       `EXTENDED_SRGB_LINEAR`, `HDR10_ST2084`; what the display reads, where
-      the format is what the GPU writes), with `crgpu_get_surface_formats()`
-      reporting a surface's format and colour space pairs; none existed, and
+      the format is what the GPU writes), with `crgpu_surface_get_formats()`
+      reporting a surface's format and colour space pairs (the draft's
+      `crgpu_get_surface_formats()`, renamed by card S125, 2026-12-18, for
+      `check.sh naming`); none existed, and
       a caller chose a format blind. Fixed with it: Vulkan's silent fallback
       to `B8G8R8A8_SRGB`, D3D12 failing every `_SRGB` swap chain (buffers
       UNORM, views `_SRGB`), and Metal's untagged layer (no colour matching,
@@ -3190,6 +3213,18 @@ questions answered as recommended (the record's "For the user"). SHA-256
 with carriage returns removed (card X23):
 `52ac8c453b4144df643225079f40c92b066be07727e2002c48313ea2ffba9f31`.
 Every session building it checks this first and stops on a mismatch.
+**Built on the Fedora desktop 2026-12-17** (the workspace's
+`prompts/owed_builds_04_s110c_record.md`): `crgpu.h`'s text on the set
+calls, the begin, the six draws, the mesh dispatch and the bundles; no
+backend code changes (each sets neither at begin, read in all three); no
+ABI change. Tests in `crgpu_objects_test` ("A pass's viewport and
+scissor": T1a to T1c, T2) and two provoked misuses
+(`crgpu_viewport_unset_misuse`, `crgpu_scissor_unset_misuse`, in
+`tests/validated_expect.txt`), run on RADV and llvmpipe under
+`tests/run_validated.sh`. **Not verified yet:** T1a to T1c and T2 on
+Metal (T2 compiled out there; the Mac's port pass) and on D3D12 (a Windows
+run at the user's call); Metal's and D3D12's begin read, not compiled.
+Draft: `drafts/built/crgpu_pass_viewport_scissor_draft.h`.
 
 ## D3D12's image barriers from the caller's old layout (card S108, decided 2026-12-16 with the user: a)
 
@@ -3218,6 +3253,34 @@ questions answered as recommended (the record's "For the user"), with
 S109. SHA-256 with carriage returns removed (card X23):
 `2a695247ac0dbe7eacbcc733bba2c37ee1610a976a3f6a65fe949a0a7f330de6`.
 Every session building it checks this first and stops on a mismatch.
+**Written 2026-12-17, not compiled** (the owed builds chain's step 06, on
+the Fedora desktop 2026-12-18; record `prompts/owed_builds_06_s108_record.md`
+in the workspace): `crgpu.h`'s and `crgpu_d3d12_natives.h`' text; D3D12's
+image barriers as enhanced texture barriers through one table
+(`crgpud3d12renderpass.cpp`), `pipeline_barrier`'s image entries through
+it, the resolves' barriers, images created in COMMON by
+`CreateCommittedResource3`/`CreatePlacedResource2`, `_current_state` and
+`_subresource_states` removed, an adapter without
+`EnhancedBarriersSupported` not listed. Vulkan and Metal unchanged; the
+tests (T3 to T7, the out-of-memory and no-allocation items) run on RADV
+and llvmpipe, silent under validation and synchronization validation.
+Nothing of the D3D12 half compiles here, so the draft stays beside
+`crgpu.h` until the Windows pass builds it. **Not verified yet**, at a
+Windows pass (at the user's call, X65), on the Iris Xe, the RTX A2000 and
+WARP:
+- the backend compiled (Agility SDK or runtime with
+  `CreateCommittedResource3`, `CreatePlacedResource2`,
+  `GetResourceAllocationInfo3` and `Barrier`);
+- `OPTIONS12`'s `EnhancedBarriersSupported` read on each adapter: all
+  three listed by `crgpu_adapter_enumerate()`. An adapter missing from the
+  list lacks it, and gets the card's c, drafted then;
+- T1 to T7 seen failing on today's backend (the commit before this one)
+  under `tests/run_validated.sh --mode d3d12`, then silent after, with and
+  without GPU-based validation (D3DConfig); the provoked misuses' D3D12
+  ids listed in `tests/validated_expect.txt` as `D3D12-<number>`
+  (`crgpu_wrong_old_layout_misuse` and the three before it);
+- Rend's `test_fog_records` silent; a caller's frame timed against
+  today's (the narrower syncs, and COMMON for the transfer layouts).
 
 ## Equal transfer states order transfers (card S109, decided 2026-12-16 with the user: a)
 
@@ -3245,6 +3308,28 @@ questions answered as recommended (the record's "For the user"), with
 S108. SHA-256 with carriage returns removed (card X23):
 `6a937b635fe898f8759f4bfa45465ba6cad4e0b121769f87af1aa2e29884e5e5`.
 Every session building it checks this first and stops on a mismatch.
+**Built on the Fedora desktop 2026-12-18** (the owed builds chain's step
+07; record `prompts/owed_builds_07_s109_record.md` in the workspace): the
+`crgpu.h` and `crgpu_d3d12_natives.h` texts; Vulkan unchanged (it always
+recorded transfer writes to transfer writes); T1 to T8, each seen failing
+first without its barrier under synchronization validation on RADV, and
+the provoked `crgpu_unordered_copies_misuse` (`validated_expect.txt`, sync
+mode only); Rend's two callers (a ONCE store's overlapping uploads, a
+BLAS's compacted size). The draft moved to `drafts/built/crgpu_transfer_order_draft.h`.
+T1's image half stays in waited submissions: joined into one list, the
+layer reports its own BC7 edge-block write after write with the barrier
+recorded (the test's comment). **Not verified yet:**
+- D3D12 (written, not compiled; a Windows pass at your call, X65): buffers
+  created in layout UNDEFINED and moved by enhanced buffer barriers (the
+  per-list-type table in `crgpud3d12command.cpp`; SYNC_ALL on a copy list
+  as the COMMON row asks, to confirm), COPY to COPY for buffers and for
+  TRANSFER_DST images, the structures' buffer barriers; T1 to T8 (T4
+  compiled out) as guards under `run_validated.sh --mode d3d12`, with and
+  without GPU-based validation; the ray query scenarios; `cr_noalloc_tests`'
+  copy pair (the buffer scratch grows once).
+- Metal (written, not compiled; the Mac's pass): a COPY_DEST to COPY_DEST
+  entry or a TRANSFER_DST to TRANSFER_DST barrier ends the open blit
+  encoder (Q5); T1 to T8 (T4 compiled out) for their bytes.
 
 ## A render target's clear value (card A100, decided 2026-12-16 with the user: c)
 
@@ -3268,6 +3353,29 @@ with Rend's half (A103) and, by Q3 a, the products' zero-clear sites.
 SHA-256 with carriage returns removed (card X23):
 `d8a946dbc21b5e08f98b846466a7cf23efd9143b141269607c8715234271b690`.
 Every session building it checks this first and stops on a mismatch.
+**Built on the Fedora desktop 2026-12-18** (the owed builds chain's step
+08; record `prompts/owed_builds_08_a100_record.md` in the workspace), with
+Rend's half (A103) and the products' zero-clear sites: the `crgpu.h`
+texts (CRGPU_CLEAR_VALUE's @brief and `format`, `crgpu_image_desc::clear_value`);
+D3D12's `crgpu_d3d12_get_image_clear_value()` returning none for UNKNOWN;
+`test_clear_value()` (the named images, in the main run) and
+`crgpu_clear_without_value` (`--provoke-clear-without-value`, none named),
+both silent on Vulkan (RADV and llvmpipe), as before the change: the value
+is unread there. `run_validated.sh`'s d3d12 mode takes several ids for one
+test; `validated_expect.txt` lists the new test's D3D12-820 and -821. The
+draft moved to `drafts/built/crgpu_clear_value_draft.h`. Card S118's Q2 (a
+refusal of a named format other than the image's) is a card of its own,
+not built. **Not verified yet:**
+- D3D12 (written, not compiled; a Windows pass at your call, X65): the
+  backend's change and the tests' info-queue half (the first C caller of
+  `d3d12.h`'s COM interface, COBJMACROS and dxguid): first on the parent
+  commit, then on the change, as the draft says; whether each clear call of
+  an image naming none stores [820] / [821] with "did not pass any clear
+  value" (S117's condition), and what BeginRenderPass's clears store
+  (recorded, not asserted; an id it stores joins the expect list); the named
+  images silent; `run_validated.sh --mode d3d12`'s two ids.
+- Metal (the Mac's pass): the clear value tests (the backend is unchanged:
+  the value is unread).
 
 ## A render-pass layout and a framebuffer for devices without dynamic rendering (card S78, decided 2026-11-30 with the user: every recommendation)
 
@@ -3315,7 +3423,24 @@ approved draft moves to `drafts/built/` once built.
   SHA-256 `cf3f6b4f7adf3197390fe1af6baa183309c29602d95be55fa833faa670ce7432`. Owed: its build on all three backends (whether the shader tools make a `TaskEXT` entry point a Metal object function confirmed there; Metal reports no bit until then); then crgpusamples' MeshletCull and DynamicLOD.
 - **S94, approved 2026-12-16** (every question as recommended): `crgpu_queue_sharing_draft.h`,
   SHA-256 `3fe9f3497d415c907b35c6a3b42bfddddd81d208aea35cd229cbf5171f5f99f3`. Owed: its build on all three backends (D3D12's cross-queue state rules, Metal's tracking across queues and RADV's compression on CONCURRENT images confirmed there); crgpusamples' Part 6b case given the struct.
-- **S95, approved 2026-12-16** (every question as recommended): `crgpu_swap_chain_frames_draft.h`,
-  SHA-256 `576079762b6d798a269cd1fb00c48c95ad6dcf557814a6c8206803425468dc98`. Owed: its build after the room-before-1.0 draft's (c), (d) and (f) (`crgpu_room_before_1_0_draft.h`, approved, not built), with every caller in the workspace rebuilt in the same change (each named in the build's prompt); `./check.sh --update-abi` naming the breaks.
+- **S95, approved 2026-12-16** (every question as recommended): `drafts/built/crgpu_swap_chain_frames_draft.h`,
+  SHA-256 `576079762b6d798a269cd1fb00c48c95ad6dcf557814a6c8206803425468dc98`.
+  **Built on the Fedora desktop 2026-12-18** (`../prompts/owed_builds_10_s95_record.md`):
+  `crgpu_swap_chain_desc::max_frames_in_flight` (1 to 16), `CRGPU_PRESENT_MODE_NONE`
+  (IMMEDIATE 3), `CRGPU_PRESENT_MODES`, `crgpu_surface_get_present_modes()`,
+  `crgpu_surface_get_image_count_range()` (S13's, below), results 336 and 337;
+  every caller in the workspace given its frames in flight, a count in the
+  range and a mode from the query. Vulkan built and run (RADV, llvmpipe), its
+  range narrowed to every reported mode's where the per-mode query exists
+  (Mesa's X11 WSI asks 4 of MAILBOX). **Not verified yet:** D3D12 (the frame
+  latency waitable object, `SetMaximumFrameLatency`, the slot values, MAILBOX
+  as Present(0, 0) and IMMEDIATE with ALLOW_TEARING, whether Present(0, 0)
+  replaces a queued frame in a window and in borderless and exclusive full
+  screen, `CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING)`; a
+  Windows pass at the user's call) and Metal (`maximumDrawableCount` as
+  min(3, frames + 1), `displaySyncEnabled`, the CPU wait on the in-flight
+  event by `waitUntilSignaledValue:timeoutMS:`; the Mac's port pass): each
+  written, not compiled, with `crgpu_objects_test`'s overlap and
+  `cr_noalloc_tests`' present loop at 1, 2 and 3 frames in flight.
 - **S96, approved 2026-12-16** (every question as recommended): `crgpu_uniform_range_draft.h`,
   SHA-256 `2eea7ee0aa078367a8a6e9ff0741765ae077d736534f7fa6987d36fa08f10776`. Owed: its build (eight arrays made const, A84's vertex binds already so), the over-limit refusals "Not verified yet" on RADV, whose limits are 4 GiB.

@@ -81,12 +81,16 @@ CR_RESULT crgpu_buffer_create(
 	    crgpu_d3d12_get_heap_flags();
 	D3D12_HEAP_PROPERTIES d3dHeapProperties =
 	    crgpu_d3d12_get_heap_properties_from_memory_kind(desc->memory_kind);
-	D3D12_RESOURCE_STATES d3dInitialState =
-	    crgpu_d3d12_get_initial_buffer_state(desc->memory_kind);
-	if (device->_d3d_device->CreateCommittedResource(
-	        &d3dHeapProperties, d3dHeapFlags, &pResult->_d3d_resource_desc,
-	        d3dInitialState, nullptr,
-	        IID_PPV_ARGS(&pResult->_d3d_resource))) {
+	// Created in layout UNDEFINED, the only initial layout D3D12 allows a
+	// buffer, and moved by enhanced barriers only (card S109): an enhanced
+	// barrier may not name a buffer a legacy initial state put in COPY_DEST
+	// (a readback heap's) or GENERIC_READ (an upload heap's). An upload
+	// buffer is read and a readback one copied into from creation on with no
+	// barrier, as before. No castable formats. Not verified yet (card X64).
+	const D3D12_RESOURCE_DESC1 d3dDesc1 = crgpu_d3d12_resource_desc1(pResult->_d3d_resource_desc);
+	if (FAILED(device->_d3d_device->CreateCommittedResource3(
+	        &d3dHeapProperties, d3dHeapFlags, &d3dDesc1, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0, nullptr,
+	        IID_PPV_ARGS(&pResult->_d3d_resource)))) {
 		pResult->~crgpu_buffer_d3d12();
 		CR_DELETE(&device->head.allocator, crgpu_buffer_d3d12, pResult);
 		return CR_RESULT_API_SPECIFIC_FAILURE;

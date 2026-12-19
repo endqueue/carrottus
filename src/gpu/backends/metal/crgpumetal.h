@@ -639,17 +639,6 @@ typedef struct crgpu_fence_t {
 	uint64_t _signal_value;
 } crgpu_fence_metal;
 
-typedef struct crgpu_semaphore_t {
-	cr_object_head head;
-	// Semaphores map to plain id<MTLEvent>, not id<MTLSharedEvent> - unlike
-	// crgpu_fence, crgpu_semaphore's public API never exposes a CPU-side
-	// wait/signal/read, only GPU wait/signal across queue submissions, which
-	// is all MTLEvent (MTLSharedEvent's CPU-visibility-free base class) does.
-	id<MTLEvent> _event_mtl;
-	crgpu_device_metal *_parent_device;
-	uint64_t _signal_value;
-} crgpu_semaphore_metal;
-
 typedef struct crgpu_sampler_t {
 	cr_object_head head;
 	id<MTLSamplerState> _sampler_state_mtl;
@@ -815,22 +804,18 @@ typedef struct crgpu_swap_chain_t {
 	// acquire.
 	crgpu_image_metal *_back_buffer_images;
 	crgpu_image_view_metal *_back_buffer_image_views;
-	// Signaled once at creation and never touched again - see
-	// crgpu_swap_chain_create. Kept only so
-	// crgpu_swap_chain_get_image_available_semaphore returns something
-	// valid for callers following the Vulkan-shaped pattern; Metal's own
-	// acquire/present path never waits on it, since nextDrawable already
-	// blocks until the image is genuinely available before acquire returns.
-	crgpu_semaphore_metal *_image_available_semaphore;
-	// Genuinely signaled per-frame by crgpu_command_queue_submit/
-	// crgpu_command_queue_submit_lists_synced when a caller includes it, but
-	// Metal's own crgpu_swap_chain_present doesn't consume it either -
-	// present ordering comes from committing to _present_queue after the
-	// render work, the same guarantee crgpu_command_queue_wait_idle relies on
-	// (mirrors the D3D12 backend, which doesn't consume it in present() at
-	// all). Kept for API symmetry with Vulkan, which does consume it.
-	crgpu_semaphore_metal *_render_finished_semaphore;
+	// Signaled by each submission made with the swap chain and waited on by
+	// acquire. Its own sync, never handed to the caller (card S11 f): the
+	// image-available and render-finished events went with the semaphore
+	// getters, since nextDrawable waits for an image itself and present is
+	// ordered by its queue.
 	crgpu_fence_metal *_in_flight_fence;
+	// The frames in flight (card S95): each synchronized submission's
+	// in-flight value kept in the current slot; present advances
+	// _current_frame (0 to _desc.max_frames_in_flight - 1); acquire waits on
+	// the CPU for the value of the slot it reuses (0: nothing yet).
+	uint64_t _slot_values[CRGPU___MAX_FRAMES_IN_FLIGHT];
+	uint32_t _current_frame;
 } crgpu_swap_chain_metal;
 
 #endif // CARROTTUS_CRGPUMETAL_H

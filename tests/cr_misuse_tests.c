@@ -1291,29 +1291,6 @@ static crgpu_sampler dead_crgpu_sampler(void) {
 	return handle;
 }
 
-/* A crgpu_semaphore just destroyed, or NULL with `why` set. */
-static crgpu_semaphore make_dead_crgpu_semaphore(void) {
-	if (!have_device())
-		return NULL;
-	crgpu_semaphore semaphore = NULL;
-	if (crgpu_semaphore_create(gpu_device, &semaphore) == CR_SUCCESS)
-		crgpu_semaphore_destroy(semaphore);
-	else
-		why = "crgpu_semaphore_create failed";
-	return semaphore;
-}
-
-static crgpu_semaphore dead_crgpu_semaphore(void) {
-	static bool told = false;
-	why = "";
-	crgpu_semaphore handle = make_dead_crgpu_semaphore();
-	if (!handle && !told) {
-		printf("cr_misuse_tests: not covered: crgpu_semaphore: %s\n", why);
-		told = true;
-	}
-	return handle;
-}
-
 /* A crgpu_shader_module just destroyed, or NULL with `why` set. */
 static crgpu_shader_module make_dead_crgpu_shader_module(void) {
 	if (!have_device())
@@ -1379,12 +1356,15 @@ static crgpu_swap_chain make_dead_crgpu_swap_chain(void) {
 	desc.queue     = gpu_queue;
 	desc.width     = 64;
 	desc.height    = 64;
-#if CRGPU_COMPILE_METAL_API
-	desc.buffer_count = 1;
-#else
-	desc.buffer_count = 2;
-#endif
+	uint32_t most = 0;
+	if (crgpu_surface_get_image_count_range(gpu_device, surface, &desc.buffer_count, &most) != CR_SUCCESS) {
+		why = "crgpu_surface_get_image_count_range failed";
+		crgpu_surface_destroy(surface);
+		return NULL;
+	}
 	desc.format                   = CRGPU_FORMAT_B8G8R8A8_UNORM;
+	desc.color_space              = CRGPU_COLOR_SPACE_SRGB_NONLINEAR;
+	desc.max_frames_in_flight     = 1;
 	desc.present_mode             = CRGPU_PRESENT_MODE_FIFO;
 	desc.present_scaling          = CRGPU_PRESENT_SCALING_ONE_TO_ONE;
 	desc.fullscreen_mode          = CRGPU_FULLSCREEN_MODE_WINDOWED;
@@ -3467,25 +3447,6 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_device dead = dead_crgpu_device();
 		if (dead) {
-			expect_refused("crgpu_semaphore_create", crgpu_semaphore_create(dead, (crgpu_semaphore *){0}));
-			calls++;
-		} else {
-			skipped++;
-		}
-	}
-	{
-		crgpu_semaphore dead = dead_crgpu_semaphore();
-		if (dead) {
-			crgpu_semaphore_destroy(dead);
-			unchecked++;
-			calls++;
-		} else {
-			skipped++;
-		}
-	}
-	{
-		crgpu_device dead = dead_crgpu_device();
-		if (dead) {
 			expect_refused("crgpu_shader_module_create", crgpu_shader_module_create(dead, (const crgpu_shader_module_desc *){0}, (crgpu_shader_module *){0}));
 			calls++;
 		} else {
@@ -3525,6 +3486,33 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 		if (dead) {
 			crgpu_surface_destroy(dead);
 			unchecked++;
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crgpu_device dead = dead_crgpu_device();
+		if (dead) {
+			expect_refused("crgpu_surface_get_formats", crgpu_surface_get_formats(dead, (crgpu_surface){0}, (uint32_t){0}, (CRGPU_SURFACE_FORMAT *){0}, (uint32_t *){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crgpu_device dead = dead_crgpu_device();
+		if (dead) {
+			expect_refused("crgpu_surface_get_image_count_range", crgpu_surface_get_image_count_range(dead, (crgpu_surface){0}, (uint32_t *){0}, (uint32_t *){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crgpu_device dead = dead_crgpu_device();
+		if (dead) {
+			expect_refused("crgpu_surface_get_present_modes", crgpu_surface_get_present_modes(dead, (crgpu_surface){0}, (CRGPU_PRESENT_MODES *){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -3579,15 +3567,6 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_swap_chain dead = dead_crgpu_swap_chain();
 		if (dead) {
-			expect_fallback("crgpu_swap_chain_get_image_available_semaphore", crgpu_swap_chain_get_image_available_semaphore(dead) == crgpu_swap_chain_get_image_available_semaphore((crgpu_swap_chain){0}));
-			calls++;
-		} else {
-			skipped++;
-		}
-	}
-	{
-		crgpu_swap_chain dead = dead_crgpu_swap_chain();
-		if (dead) {
 			expect_fallback("crgpu_swap_chain_get_image_view", crgpu_swap_chain_get_image_view(dead, (uint32_t){0}) == crgpu_swap_chain_get_image_view((crgpu_swap_chain){0}, (uint32_t){0}));
 			calls++;
 		} else {
@@ -3597,17 +3576,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_swap_chain dead = dead_crgpu_swap_chain();
 		if (dead) {
-			expect_fallback("crgpu_swap_chain_get_render_finished_semaphore", crgpu_swap_chain_get_render_finished_semaphore(dead) == crgpu_swap_chain_get_render_finished_semaphore((crgpu_swap_chain){0}));
-			calls++;
-		} else {
-			skipped++;
-		}
-	}
-	{
-		crgpu_swap_chain dead = dead_crgpu_swap_chain();
-		if (dead) {
-			crgpu_swap_chain_present(dead);
-			unchecked++;
+			expect_refused("crgpu_swap_chain_present", crgpu_swap_chain_present(dead, (const crgpu_present_desc *){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -5238,11 +5207,6 @@ int main(void)
 	crgpu_sampler_destroy((crgpu_sampler){0});
 	unchecked++;
 	calls++;
-	expect_error("crgpu_semaphore_create", crgpu_semaphore_create((crgpu_device){0}, (crgpu_semaphore *){0}));
-	calls++;
-	crgpu_semaphore_destroy((crgpu_semaphore){0});
-	unchecked++;
-	calls++;
 	expect_error("crgpu_shader_module_create", crgpu_shader_module_create((crgpu_device){0}, (const crgpu_shader_module_desc *){0}, (crgpu_shader_module *){0}));
 	calls++;
 	crgpu_shader_module_destroy((crgpu_shader_module){0});
@@ -5255,6 +5219,12 @@ int main(void)
 	crgpu_surface_destroy((crgpu_surface){0});
 	unchecked++;
 	calls++;
+	expect_error("crgpu_surface_get_formats", crgpu_surface_get_formats((crgpu_device){0}, (crgpu_surface){0}, (uint32_t){0}, (CRGPU_SURFACE_FORMAT *){0}, (uint32_t *){0}));
+	calls++;
+	expect_error("crgpu_surface_get_image_count_range", crgpu_surface_get_image_count_range((crgpu_device){0}, (crgpu_surface){0}, (uint32_t *){0}, (uint32_t *){0}));
+	calls++;
+	expect_error("crgpu_surface_get_present_modes", crgpu_surface_get_present_modes((crgpu_device){0}, (crgpu_surface){0}, (CRGPU_PRESENT_MODES *){0}));
+	calls++;
 	expect_error("crgpu_surface_get_present_scalings", crgpu_surface_get_present_scalings((crgpu_device){0}, (crgpu_surface){0}, (uint32_t *){0}));
 	calls++;
 	(void)crgpu_swap_chain_acquire_next_image((crgpu_swap_chain){0});
@@ -5266,14 +5236,9 @@ int main(void)
 	calls++;
 	expect_error("crgpu_swap_chain_get_desc", crgpu_swap_chain_get_desc((crgpu_swap_chain){0}, (crgpu_swap_chain_desc *){0}));
 	calls++;
-	(void)crgpu_swap_chain_get_image_available_semaphore((crgpu_swap_chain){0});
-	calls++;
 	(void)crgpu_swap_chain_get_image_view((crgpu_swap_chain){0}, (uint32_t){0});
 	calls++;
-	(void)crgpu_swap_chain_get_render_finished_semaphore((crgpu_swap_chain){0});
-	calls++;
-	crgpu_swap_chain_present((crgpu_swap_chain){0});
-	unchecked++;
+	expect_error("crgpu_swap_chain_present", crgpu_swap_chain_present((crgpu_swap_chain){0}, (const crgpu_present_desc *){0}));
 	calls++;
 	expect_error("crgpu_timestamp_set_create", crgpu_timestamp_set_create((crgpu_device){0}, (crgpu_command_queue){0}, (uint32_t){0}, (crgpu_timestamp_set *){0}));
 	calls++;

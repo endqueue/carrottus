@@ -129,45 +129,6 @@ CR_RESULT crgpu_fence_wait(
     return CR_SUCCESS;
 }
 
-CR_RESULT crgpu_semaphore_create(
-    crgpu_device device,
-    crgpu_semaphore *out_semaphore) {
-    if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
-    if (CR_STALE(device, "crgpu_semaphore_create", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
-    if (!out_semaphore) return CR_RESULT_NULL_OUTPUT_PARAMETER;
-
-    VkSemaphoreCreateInfo info = {0};
-    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-
-    crgpu_semaphore_vulkan *sem = CR_NEW_ZEROED(&device->head.allocator, crgpu_semaphore_vulkan);
-    if (!sem) return CR_RESULT_GENERAL_FAILURE;
-    sem->head.allocator = device->head.allocator;
-    CR_BIRTH_IN(sem, &device->_shared->quarantine);
-
-    VkResult r = vkCreateSemaphore(device->_logical_device_vk, &info, NULL, &sem->_semaphore_vk);
-    if (r != VK_SUCCESS) {
-        printf("crgpu: vkCreateSemaphore failed (%d)\n", r);
-        CR_DELETE(&device->head.allocator, crgpu_semaphore_vulkan, sem);
-        return CR_RESULT_API_SPECIFIC_FAILURE;
-    }
-    sem->_device_vk = device->_logical_device_vk;
-    sem->_shared    = device->_shared;
-    CRGPU___LIVE_ADD(&sem->_shared->live, CRGPU___OBJECT_SEMAPHORE);
-    *out_semaphore = sem;
-    return CR_SUCCESS;
-}
-
-void crgpu_semaphore_destroy(crgpu_semaphore semaphore) {
-    if (!semaphore) return;
-    if (CR_STALE(semaphore, "crgpu_semaphore_destroy", "semaphore")) return;
-    vkDestroySemaphore(semaphore->_device_vk, semaphore->_semaphore_vk, NULL);
-    CRGPU___LIVE_REMOVE(&semaphore->_shared->live, CRGPU___OBJECT_SEMAPHORE);
-    CR_KILL(semaphore);
-    const CR_ALLOCATOR allocator = semaphore->head.allocator;
-    cr_string_free(&allocator, semaphore->head.debug_name);
-    CR_RETIRE(CR_QUARANTINE_OF(semaphore), &allocator, crgpu_semaphore_vulkan, semaphore);
-}
-
 #if __cplusplus
 }
 #endif

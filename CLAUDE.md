@@ -378,7 +378,9 @@ the pointer, typed text) belongs in it, since Carrottus owns no window.
     real Metal barriers.
   - An image in an attachment-images heap is first written whole (a pass
     that clears it, depth and stencil both, or copies into all of it):
-    D3D12's rule for placed render targets, without a discard command.
+    D3D12's rule for placed render targets. A barrier from UNDEFINED
+    records D3D12's discard on a direct or compute list since card S108;
+    whether the rule relaxes for it is outside that card.
   - A debug build counts live placements per heap (atomically) and
     `crgpu_heap_destroy` asserts the count is 0.
 - **Acceleration structures** (`CRGPU_EXT_RAY_QUERY`, card S12; the
@@ -426,11 +428,10 @@ the pointer, typed text) belongs in it, since Carrottus owns no window.
   - No root-signature accessor (binding indices come from `[[buffer(n)]]`/
     `[[texture(n)]]` shader attributes)
   - Fences map to `id<MTLSharedEvent>` (needs CPU wait/signal/read plus
-    cross-process sharing); semaphores map to plain `id<MTLEvent>` (GPU-only
-    wait/signal across queues, which is all `crgpu_semaphore`'s public API
-    ever asks for). Neither uses `MTLFence` — it can't be waited on from the
-    CPU or across command queues, and belongs in `crgpu_command_list_pipeline_barrier`'s
-    implementation instead, not in fence/semaphore.
+    cross-process sharing, and a submission waits on its values: card S11
+    f, which removed `crgpu_semaphore`). It doesn't use `MTLFence` — that
+    can't be waited on from the CPU or across command queues, and belongs in
+    `crgpu_command_list_pipeline_barrier`'s implementation instead.
 - **Metal: nothing the backend autoreleases may outlive the call that made
   it, and a recording that is not submitted is let go of** (card S53). A
   command buffer never committed holds its place in its queue (64 at once)
@@ -743,7 +744,7 @@ spelled out here.
   holding an `eq::array` or a `ComPtr` must be constructed in place and have its
   destructor called, or those members are never set up or released. In the D3D12
   backend that is most handle structs (instance, device, queue, allocator, command
-  list, buffer, image, shader module, both pipelines, fence, semaphore, descriptor
+  list, buffer, image, shader module, both pipelines, fence, descriptor
   pool, swap chain). The plain ones are the buffer view, image view, sampler,
   descriptor set layout, descriptor set and surface.
 - Every allocation has exactly one matching release, on every failure path as well
@@ -791,7 +792,7 @@ spelled out here.
   `CR_NEW` sets it to null itself.
 - **Whatever frees a handle frees its name first:** the destroy call, or the
   owner for a handle with no destroy call of its own (a device and its queues,
-  descriptor sets, a swap chain's images, views, semaphores and fences). In C++
+  descriptor sets, a swap chain's images, views and its own sync objects). In C++
   the name is freed before the destructor is called.
 - A name that is only passed to a platform call during the create call, and not
   stored, needs no copy.

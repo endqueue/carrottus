@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Runs a Vulkan build's ctests under the Khronos validation layer, in two
 # modes (validation, then synchronization validation), and fails on any
-# message the layer writes.
+# message the layer writes. A D3D12 build's run under D3D12's debug layer
+# instead, in a mode of its own (d3d12; card S108).
 #
-#   tests/run_validated.sh <build directory> [--config <Config>] [--mode val|sync]...
+#   tests/run_validated.sh <build directory> [--config <Config>] [--mode val|sync|d3d12]...
 #
 # Runs from anywhere and builds nothing: the build directory is an already
 # built multi-config tree (Debug by default; Carrottus GPU loads the layer
@@ -16,7 +17,21 @@
 # A message a test is meant to provoke (a refusal left to the layer) is
 # named in tests/validated_expect.txt, one "<ctest name> <message id>" a
 # line: that test then passes only if its log names the id, and every
-# message in it is that one.
+# message in it is that one. A D3D12 id is written "D3D12-<number>"; each
+# mode reads only its own API's ids. A third word names the one mode a
+# message is provoked in ("<ctest name> <message id> sync": a hazard only
+# synchronization validation sees, card S109); in every other mode that
+# test must be silent, as an unlisted one.
+#
+# The d3d12 mode (written on Linux, not run yet: card X64): the Debug
+# build's debug layer reports through crgpu_d3d12_debug_message, which
+# prints "D3D12 <severity>: [ <id> ] ..." on the test's output; the mode
+# keeps that output as the test's log and fails on any ERROR, CORRUPTION or
+# WARNING line. Nothing shows the layer was on, so a provoked misuse proves
+# it: a test listed with a Vulkan id and no D3D12 one fails in this mode
+# until its D3D12 id is listed. GPU-based validation is turned on from
+# outside the process (D3DConfig), never by the backend: run the mode with
+# and without it.
 #
 # The layer must come from the environment (VK_ADD_LAYER_PATH or an
 # installed layer); this script sets no layer path. Logs go to
@@ -24,7 +39,7 @@
 set -euo pipefail
 
 usage() {
-	echo "usage: $0 <build directory> [--config Debug|Release|RelWithDebInfo] [--mode val|sync]..." >&2
+	echo "usage: $0 <build directory> [--config Debug|Release|RelWithDebInfo] [--mode val|sync|d3d12]..." >&2
 	exit 2
 }
 
@@ -42,7 +57,7 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--mode)
 		[ "$#" -ge 2 ] || usage
-		case "$2" in val | sync) modes+=("$2") ;; *) usage ;; esac
+		case "$2" in val | sync | d3d12) modes+=("$2") ;; *) usage ;; esac
 		shift 2
 		;;
 	*) usage ;;
@@ -70,14 +85,80 @@ mapfile -t tests < <(ctest --test-dir "$build_dir" -C "$config" -N | sed -n 's/^
 }
 
 expected_id() {
-	# The message id a test is meant to provoke, or nothing.
-	local name="$1"
+	# The message id a test is meant to provoke in [mode]'s API, or nothing:
+	# for d3d12 the number of each "D3D12-<number>" entry, one a line (a
+	# test may provoke more than one, card S118), else a Vulkan one.
+	local name="$1" mode="$2"
 	[ -f "$expect_file" ] || return 0
-	awk -v t="$name" '$0 !~ /^#/ && NF == 2 && $1 == t { print $2 }' "$expect_file"
+	# A line with a third word counts in that mode alone.
+	if [ "$mode" = d3d12 ]; then
+		awk -v t="$name" -v m="$mode" '$0 !~ /^#/ && (NF == 2 || (NF == 3 && $3 == m)) && $1 == t && $2 ~ /^D3D12-[0-9]+$/ { sub(/^D3D12-/, "", $2); print $2 }' "$expect_file"
+	else
+		awk -v t="$name" -v m="$mode" '$0 !~ /^#/ && (NF == 2 || (NF == 3 && $3 == m)) && $1 == t && $2 !~ /^D3D12-/ { print $2 }' "$expect_file"
+	fi
+}
+
+listed_at_all() {
+	# Whether a test is listed with any id, of either API, for every mode (a
+	# line naming one mode alone doesn't count elsewhere).
+	local name="$1"
+	[ -f "$expect_file" ] || return 1
+	awk -v t="$name" '$0 !~ /^#/ && NF == 2 && $1 == t { found = 1 } END { exit found ? 0 : 1 }' "$expect_file"
+}
+
+run_d3d12() {
+	# One test under D3D12's debug layer: its output is its log.
+	local t="$1" run="$2"
+	local start status took verdict want messages others
+	start=$(date +%s)
+	status=0
+	ctest --test-dir "$build_dir" -C "$config" -R "^${t//./\\.}\$" -V --timeout 900 >"$run/ctest.txt" 2>&1 || status=$?
+	took=$(($(date +%s) - start))
+	verdict="pass"
+	[ "$status" -ne 0 ] && verdict="FAIL (ctest exit $status)"
+	grep -E '^([0-9]+: )?D3D12 (ERROR|CORRUPTION|WARNING): \[ [0-9]+ \]' "$run/ctest.txt" >"$run/layer.txt" || true
+	messages=$(wc -l <"$run/layer.txt")
+	want="$(expected_id "$t" d3d12)"
+	if [ -z "$want" ]; then
+		if listed_at_all "$t" && [ "$verdict" = pass ]; then
+			verdict="FAIL (a provoked misuse with no D3D12 id listed; its messages are in $run/layer.txt)"
+		elif [ "$messages" -ne 0 ] && [ "$verdict" = pass ]; then
+			verdict="FAIL (the debug layer wrote $messages messages)"
+		fi
+	else
+		# Each id listed must be in the output, and nothing else.
+		local patterns="$run/expected.txt" id
+		printf '[ %s ]\n' $want >"$patterns"
+		others=$(grep -vcFf "$patterns" "$run/layer.txt" || true)
+		if [ "$others" -ne 0 ] && [ "$verdict" = pass ]; then
+			verdict="FAIL ($others messages besides the expected D3D12-$(echo $want | tr ' ' ','))"
+		fi
+		for id in $want; do
+			if ! grep -qF "[ $id ]" "$run/layer.txt" && [ "$verdict" = pass ]; then
+				verdict="FAIL (expected D3D12-$id, not in the test's output)"
+			fi
+		done
+	fi
+	printf '%-5s %-40s %4ss  %s\n' d3d12 "$t" "$took" "$verdict"
+	[ "$verdict" = pass ]
 }
 
 failed=0
 for mode in "${modes[@]}"; do
+	if [ "$mode" = d3d12 ]; then
+		for t in "${tests[@]}"; do
+			if ! [[ "$t" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+				echo "run_validated: refusing test name '$t'" >&2
+				failed=1
+				continue
+			fi
+			run="$build_dir/run_validated/$mode/$t"
+			mkdir -p "$run"
+			rm -f "$run/layer.txt" "$run/ctest.txt"
+			run_d3d12 "$t" "$run" || failed=1
+		done
+		continue
+	fi
 	env_mode=()
 	[ "$mode" = sync ] && env_mode=(VK_LAYER_VALIDATE_SYNC=1)
 	loaded_any=0
@@ -113,7 +194,7 @@ for mode in "${modes[@]}"; do
 				verdict="FAIL (the loader ran without VK_LAYER_KHRONOS_validation)"
 			fi
 		fi
-		want="$(expected_id "$t")"
+		want="$(expected_id "$t" "$mode")"
 		messages=0
 		if [ -s "$run/layer.txt" ]; then
 			messages=$(grep -cE '^Validation (Error|Warning|Performance Warning|Information)' "$run/layer.txt" || true)

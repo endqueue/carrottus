@@ -773,15 +773,6 @@ FACTORIES = {
 	else
 		why = "crgpu_fence_create failed";
 	return fence;''',
-    'crgpu_semaphore': r'''
-	if (!have_device())
-		return NULL;
-	crgpu_semaphore semaphore = NULL;
-	if (crgpu_semaphore_create(gpu_device, &semaphore) == CR_SUCCESS)
-		crgpu_semaphore_destroy(semaphore);
-	else
-		why = "crgpu_semaphore_create failed";
-	return semaphore;''',
     'crgpu_timestamp_set': r'''
 	if (!have_device())
 		return NULL;
@@ -1006,12 +997,15 @@ FACTORIES = {
 	desc.queue     = gpu_queue;
 	desc.width     = 64;
 	desc.height    = 64;
-#if CRGPU_COMPILE_METAL_API
-	desc.buffer_count = 1;
-#else
-	desc.buffer_count = 2;
-#endif
+	uint32_t most = 0;
+	if (crgpu_surface_get_image_count_range(gpu_device, surface, &desc.buffer_count, &most) != CR_SUCCESS) {
+		why = "crgpu_surface_get_image_count_range failed";
+		crgpu_surface_destroy(surface);
+		return NULL;
+	}
 	desc.format                   = CRGPU_FORMAT_B8G8R8A8_UNORM;
+	desc.color_space              = CRGPU_COLOR_SPACE_SRGB_NONLINEAR;
+	desc.max_frames_in_flight     = 1;
 	desc.present_mode             = CRGPU_PRESENT_MODE_FIFO;
 	desc.present_scaling          = CRGPU_PRESENT_SCALING_ONE_TO_ONE;
 	desc.fullscreen_mode          = CRGPU_FULLSCREEN_MODE_WINDOWED;

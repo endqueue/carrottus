@@ -160,50 +160,6 @@ CR_RESULT crgpu_fence_wait(
 	return CR_SUCCESS;
 }
 
-CR_RESULT crgpu_semaphore_create(
-    crgpu_device device, crgpu_semaphore *out_semaphore) {
-	if (!device)
-		return CR_RESULT_GPU_INVALID_DEVICE;
-	if (CR_STALE(device, "crgpu_semaphore_create", "device"))
-		return CR_RESULT_GPU_INVALID_DEVICE;
-	if (!out_semaphore)
-		return CR_RESULT_NULL_OUTPUT_PARAMETER;
-
-	crgpu_semaphore_d3d12 *pResult =
-	    CR_NEW(&device->head.allocator, crgpu_semaphore_d3d12);
-	if (!pResult)
-		return CR_RESULT_OUT_OF_MEMORY;
-	pResult                 = new (pResult) crgpu_semaphore_d3d12();
-	pResult->head.allocator = device->head.allocator;
-	CR_BIRTH_IN(pResult, &device->_quarantine);
-	pResult->_device        = device;
-
-	if (FAILED(device->_d3d_device->CreateFence(
-	        0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&pResult->_d3d_fence)))) {
-		pResult->~crgpu_semaphore_d3d12();
-		CR_DELETE(&device->head.allocator, crgpu_semaphore_d3d12, pResult);
-		return CR_RESULT_API_SPECIFIC_FAILURE;
-	}
-
-	CRGPU___LIVE_ADD(&device->_live, CRGPU___OBJECT_SEMAPHORE);
-	*out_semaphore = pResult;
-
-	return CR_SUCCESS;
-}
-
-void crgpu_semaphore_destroy(crgpu_semaphore semaphore) {
-	if (!semaphore)
-		return;
-	if (CR_STALE(semaphore, "crgpu_semaphore_destroy", "semaphore"))
-		return;
-	CRGPU___LIVE_REMOVE(&semaphore->_device->_live, CRGPU___OBJECT_SEMAPHORE);
-	CR_KILL(semaphore);
-	const CR_ALLOCATOR allocator = semaphore->head.allocator;
-	cr_string_free(&allocator, semaphore->head.debug_name);
-	CR_QUARANTINE_KEEP(quarantine, semaphore);
-	semaphore->~crgpu_semaphore_d3d12();
-	CR_RETIRE(quarantine, &allocator, crgpu_semaphore_d3d12, semaphore);
-}
 }
 
 #endif // CRGPU_COMPILE_D3D12_API

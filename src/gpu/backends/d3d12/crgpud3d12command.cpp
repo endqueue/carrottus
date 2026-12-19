@@ -199,7 +199,8 @@ CR_RESULT crgpu_command_list_create(
     pResult->head.allocator = allocator->_device->head.allocator;
     CR_BIRTH_IN(pResult, &allocator->_device->_quarantine);
     pResult->_allocator = allocator;
-    pResult->_scratch_barriers = eq::array<D3D12_RESOURCE_BARRIER>(&allocator->_device->_eq_allocator);
+    pResult->_scratch_buffer_barriers = eq::array<D3D12_BUFFER_BARRIER>(&allocator->_device->_eq_allocator);
+    pResult->_scratch_texture_barriers = eq::array<D3D12_TEXTURE_BARRIER>(&allocator->_device->_eq_allocator);
     pResult->_scratch_rects = eq::array<D3D12_RECT>(&allocator->_device->_eq_allocator);
     pResult->_scratch_geometries = eq::array<D3D12_RAYTRACING_GEOMETRY_DESC>(&allocator->_device->_eq_allocator);
     pResult->_scratch_addresses = eq::array<D3D12_GPU_VIRTUAL_ADDRESS>(&allocator->_device->_eq_allocator);
@@ -676,50 +677,150 @@ void crgpu_command_list_draw_indexed_indirect(
 }
 
 // ---------------------------------------------------------------------------
-// crgpu_command_list_pipeline_barrier — CRGPU_RESOURCE_STATE -> D3D12_RESOURCE_STATES.
-// Distinct from the image-only crgpu_command_list_image_barrier mechanism (which
-// uses CRGPU_IMAGE_LAYOUT and already works for swap chain/render target
-// transitions) — this is the more general resource-state model that also
-// covers buffers.
+// crgpu_command_list_pipeline_barrier — enhanced barriers
+// (ID3D12GraphicsCommandList7::Barrier) for buffers (card S109) and images
+// (card S108). Not verified yet (card X64): written on Fedora, not compiled.
 // ---------------------------------------------------------------------------
 
-static D3D12_RESOURCE_STATES crgpu_d3d12___resource_state(CRGPU_RESOURCE_STATE state) {
+// One side of a buffer barrier: the accesses, and the work it waits for
+// (before) or that waits for it (after). [recordable] false: a list of this
+// type can't hold the state, or the state is no buffer's (an attachment's,
+// PRESENT), and the entry records nothing.
+typedef struct crgpu_d3d12_buffer_side {
+	D3D12_BARRIER_ACCESS access;
+	D3D12_BARRIER_SYNC sync;
+	bool recordable;
+} crgpu_d3d12_buffer_side;
+
+static crgpu_d3d12_buffer_side crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS access, D3D12_BARRIER_SYNC sync) {
+	crgpu_d3d12_buffer_side side = {access, sync, true};
+	return side;
+}
+
+// The table: [state] of a buffer on a list of [type] (a bundle records no
+// barrier). A compute list's syncs leave out VERTEX_SHADING and
+// PIXEL_SHADING, a copy list's are COPY alone (D3D12's per-queue sync and
+// access tables), where crgpu_d3d12___state_on_list() masked legacy states
+// before.
+// - COMMON, either side: SYNC_ALL, and every buffer access the list's type
+//   takes rather than ACCESS_COMMON (card S108's (c)): out of COMMON the
+//   barrier waits on every earlier command, which orders a buffer copied
+//   into in COMMON before a later submission's copy (crgpu.h,
+//   crgpu_command_list_pipeline_barrier()).
+// - The three states that were D3D12's UNORDERED_ACCESS (UNORDERED_ACCESS,
+//   a build's scratch, a size write's destination) are UNORDERED_ACCESS,
+//   each with its own sync, so any pair of them orders writes before
+//   against accesses after.
+// - COPY_DEST is COPY_DEST at SYNC_COPY on every list, both sides of the
+//   COPY to COPY barrier that orders two copies into one buffer (a READBACK
+//   one included: a readback heap takes COPY_DEST access; COPY_SOURCE is
+//   refused there, so it is never named for one).
+static crgpu_d3d12_buffer_side crgpu_d3d12_buffer_side_of(CRGPU_RESOURCE_STATE state, CRGPU_COMMAND_LIST_TYPE type) {
+	const bool copy    = type == CRGPU_COMMAND_LIST_TYPE_COPY;
+	const bool compute = type == CRGPU_COMMAND_LIST_TYPE_COMPUTE;
+	const D3D12_BARRIER_SYNC shading = compute ? D3D12_BARRIER_SYNC_COMPUTE_SHADING : D3D12_BARRIER_SYNC_ALL_SHADING;
+	const crgpu_d3d12_buffer_side none = {D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_SYNC_NONE, false};
 	switch (state) {
+	case CRGPU_RESOURCE_STATE_COMMON:
+		if (copy)
+			return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_SYNC_ALL);
+		if (compute)
+			return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_CONSTANT_BUFFER | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
+			                                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT |
+			                                        D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+			                                    D3D12_BARRIER_SYNC_ALL);
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER |
+		                                        D3D12_BARRIER_ACCESS_INDEX_BUFFER | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
+		                                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT |
+		                                        D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+		                                    D3D12_BARRIER_SYNC_ALL);
+	// A vertex or a uniform buffer, as crgpu.h has it (D3D12's
+	// VERTEX_AND_CONSTANT_BUFFER); a compute list reads only the uniform.
 	case CRGPU_RESOURCE_STATE_VERTEX_BUFFER:
-		return D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+		if (copy)
+			return none;
+		if (compute)
+			return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_CONSTANT_BUFFER, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER, D3D12_BARRIER_SYNC_ALL_SHADING);
 	case CRGPU_RESOURCE_STATE_INDEX_BUFFER:
-		return D3D12_RESOURCE_STATE_INDEX_BUFFER;
-	case CRGPU_RESOURCE_STATE_RENDER_TARGET:
-		return D3D12_RESOURCE_STATE_RENDER_TARGET;
-	case CRGPU_RESOURCE_STATE_DEPTH_WRITE:
-		return D3D12_RESOURCE_STATE_DEPTH_WRITE;
-	// Card A11: tested against through a read-only depth-stencil view and
-	// sampled, both planes.
-	case CRGPU_RESOURCE_STATE_DEPTH_READ:
-		return D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-		       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+		if (copy || compute)
+			return none;
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_INDEX_BUFFER, D3D12_BARRIER_SYNC_INDEX_INPUT);
 	case CRGPU_RESOURCE_STATE_SHADER_RESOURCE:
-		return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+		if (copy)
+			return none;
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_SHADER_RESOURCE, shading);
 	case CRGPU_RESOURCE_STATE_UNORDERED_ACCESS:
-		return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		if (copy)
+			return none;
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, shading);
 	case CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT:
-		return D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-	case CRGPU_RESOURCE_STATE_PRESENT:
-		return D3D12_RESOURCE_STATE_PRESENT;
+		if (copy)
+			return none;
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
 	case CRGPU_RESOURCE_STATE_COPY_SOURCE:
-		return D3D12_RESOURCE_STATE_COPY_SOURCE;
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_SYNC_COPY);
 	case CRGPU_RESOURCE_STATE_COPY_DEST:
-		return D3D12_RESOURCE_STATE_COPY_DEST;
-	// A build reads its inputs as a non-pixel shader resource and uses its
-	// scratch, and a size write its destination, as unordered access.
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_SYNC_COPY);
+	// A build reads its inputs as a shader resource and uses its scratch as
+	// unordered access; a size write writes its destination as one.
 	case CRGPU_RESOURCE_STATE_ACCELERATION_STRUCTURE_BUILD_INPUT:
-		return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+		if (copy)
+			return none;
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE);
 	case CRGPU_RESOURCE_STATE_ACCELERATION_STRUCTURE_SCRATCH:
+		if (copy)
+			return none;
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE);
 	case CRGPU_RESOURCE_STATE_ACCELERATION_STRUCTURE_SIZE_DEST:
-		return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		if (copy)
+			return none;
+		return crgpu_d3d12_buffer_side_make(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+		                                    D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO);
+	// No buffer is an attachment or presented (DEPTH_READ: undefined for a
+	// buffer by crgpu.h).
+	case CRGPU_RESOURCE_STATE_RENDER_TARGET:
+	case CRGPU_RESOURCE_STATE_DEPTH_WRITE:
+	case CRGPU_RESOURCE_STATE_DEPTH_READ:
+	case CRGPU_RESOURCE_STATE_PRESENT:
+	default:
+		return none;
+	}
+}
+
+// Whether two equal states of a buffer order anything: the three that were
+// D3D12's UNORDERED_ACCESS, and COPY_DEST (crgpu.h's rules). Any other
+// equal pair moves nothing and orders nothing.
+static bool crgpu_d3d12_buffer_orders(CRGPU_RESOURCE_STATE state) {
+	return state == CRGPU_RESOURCE_STATE_UNORDERED_ACCESS || state == CRGPU_RESOURCE_STATE_ACCELERATION_STRUCTURE_SCRATCH ||
+	       state == CRGPU_RESOURCE_STATE_ACCELERATION_STRUCTURE_SIZE_DEST || state == CRGPU_RESOURCE_STATE_COPY_DEST;
+}
+
+// The layout an image is in in [state] (crgpu_image_barrier, card S108):
+// what Vulkan's backend has always read. A state that names no layout
+// (COMMON, the buffer and acceleration structure states) is UNDEFINED, which
+// is never a new layout.
+static CRGPU_IMAGE_LAYOUT crgpu_d3d12___state_layout(CRGPU_RESOURCE_STATE state) {
+	switch (state) {
+	case CRGPU_RESOURCE_STATE_RENDER_TARGET:
+		return CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	case CRGPU_RESOURCE_STATE_DEPTH_WRITE:
+		return CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	case CRGPU_RESOURCE_STATE_DEPTH_READ:
+		return CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY;
+	case CRGPU_RESOURCE_STATE_SHADER_RESOURCE:
+		return CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY;
+	case CRGPU_RESOURCE_STATE_UNORDERED_ACCESS:
+		return CRGPU_IMAGE_LAYOUT_GENERAL;
+	case CRGPU_RESOURCE_STATE_COPY_SOURCE:
+		return CRGPU_IMAGE_LAYOUT_TRANSFER_SRC;
+	case CRGPU_RESOURCE_STATE_COPY_DEST:
+		return CRGPU_IMAGE_LAYOUT_TRANSFER_DST;
+	case CRGPU_RESOURCE_STATE_PRESENT:
+		return CRGPU_IMAGE_LAYOUT_PRESENT_SRC;
 	case CRGPU_RESOURCE_STATE_COMMON:
 	default:
-		return D3D12_RESOURCE_STATE_COMMON;
+		return CRGPU_IMAGE_LAYOUT_UNDEFINED;
 	}
 }
 
@@ -743,58 +844,85 @@ void crgpu_command_list_pipeline_barrier(
 	for (uint32_t image_barriers_i = 0; image_barriers_i < image_barrier_count; ++image_barriers_i)
 		if (cr_struct_check(&image_barriers[image_barriers_i].base, CR_STRUCT_TYPE_GPU_IMAGE_BARRIER) != CR_SUCCESS)
 			return;
-	uint32_t total = buffer_barrier_count + image_barrier_count;
-	if (total == 0)
+	if (buffer_barrier_count == 0 && image_barrier_count == 0)
 		return;
 
-	// Room for every barrier first, so that none of the pushes below can
-	// fail. Out of memory: nothing is recorded.
-	eq::array<D3D12_RESOURCE_BARRIER> &barriers = cmd->_scratch_barriers;
-	barriers.clear();
-	if (barriers.reserve(total) != EQ_SUCCESS) {
+	// Room for every barrier first, in both arrays, so that none of the
+	// pushes below can fail: a buffer barrier an entry (card S109), and up
+	// to two texture barriers an image entry (card S108; a mixed depth
+	// layout never comes from a state, so one in practice). Out of memory:
+	// nothing is recorded.
+	eq::array<D3D12_BUFFER_BARRIER> &buffers   = cmd->_scratch_buffer_barriers;
+	eq::array<D3D12_TEXTURE_BARRIER> &textures = cmd->_scratch_texture_barriers;
+	buffers.clear();
+	textures.clear();
+	if (buffers.reserve(buffer_barrier_count) != EQ_SUCCESS || textures.reserve((size_t)image_barrier_count * 2) != EQ_SUCCESS) {
 		printf("crgpu: crgpu_command_list_pipeline_barrier - out of memory building barriers; nothing recorded\n");
 		return;
 	}
 
+	// Each buffer entry through the table, the whole buffer (Offset 0, Size
+	// UINT64_MAX, as D3D12 requires). Two equal states record only where
+	// they order (crgpu_d3d12_buffer_orders()): UNORDERED_ACCESS to
+	// UNORDERED_ACCESS (and SCRATCH's, card S25), COPY_DEST to COPY_DEST a
+	// COPY to COPY barrier (card S109). A side the list can't hold records
+	// nothing for the entry.
+	const CRGPU_COMMAND_LIST_TYPE type = cmd->_allocator->_type;
 	for (uint32_t i = 0; i < buffer_barrier_count; i++) {
 		const crgpu_buffer_barrier &b = buffer_barriers[i];
-		D3D12_RESOURCE_STATES before = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12___resource_state(b.state_before));
-		D3D12_RESOURCE_STATES after = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12___resource_state(b.state_after));
-		// Two states that are both D3D12's UNORDERED_ACCESS (storage, a
-		// build's scratch, a size write's destination), the same or not,
-		// order the writes before against the accesses after, which Vulkan
-		// does with its stages: D3D12 has no transition between them, so a
-		// UAV barrier orders it. SCRATCH to SCRATCH orders two builds sharing
-		// a scratch range (card S25).
-		if (before == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && after == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-			(void)barriers.push(CD3DX12_RESOURCE_BARRIER::UAV(b.buffer->_d3d_resource.Get()));
+		if (b.state_before == b.state_after && !crgpu_d3d12_buffer_orders(b.state_before))
 			continue;
-		}
-		// Any other pair of equal states does nothing, as the header says.
-		if (before == after)
+		const crgpu_d3d12_buffer_side before = crgpu_d3d12_buffer_side_of(b.state_before, type);
+		const crgpu_d3d12_buffer_side after  = crgpu_d3d12_buffer_side_of(b.state_after, type);
+		if (!before.recordable || !after.recordable)
 			continue;
-		(void)barriers.push(CD3DX12_RESOURCE_BARRIER::Transition(
-		    b.buffer->_d3d_resource.Get(), before, after));
+		D3D12_BUFFER_BARRIER d = {};
+		d.SyncBefore           = before.sync;
+		d.SyncAfter            = after.sync;
+		d.AccessBefore         = before.access;
+		d.AccessAfter          = after.access;
+		d.pResource            = b.buffer->_d3d_resource.Get();
+		d.Offset               = 0;
+		d.Size                 = UINT64_MAX;
+		// Room was made above, so the push can't fail.
+		(void)buffers.push(d);
 	}
+	// Each image entry through the layout calls' table, its states read as
+	// their layouts: COMMON before is UNDEFINED (a discard), and a state
+	// after that names no layout records nothing. UNORDERED_ACCESS to
+	// UNORDERED_ACCESS of a storage image is GENERAL to GENERAL, the
+	// ordering barrier; COPY_DEST to COPY_DEST is TRANSFER_DST to
+	// TRANSFER_DST, COPY to COPY in COMMON (card S109).
 	for (uint32_t i = 0; i < image_barrier_count; i++) {
-		const crgpu_image_barrier &b = image_barriers[i];
-		// As for a buffer, above.
-		if (b.state_before == CRGPU_RESOURCE_STATE_UNORDERED_ACCESS &&
-		    b.state_after == CRGPU_RESOURCE_STATE_UNORDERED_ACCESS) {
-			(void)barriers.push(CD3DX12_RESOURCE_BARRIER::UAV(b.image->_d3d_resource.Get()));
+		const crgpu_image_barrier &b         = image_barriers[i];
+		const CRGPU_IMAGE_LAYOUT after_layout = crgpu_d3d12___state_layout(b.state_after);
+		if (after_layout == CRGPU_IMAGE_LAYOUT_UNDEFINED)
 			continue;
-		}
-		D3D12_RESOURCE_STATES before = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12___resource_state(b.state_before));
-		D3D12_RESOURCE_STATES after = crgpu_d3d12___state_on_list(cmd, crgpu_d3d12___resource_state(b.state_after));
-		if (before == after)
-			continue;
-		(void)barriers.push(CD3DX12_RESOURCE_BARRIER::Transition(
-		    b.image->_d3d_resource.Get(), before, after));
+		D3D12_TEXTURE_BARRIER made[2];
+		const UINT count = crgpu_d3d12___texture_barriers(cmd, b.image, 0, b.image->_desc.mip_levels, 0, b.image->_desc.array_layers,
+		                                                  crgpu_d3d12___state_layout(b.state_before), after_layout, made);
+		// Room was made above, so the pushes can't fail.
+		for (UINT k = 0; k < count; ++k)
+			(void)textures.push(made[k]);
 	}
 
-	if (!barriers.empty())
-		cmd->_d3d_cmd_list->ResourceBarrier(
-		    static_cast<UINT>(barriers.size()), barriers.data);
+	// One Barrier call, a group for each kind that has barriers.
+	D3D12_BARRIER_GROUP groups[2] = {};
+	UINT group_count              = 0;
+	if (!buffers.empty()) {
+		groups[group_count].Type            = D3D12_BARRIER_TYPE_BUFFER;
+		groups[group_count].NumBarriers     = (UINT)buffers.size();
+		groups[group_count].pBufferBarriers = buffers.data;
+		++group_count;
+	}
+	if (!textures.empty()) {
+		groups[group_count].Type             = D3D12_BARRIER_TYPE_TEXTURE;
+		groups[group_count].NumBarriers      = (UINT)textures.size();
+		groups[group_count].pTextureBarriers = textures.data;
+		++group_count;
+	}
+	if (group_count)
+		cmd->_d3d_cmd_list->Barrier(group_count, groups);
 }
 CR_RESULT crgpu_command_queue_submit(
     crgpu_command_queue queue, const crgpu_submit_desc *desc) {
@@ -811,6 +939,9 @@ CR_RESULT crgpu_command_queue_submit(
 		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (desc->cmd_list_count == 0)
 		return CR_RESULT_ZERO_SIZE;
+	const CR_RESULT waits_sr = crgpu___internal_check_submit_waits(desc);
+	if (waits_sr != CR_SUCCESS)
+		return waits_sr;
 	if (FAILED(queue->_device->_d3d_device->GetDeviceRemovedReason()))
 		return CR_RESULT_GPU_DEVICE_LOST;
 	// The waits, the lists and the signals are queued by separate calls, so
@@ -823,9 +954,14 @@ CR_RESULT crgpu_command_queue_submit(
 		crgpu_d3d12___queue_leave(queue);
 		return CR_RESULT_OUT_OF_MEMORY;
 	}
-	for (uint32_t i = 0; i < desc->wait_semaphore_count; ++i) {
-		crgpu_semaphore sem = desc->wait_semaphores[i];
-		queue->_d3d_cmd_queue->Wait(sem->_d3d_fence.Get(), sem->_signal_value);
+	// The caller's fence waits (card S11 f): the queue waits on each value
+	// before the lists queued after it run.
+	for (uint32_t i = 0; i < desc->wait_fence_count; ++i) {
+		if (FAILED(queue->_d3d_cmd_queue->Wait(desc->wait_fences[i]->_d3d_fence.Get(), desc->wait_fence_values[i]))) {
+			crgpu_d3d12___queue_leave(queue);
+			return FAILED(queue->_device->_d3d_device->GetDeviceRemovedReason()) ? CR_RESULT_GPU_DEVICE_LOST
+			                                                                      : CR_RESULT_API_SPECIFIC_FAILURE;
+		}
 	}
 	for (uint32_t i = 0; i < desc->cmd_list_count; ++i)
 		(void)queue->_scratch_lists.push(desc->cmd_lists[i]->_d3d_cmd_list.Get());
@@ -835,20 +971,15 @@ CR_RESULT crgpu_command_queue_submit(
 	// Everything below is queued behind the command lists, so it is
 	// signaled once they have run.
 	CR_RESULT result = CR_SUCCESS;
-	for (uint32_t i = 0; i < desc->signal_semaphore_count; ++i) {
-		crgpu_semaphore sem = desc->signal_semaphores[i];
-		if (FAILED(queue->_d3d_cmd_queue->Signal(sem->_d3d_fence.Get(), ++sem->_signal_value)))
-			result = CR_RESULT_API_SPECIFIC_FAILURE;
-	}
 	if (desc->swap_chain) {
-		// See crgpu_swap_chain_d3d12 (crgpud3d12.hpp) for why this is one
-		// monotonic value per submit rather than Vulkan/Metal's
-		// per-back-buffer bookkeeping, and
-		// crgpu_swap_chain_acquire_next_image (crgpud3d12swapchain.cpp)
-		// for where it gets waited on.
-		uint64_t value = ++desc->swap_chain->_frame_fence_next_value;
-		if (FAILED(queue->_d3d_cmd_queue->Signal(desc->swap_chain->_frame_fence.Get(), value)))
+		// The current frame slot's value, which the acquire reusing the
+		// slot waits for (crgpu_swap_chain_d3d12, crgpud3d12.hpp; card S95).
+		crgpu_swap_chain_d3d12 *swap_chain = desc->swap_chain;
+		const uint64_t value               = ++swap_chain->_frame_fence_next_value;
+		if (FAILED(queue->_d3d_cmd_queue->Signal(swap_chain->_frame_fence.Get(), value)))
 			result = CR_RESULT_API_SPECIFIC_FAILURE;
+		else
+			swap_chain->_slot_values[swap_chain->_current_frame] = value;
 	}
 	if (desc->signal_fence) {
 		if (FAILED(queue->_d3d_cmd_queue->Signal(

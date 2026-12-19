@@ -243,8 +243,18 @@ bool crgpu___internal_format_two_aspects(CRGPU_FORMAT fmt);
  * no chain), and the limits of the chained structs, which this build may not
  * declare. Filled in once, when the instance is created, and never changed,
  * so it is read from any thread with no lock. */
+/* At most one queue pool per kind: every kind is in exactly one pool. A
+ * kind added later raises it. */
+#define CRGPU___MAX_QUEUE_POOLS 3
+
 typedef struct crgpu___adapter_facts {
 	CRGPU_ADAPTER_PROPERTIES properties;
+	/* The adapter's own array CRGPU_ADAPTER_PROPERTIES::queue_pools points
+	 * at (card S11 a), properties.queue_pool_count of them: the facts live
+	 * in the adapter, which lives until its instance is destroyed. The
+	 * pointer in [properties] is set by crgpu_adapter_get_properties(),
+	 * since the facts may be filled in before they reach their place. */
+	CRGPU_QUEUE_POOL queue_pools[CRGPU___MAX_QUEUE_POOLS];
 	uint32_t mesh_max_output_vertices;
 	uint32_t mesh_max_output_primitives;
 	uint32_t mesh_max_workgroup_invocations;
@@ -387,13 +397,50 @@ CR_RESULT crgpu___internal_check_device_desc(
  * base's, CR_RESULT_NULL_OUTPUT_PARAMETER, CR_RESULT_GPU_INVALID_SURFACE,
  * CR_RESULT_GPU_INVALID_COMMAND_QUEUE, CR_RESULT_GPU_FEATURE_NOT_SUPPORTED
  * (no CRGPU_FEATURE_PRESENT in the device's [features]),
- * CR_RESULT_GPU_INVALID_PRESENT_SCALING. The backend's own checks follow,
- * then CR_RESULT_GPU_PRESENT_SCALING_NOT_SUPPORTED, the first that reads
- * the surface. */
+ * CR_RESULT_GPU_INVALID_PRESENT_SCALING, CR_RESULT_GPU_INVALID_COLOR_SPACE,
+ * CR_RESULT_GPU_INVALID_PRESENT_MODE, CR_RESULT_DESC_INVALID_PARAMETERS
+ * (max_frames_in_flight 0 or above CRGPU___MAX_FRAMES_IN_FLIGHT). Then,
+ * reading the surface, each backend:
+ * CR_RESULT_GPU_PRESENT_SCALING_NOT_SUPPORTED,
+ * CR_RESULT_GPU_SURFACE_FORMAT_NOT_SUPPORTED,
+ * CR_RESULT_GPU_PRESENT_MODE_NOT_SUPPORTED, then
+ * crgpu___internal_check_swap_chain_image_count(). */
 CR_RESULT crgpu___internal_check_swap_chain_desc(
     CRGPU_FEATURES features,
     const crgpu_swap_chain_desc *desc,
     const crgpu_swap_chain *out_swap_chain);
+
+/* The most frames a swap chain may have in flight
+ * (crgpu_swap_chain_desc::max_frames_in_flight, card S95 Q2): DXGI's
+ * SetMaximumFrameLatency range, the narrowest every API takes. */
+#define CRGPU___MAX_FRAMES_IN_FLIGHT 16u
+
+/* CR_RESULT_DESC_INVALID_PARAMETERS where [buffer_count] is outside
+ * [least, most], the surface's crgpu_surface_get_image_count_range(); the
+ * last of crgpu_swap_chain_create()'s checks that read the surface. */
+CR_RESULT crgpu___internal_check_swap_chain_image_count(
+    uint32_t buffer_count,
+    uint32_t least,
+    uint32_t most);
+
+/* The checks of crgpu_surface_get_present_modes() after its device check:
+ * CR_RESULT_GPU_INVALID_SURFACE (also for a destroyed surface, in a Debug
+ * build), CR_RESULT_NULL_OUTPUT_PARAMETER,
+ * CR_RESULT_GPU_FEATURE_NOT_SUPPORTED. */
+CR_RESULT crgpu___internal_check_surface_present_modes(
+    CRGPU_FEATURES features,
+    const void *surface,
+    const CRGPU_PRESENT_MODES *out_modes);
+
+/* The checks of crgpu_surface_get_image_count_range() after its device
+ * check: CR_RESULT_GPU_INVALID_SURFACE (also for a destroyed surface, in a
+ * Debug build), CR_RESULT_NULL_OUTPUT_PARAMETER ([out_min] NULL, then
+ * [out_max] NULL), CR_RESULT_GPU_FEATURE_NOT_SUPPORTED. */
+CR_RESULT crgpu___internal_check_surface_image_count_range(
+    CRGPU_FEATURES features,
+    const void *surface,
+    const uint32_t *out_min,
+    const uint32_t *out_max);
 
 /* The checks of crgpu_surface_get_present_scalings() after its device
  * check: CR_RESULT_GPU_INVALID_SURFACE (also for a destroyed surface, in a
@@ -403,6 +450,44 @@ CR_RESULT crgpu___internal_check_surface_present_scalings(
     CRGPU_FEATURES features,
     const void *surface,
     const uint32_t *out_scalings);
+
+/* The checks of crgpu_surface_get_formats() after its device check:
+ * CR_RESULT_GPU_INVALID_SURFACE (also for a destroyed surface, in a Debug
+ * build), CR_RESULT_NULL_OUTPUT_PARAMETER ([out_count] NULL, or
+ * [out_formats] NULL with a [capacity]), CR_RESULT_GPU_FEATURE_NOT_SUPPORTED. */
+CR_RESULT crgpu___internal_check_surface_formats(
+    CRGPU_FEATURES features,
+    const void *surface,
+    uint32_t capacity,
+    const CRGPU_SURFACE_FORMAT *out_formats,
+    const uint32_t *out_count);
+
+/* crgpu_surface_get_formats()'s answer from a backend's [count] pairs: the
+ * first min([capacity], [count]) into [out_formats], [count] into
+ * [out_count]. */
+void crgpu___internal_write_surface_formats(
+    const CRGPU_SURFACE_FORMAT *pairs,
+    uint32_t count,
+    uint32_t capacity,
+    CRGPU_SURFACE_FORMAT *out_formats,
+    uint32_t *out_count);
+
+/* Whether [format] in [color_space] is among a backend's [count] [pairs]. */
+bool crgpu___internal_surface_formats_have(
+    const CRGPU_SURFACE_FORMAT *pairs,
+    uint32_t count,
+    CRGPU_FORMAT format,
+    CRGPU_COLOR_SPACE color_space);
+
+/* The checks of crgpu_swap_chain_present() after its swap chain check:
+ * CR_RESULT_NULL_DESC, then the base's. */
+CR_RESULT crgpu___internal_check_present_desc(const crgpu_present_desc *desc);
+
+/* The fence waits' checks of crgpu_command_queue_submit(), after the
+ * lists': CR_RESULT_GPU_INVALID_FENCE when [desc]'s wait_fence_count isn't 0
+ * and its wait_fences or wait_fence_values is NULL, or an entry of
+ * wait_fences is NULL (or, in a Debug build, destroyed). */
+CR_RESULT crgpu___internal_check_submit_waits(const crgpu_submit_desc *desc);
 
 /* How many queues of [type] [desc] asks for; 0 for BUNDLE or a value that
  * is not a type. */
@@ -765,7 +850,6 @@ typedef enum CRGPU___OBJECT_KIND {
 	CRGPU___OBJECT_COMMAND_ALLOCATOR,
 	CRGPU___OBJECT_COMMAND_LIST,
 	CRGPU___OBJECT_FENCE,
-	CRGPU___OBJECT_SEMAPHORE,
 	CRGPU___OBJECT_SWAP_CHAIN,
 	CRGPU___OBJECT_TIMESTAMP_SET,
 	CRGPU___OBJECT_ACCELERATION_STRUCTURE,
