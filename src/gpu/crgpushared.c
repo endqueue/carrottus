@@ -30,14 +30,64 @@ CR_RESULT crgpu___internal_check_instance_desc(
 CR_RESULT crgpu___internal_graphics_pipeline_chain(
     const crgpu_graphics_pipeline_desc *desc,
     const crgpu_graphics_pipeline_stencil_desc **out_stencil,
-    const crgpu_graphics_pipeline_multisample_desc **out_multisample) {
-	const CR_STRUCT_TYPE accepted[2] = {CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_STENCIL_DESC,
-	                                    CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_MULTISAMPLE_DESC};
-	const CR_STRUCT_BASE *found[2];
-	const CR_RESULT sr = cr_struct_check_chain(&desc->base, CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC, accepted, found, 2);
+    const crgpu_graphics_pipeline_multisample_desc **out_multisample,
+    const crgpu_graphics_pipeline_color_write_desc **out_color_write) {
+	const CR_STRUCT_TYPE accepted[3] = {CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_STENCIL_DESC,
+	                                    CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_MULTISAMPLE_DESC,
+	                                    CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_COLOR_WRITE_DESC};
+	const CR_STRUCT_BASE *found[3];
+	const CR_RESULT sr = cr_struct_check_chain(&desc->base, CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC, accepted, found, 3);
 	*out_stencil       = sr == CR_SUCCESS ? (const crgpu_graphics_pipeline_stencil_desc *)found[0] : NULL;
 	*out_multisample   = sr == CR_SUCCESS ? (const crgpu_graphics_pipeline_multisample_desc *)found[1] : NULL;
+	*out_color_write   = sr == CR_SUCCESS ? (const crgpu_graphics_pipeline_color_write_desc *)found[2] : NULL;
 	return sr;
+}
+
+CR_RESULT crgpu___internal_shader_module_chain(
+    const crgpu_shader_module_desc *desc,
+    const crgpu_shader_module_task_desc **out_task) {
+	*out_task = NULL;
+	if (desc->base.type != CR_STRUCT_TYPE_GPU_SHADER_MODULE_DESC)
+		return CR_RESULT_STRUCT_WRONG_TYPE;
+	const crgpu_shader_module_task_desc *task = NULL;
+	for (const CR_STRUCT_BASE *link = desc->base.next; link; link = link->next) {
+		// The task desc only, and only on a task stage.
+		if (link->type != CR_STRUCT_TYPE_GPU_SHADER_MODULE_TASK_DESC || desc->stage != CRGPU_SHADER_STAGE_TASK)
+			return CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN;
+		if (task)
+			return CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN;
+		task = (const crgpu_shader_module_task_desc *)link;
+	}
+	*out_task = task;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_pipeline_task(
+    const crgpu_graphics_pipeline_desc *desc,
+    CRGPU_SHADER_STAGE task_stage,
+    CRGPU_FEATURES features) {
+	if (!desc->task_module)
+		return CR_SUCCESS;
+	if (!desc->mesh_module || task_stage != CRGPU_SHADER_STAGE_TASK)
+		return CR_RESULT_GPU_INVALID_SHADER_STAGE;
+	if (!(features & CRGPU_FEATURE_TASK_SHADING))
+		return CR_RESULT_GPU_FEATURE_NOT_SUPPORTED;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_pipeline_stages(const crgpu_graphics_pipeline_desc *desc) {
+	// A vertex or a mesh stage always; a fragment stage wherever the rest of
+	// the desc needs a fragment output (card S89): a colour attachment here,
+	// alpha to coverage with the multisample checks.
+	if ((!desc->vertex_module && !desc->mesh_module) || (!desc->fragment_module && desc->color_attachment_count > 0))
+		return CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED;
+	return CR_SUCCESS;
+}
+
+CRGPU_COLOR_WRITE_MASK crgpu___internal_color_write_mask(
+    const crgpu_graphics_pipeline_color_write_desc *color_write,
+    uint32_t attachment) {
+	return color_write ? color_write->write_masks[attachment] : CRGPU_COLOR_WRITE_ALL;
 }
 
 // ---- Multisampling and resolve (card A4) -----------------------------------
@@ -90,13 +140,58 @@ bool crgpu___internal_format_is_integer(CRGPU_FORMAT fmt) {
 
 CR_RESULT crgpu___internal_image_chain(
     const crgpu_image_desc *desc,
-    uint32_t *out_sample_count) {
-	const CR_STRUCT_TYPE accepted[1] = {CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC};
-	const CR_STRUCT_BASE *found[1];
-	const CR_RESULT sr = cr_struct_check_chain(&desc->base, CR_STRUCT_TYPE_GPU_IMAGE_DESC, accepted, found, 1);
+    uint32_t *out_sample_count,
+    const crgpu_resource_queue_kinds_desc **out_kinds) {
+	const CR_STRUCT_TYPE accepted[2] = {CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC, CR_STRUCT_TYPE_GPU_RESOURCE_QUEUE_KINDS_DESC};
+	const CR_STRUCT_BASE *found[2];
+	const CR_RESULT sr = cr_struct_check_chain(&desc->base, CR_STRUCT_TYPE_GPU_IMAGE_DESC, accepted, found, 2);
 	if (sr != CR_SUCCESS)
 		return sr;
 	*out_sample_count = found[0] ? ((const crgpu_image_multisample_desc *)found[0])->sample_count : 1;
+	*out_kinds        = (const crgpu_resource_queue_kinds_desc *)found[1];
+	return CR_SUCCESS;
+}
+
+// ---- A resource shared between queue kinds (card S94) ------------------------
+
+CR_RESULT crgpu___internal_buffer_chain(
+    const crgpu_buffer_desc *desc,
+    const crgpu_resource_queue_kinds_desc **out_kinds) {
+	const CR_STRUCT_TYPE accepted[1] = {CR_STRUCT_TYPE_GPU_RESOURCE_QUEUE_KINDS_DESC};
+	const CR_STRUCT_BASE *found[1];
+	const CR_RESULT sr = cr_struct_check_chain(&desc->base, CR_STRUCT_TYPE_GPU_BUFFER_DESC, accepted, found, 1);
+	if (sr != CR_SUCCESS)
+		return sr;
+	*out_kinds = (const crgpu_resource_queue_kinds_desc *)found[0];
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_queue_kinds(
+    const crgpu_resource_queue_kinds_desc *kinds,
+    uint32_t direct_count,
+    uint32_t compute_count,
+    uint32_t copy_count) {
+	if (!kinds)
+		return CR_SUCCESS;
+	const CRGPU_QUEUE_KINDS all  = CRGPU_QUEUE_KIND_DIRECT | CRGPU_QUEUE_KIND_COMPUTE | CRGPU_QUEUE_KIND_COPY;
+	const CRGPU_QUEUE_KINDS k    = kinds->kinds;
+	// Fewer than two bits: 0, or a single bit (k & (k - 1) clears the lowest).
+	if ((k & ~all) || (k & (k - 1u)) == 0)
+		return CR_RESULT_GPU_INVALID_QUEUE_KINDS;
+	if (((k & CRGPU_QUEUE_KIND_DIRECT) && direct_count == 0) || ((k & CRGPU_QUEUE_KIND_COMPUTE) && compute_count == 0) ||
+	    ((k & CRGPU_QUEUE_KIND_COPY) && copy_count == 0))
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_image_queue_kinds(
+    const crgpu_resource_queue_kinds_desc *kinds,
+    const crgpu_image_desc *desc,
+    uint32_t sample_count) {
+	if (!kinds)
+		return CR_SUCCESS;
+	if ((desc->usage & CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT) || sample_count > 1)
+		return CR_RESULT_GPU_INVALID_IMAGE_USAGE;
 	return CR_SUCCESS;
 }
 
@@ -129,6 +224,10 @@ CR_RESULT crgpu___internal_check_pipeline_multisample(
 		return CR_SUCCESS;
 	if (!crgpu___internal_sample_count_valid(multisample->sample_count))
 		return CR_RESULT_GPU_INVALID_SAMPLE_COUNT;
+	// Alpha to coverage reads the first colour output's alpha: with no
+	// fragment stage there is none (card S89).
+	if (multisample->alpha_to_coverage && !desc->fragment_module)
+		return CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED;
 	const uint32_t bit = crgpu___internal_sample_count_capability(multisample->sample_count);
 	if (!bit)
 		return CR_SUCCESS;
@@ -345,7 +444,9 @@ CRGPU_SHADER_FORMAT crgpu___internal_shader_format(void) {
 
 CR_RESULT crgpu___internal_check_shader_module_desc(
     const crgpu_shader_module_desc *desc,
-    CRGPU_FEATURES features) {
+    const crgpu_shader_module_task_desc *task,
+    CRGPU_FEATURES features,
+    const crgpu___adapter_facts *adapter) {
 	const CRGPU_SHADER_STAGE stage = desc->stage;
 	// One known stage: a single bit of the enum.
 	if (stage == CRGPU_SHADER_STAGE_NONE || (stage & (stage - 1)) != 0 || stage > CRGPU_SHADER_STAGE_TASK)
@@ -374,6 +475,22 @@ CR_RESULT crgpu___internal_check_shader_module_desc(
 	if ((stage == CRGPU_SHADER_STAGE_MESH || stage == CRGPU_SHADER_STAGE_TASK) &&
 	    !(features & CRGPU_FEATURE_MESH_SHADING))
 		return CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED;
+	// A task stage (card S93): its own feature, which Vulkan reports apart
+	// (taskShader), its payload's size stated, which Metal needs at a
+	// pipeline's creation, and both sizes within the adapter's limits.
+	if (stage == CRGPU_SHADER_STAGE_TASK) {
+		if (!(features & CRGPU_FEATURE_TASK_SHADING))
+			return CR_RESULT_GPU_FEATURE_NOT_SUPPORTED;
+		if (!task)
+			return CR_RESULT_NULL_DESC;
+		if (task->payload_size > adapter->task_max_payload_size || task->payload_size % 4 != 0)
+			return CR_RESULT_DESC_INVALID_PARAMETERS;
+		// 64 bits: three sizes near UINT32_MAX don't wrap into a small one.
+		const uint64_t invocations =
+		    (uint64_t)desc->workgroup_size[0] * desc->workgroup_size[1] * desc->workgroup_size[2];
+		if (invocations > adapter->task_max_workgroup_invocations)
+			return CR_RESULT_DESC_INVALID_PARAMETERS;
+	}
 	// Geometry and tessellation SPIR-V declares capabilities Vulkan refuses
 	// without the features; the rule holds on every backend, and on Metal,
 	// whose GPUs never have the bits.
@@ -387,6 +504,7 @@ CR_RESULT crgpu___internal_check_shader_module_desc(
 
 CR_RESULT crgpu___internal_check_pipeline_outputs(
     const crgpu_graphics_pipeline_desc *desc,
+    const crgpu_graphics_pipeline_color_write_desc *color_write,
     CRGPU_FEATURES features,
     const crgpu___adapter_facts *adapter) {
 	if (desc->geometry_module && !(features & CRGPU_FEATURE_GEOMETRY_SHADER))
@@ -438,9 +556,19 @@ CR_RESULT crgpu___internal_check_pipeline_outputs(
 		              crgpu___internal_blend_factor_is_src1(blend->src_alpha_blend_factor) ||
 		              crgpu___internal_blend_factor_is_src1(blend->dst_alpha_blend_factor);
 	}
+	// Each attachment's write mask is CRGPU_COLOR_WRITE_*'s bits alone, in
+	// index order, after the blend values and before they are compared
+	// (card S89). Past the count nothing is read.
+	if (color_write)
+		for (uint32_t i = 0; i < desc->color_attachment_count; ++i)
+			if (color_write->write_masks[i] & ~(CRGPU_COLOR_WRITE_MASK)CRGPU_COLOR_WRITE_ALL)
+				return CR_RESULT_GPU_INVALID_COLOR_WRITE_MASK;
+	// Vulkan and D3D12 read the mask with the blend state: without
+	// independent blend, one state, mask included, for every attachment.
 	if (!(features & CRGPU_FEATURE_INDEPENDENT_BLEND))
 		for (uint32_t i = 1; i < desc->color_attachment_count; ++i)
-			if (!crgpu___internal_blend_attachments_equal(&desc->blend_attachments[0], &desc->blend_attachments[i]))
+			if (!crgpu___internal_blend_attachments_equal(&desc->blend_attachments[0], &desc->blend_attachments[i]) ||
+			    crgpu___internal_color_write_mask(color_write, 0) != crgpu___internal_color_write_mask(color_write, i))
 				return CR_RESULT_GPU_INDEPENDENT_BLEND_NOT_SUPPORTED;
 	// Dual-source blending writes attachment 0 alone, on every backend.
 	if (dual_source && !(features & CRGPU_FEATURE_DUAL_SOURCE_BLEND))
@@ -502,6 +630,7 @@ CR_RESULT crgpu___internal_get_adapter_properties(
 	// The whole chain is checked before anything is written: a call that
 	// fails leaves every struct of it as it was.
 	bool seen_mesh      = false;
+	bool seen_task      = false;
 	bool seen_bindless  = false;
 	bool seen_ray_query = false;
 	for (const CR_STRUCT_BASE_OUT *link = out_properties->base.next; link; link = link->next) {
@@ -511,6 +640,11 @@ CR_RESULT crgpu___internal_get_adapter_properties(
 			if (seen_mesh)
 				return CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN;
 			seen_mesh = true;
+			break;
+		case CR_STRUCT_TYPE_GPU_TASK_SHADING_LIMITS:
+			if (seen_task)
+				return CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN;
+			seen_task = true;
 			break;
 #endif
 #if CRGPU_EXT_BINDLESS
@@ -531,6 +665,7 @@ CR_RESULT crgpu___internal_get_adapter_properties(
 		}
 	}
 	(void)seen_mesh;
+	(void)seen_task;
 	(void)seen_bindless;
 
 	// Every field but the base is Carrottus GPU's to write; the base, chain
@@ -549,6 +684,12 @@ CR_RESULT crgpu___internal_get_adapter_properties(
 			mesh->max_mesh_output_vertices       = facts->mesh_max_output_vertices;
 			mesh->max_mesh_output_primitives     = facts->mesh_max_output_primitives;
 			mesh->max_mesh_workgroup_invocations = facts->mesh_max_workgroup_invocations;
+		}
+		if (link->type == CR_STRUCT_TYPE_GPU_TASK_SHADING_LIMITS) {
+			CRGPU_TASK_SHADING_LIMITS *task              = (CRGPU_TASK_SHADING_LIMITS *)link;
+			task->max_task_payload_size                  = facts->task_max_payload_size;
+			task->max_task_workgroup_invocations         = facts->task_max_workgroup_invocations;
+			task->max_mesh_workgroups_per_task_workgroup = facts->task_max_mesh_workgroups;
 		}
 #endif
 #if CRGPU_EXT_BINDLESS
@@ -776,6 +917,9 @@ CR_RESULT crgpu___internal_check_device_desc(
 	const CRGPU_ADAPTER_PROPERTIES *properties = &facts->properties;
 	if (desc->required_features & ~properties->supported_features)
 		return CR_RESULT_GPU_FEATURE_NOT_SUPPORTED;
+	// The task stage comes after mesh shading (card S93).
+	if ((desc->required_features & CRGPU_FEATURE_TASK_SHADING) && !(desc->required_features & CRGPU_FEATURE_MESH_SHADING))
+		return CR_RESULT_GPU_FEATURE_NOT_SUPPORTED;
 	if (desc->direct_queue_count == 0 && desc->compute_queue_count == 0 && desc->copy_queue_count == 0)
 		return CR_RESULT_ZERO_SIZE;
 	for (uint32_t i = 0; i < properties->queue_pool_count; ++i) {
@@ -894,6 +1038,93 @@ CR_RESULT crgpu___internal_check_descriptor_type(CRGPU_DESCRIPTOR_TYPE type, CRG
 }
 
 // ---------------------------------------------------------------------------
+// Immutable samplers and the border colour (card S90)
+// ---------------------------------------------------------------------------
+
+bool crgpu___internal_sampler_reads_border(const crgpu_sampler_desc *desc) {
+	return desc->address_mode_u == CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER || desc->address_mode_v == CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER ||
+	       desc->address_mode_w == CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER;
+}
+
+CR_RESULT crgpu___internal_check_sampler_fields(const crgpu_sampler_desc *desc) {
+	// Read only where an address mode asks for the border; 0 is no colour.
+	if (crgpu___internal_sampler_reads_border(desc) &&
+	    (desc->border_color < CRGPU_BORDER_COLOR_TRANSPARENT_BLACK || desc->border_color > CRGPU_BORDER_COLOR_OPAQUE_WHITE))
+		return CR_RESULT_GPU_INVALID_BORDER_COLOR;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_layout_chain(
+    const crgpu_descriptor_set_layout_desc *desc,
+    const crgpu_descriptor_set_layout_immutable_samplers_desc **out_immutable) {
+	const CR_STRUCT_TYPE accepted[1] = {CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_IMMUTABLE_SAMPLERS_DESC};
+	const CR_STRUCT_BASE *found[1];
+	const CR_RESULT sr = cr_struct_check_chain(&desc->base, CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC, accepted, found, 1);
+	*out_immutable     = sr == CR_SUCCESS ? (const crgpu_descriptor_set_layout_immutable_samplers_desc *)found[0] : NULL;
+	return sr;
+}
+
+int32_t crgpu___internal_layout_binding_index(const crgpu_descriptor_set_layout_desc *desc, uint32_t binding) {
+	for (uint32_t i = 0; i < desc->binding_count && i < CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET; ++i)
+		if (desc->bindings[i].binding == binding)
+			return (int32_t)i;
+	return -1;
+}
+
+bool crgpu___internal_is_immutable(const crgpu___immutable_bindings *bindings, uint32_t binding) {
+	for (uint32_t i = 0; i < bindings->count; ++i)
+		if (bindings->bindings[i] == binding)
+			return true;
+	return false;
+}
+
+CR_RESULT crgpu___internal_check_immutable_samplers(
+    const crgpu_descriptor_set_layout_desc *desc,
+    const crgpu_descriptor_set_layout_immutable_samplers_desc *immutable,
+    crgpu___immutable_bindings *out) {
+	// entry_count is at most binding_count, itself checked against
+	// CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET, so every entry fits [out].
+	if (immutable->entry_count == 0 || immutable->entry_count > desc->binding_count)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	if (!immutable->entries)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	crgpu___immutable_bindings listed;
+	memset(&listed, 0, sizeof(listed));
+	for (uint32_t i = 0; i < immutable->entry_count; ++i) {
+		const crgpu_immutable_sampler_binding *entry = &immutable->entries[i];
+		const int32_t at                             = crgpu___internal_layout_binding_index(desc, entry->binding);
+		if (at < 0)
+			return CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING;
+		const CRGPU_DESCRIPTOR_TYPE type = desc->bindings[at].descriptor_type;
+		if (type != CRGPU_DESCRIPTOR_TYPE_SAMPLER && type != CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+			return CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING;
+		if (crgpu___internal_is_immutable(&listed, entry->binding))
+			return CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING;
+		if (!entry->samplers)
+			return CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING;
+		listed.bindings[listed.count++] = entry->binding;
+	}
+	for (uint32_t i = 0; i < immutable->entry_count; ++i) {
+		const crgpu_immutable_sampler_binding *entry = &immutable->entries[i];
+		const uint32_t count = desc->bindings[crgpu___internal_layout_binding_index(desc, entry->binding)].count;
+		for (uint32_t k = 0; k < count; ++k) {
+			const CR_RESULT base_sr = cr_struct_check(&entry->samplers[k].base, CR_STRUCT_TYPE_GPU_SAMPLER_DESC);
+			if (base_sr != CR_SUCCESS)
+				return base_sr;
+			const CR_RESULT fields_sr = crgpu___internal_check_sampler_fields(&entry->samplers[k]);
+			if (fields_sr != CR_SUCCESS)
+				return fields_sr;
+		}
+	}
+	*out = listed;
+	return CR_SUCCESS;
+}
+
+bool crgpu___internal_immutable_write_refused(const crgpu___immutable_bindings *bindings, const crgpu_write_descriptor_set *write) {
+	return write->descriptor_type == CRGPU_DESCRIPTOR_TYPE_SAMPLER && crgpu___internal_is_immutable(bindings, write->dst_binding);
+}
+
+// ---------------------------------------------------------------------------
 // Dynamic uniform buffers (card A3)
 // ---------------------------------------------------------------------------
 
@@ -946,24 +1177,50 @@ int32_t crgpu___internal_dynamic_index(const crgpu___dynamic_layout *layout, uin
 	return -1;
 }
 
-bool crgpu___internal_check_dynamic_writes(
+bool crgpu___internal_check_buffer_writes(
     const crgpu_write_descriptor_set *writes,
     uint32_t write_count,
-    uint32_t alignment) {
+    const CRGPU_ADAPTER_PROPERTIES *properties) {
+	const uint64_t alignment = properties->uniform_buffer_offset_alignment;
 	for (uint32_t i = 0; i < write_count; ++i) {
 		const crgpu_write_descriptor_set *w = &writes[i];
-		if (w->descriptor_type != CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+		const bool dynamic                  = w->descriptor_type == CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		const bool uniform                  = dynamic || w->descriptor_type == CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+		if (!uniform && w->descriptor_type != CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER)
 			continue;
-		if (w->descriptor_count != 1 || !w->buffer_info || !w->buffer_info->buffer || w->buffer_info->range == 0)
+		// Card A3's own refusals of a dynamic write.
+		if (dynamic && (w->descriptor_count != 1 || !w->buffer_info || !w->buffer_info->buffer || w->buffer_info->range == 0))
 			return false;
-		if (alignment && w->buffer_info->offset % alignment != 0)
+		if (dynamic && alignment && w->buffer_info->offset % alignment != 0)
 			return false;
-		crgpu_buffer_desc buffer;
-		memset(&buffer, 0, sizeof(buffer));
-		if (crgpu_buffer_get_desc(w->buffer_info->buffer, &buffer) != CR_SUCCESS)
-			return false;
-		if (w->buffer_info->offset > buffer.size || w->buffer_info->range > buffer.size - w->buffer_info->offset)
-			return false;
+		if (!w->buffer_info)
+			continue;
+		const uint64_t limit = uniform ? properties->max_uniform_buffer_range : properties->max_storage_buffer_range;
+		for (uint32_t k = 0; k < w->descriptor_count; ++k) {
+			const crgpu_descriptor_buffer_info *info = &w->buffer_info[k];
+			if (!info->buffer)
+				continue;
+			crgpu_buffer_desc buffer;
+			memset(&buffer, 0, sizeof(buffer));
+			if (crgpu_buffer_get_desc(info->buffer, &buffer) != CR_SUCCESS)
+				return false;
+			// Within the buffer (card S96): the window starts inside it and
+			// ends at its end at the latest.
+			if (info->offset >= buffer.size || info->range > buffer.size - info->offset)
+				return false;
+			// The effective range: the rest of the buffer for a range of 0.
+			const uint64_t range = info->range ? info->range : buffer.size - info->offset;
+			if (range > limit)
+				return false;
+			// A uniform window's end rounded up to the alignment stays within
+			// the buffer: D3D12 reads a constant buffer view in 256-byte units.
+			// offset + range <= size, so the sum can't wrap.
+			if (uniform && alignment) {
+				const uint64_t end = info->offset + range;
+				if (end % alignment != 0 && end / alignment * alignment + alignment > buffer.size)
+					return false;
+			}
+		}
 	}
 	return true;
 }
@@ -1275,6 +1532,7 @@ static_assert(offsetof(crgpu_dispatch_indirect_args, group_count_z) == 8, "group
 CR_RESULT crgpu___internal_check_dispatch_indirect(
     CRGPU_COMMAND_LIST_TYPE type,
     bool rendering,
+    const crgpu___bound_state *bound,
     const crgpu_buffer_desc *buffer,
     uint64_t offset) {
 	// Direct and compute queues dispatch on every API; a copy queue on none,
@@ -1283,6 +1541,8 @@ CR_RESULT crgpu___internal_check_dispatch_indirect(
 		return CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE;
 	if (rendering)
 		return CR_RESULT_GPU_COMMAND_INSIDE_RENDERING;
+	if (!bound->compute)
+		return CR_RESULT_GPU_NO_COMPUTE_PIPELINE;
 	if (!(buffer->usage & CRGPU_BUFFER_USAGE_INDIRECT))
 		return CR_RESULT_GPU_INVALID_BUFFER_USAGE;
 	if (offset % 4 != 0)
@@ -1290,6 +1550,177 @@ CR_RESULT crgpu___internal_check_dispatch_indirect(
 	// offset past the size: stops there, so the subtraction can't wrap.
 	if (offset > buffer->size || buffer->size - offset < sizeof(crgpu_dispatch_indirect_args))
 		return CR_RESULT_GPU_INDIRECT_RANGE;
+	return CR_SUCCESS;
+}
+
+// The record is the 4 bytes crgpushared.h says, read by every draw.
+static_assert(sizeof(crgpu___bound_state) == 4, "crgpu___bound_state is 4 bytes");
+// The indirect draws' entries, as every backend's API reads them.
+static_assert(sizeof(crgpu_draw_indirect_args) == 16, "crgpu_draw_indirect_args is the APIs' 16 bytes");
+static_assert(sizeof(crgpu_draw_indexed_indirect_args) == 20, "crgpu_draw_indexed_indirect_args is the APIs' 20 bytes");
+
+CR_RESULT crgpu___internal_check_draw(
+    CRGPU_COMMAND_LIST_TYPE type,
+    bool rendering,
+    const crgpu___bound_state *bound,
+    bool indexed) {
+	// A direct list draws inside a pass, a bundle in the pass it is executed
+	// in; a copy or compute list never.
+	if (type != CRGPU_COMMAND_LIST_TYPE_DIRECT && type != CRGPU_COMMAND_LIST_TYPE_BUNDLE)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE;
+	if (type == CRGPU_COMMAND_LIST_TYPE_DIRECT && !rendering)
+		return CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING;
+	if (bound->graphics == CRGPU___BOUND_NONE)
+		return CR_RESULT_GPU_NO_GRAPHICS_PIPELINE;
+	if (bound->graphics != CRGPU___BOUND_VERTEX)
+		return CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND;
+	if (indexed && !bound->index_buffer)
+		return CR_RESULT_GPU_NO_INDEX_BUFFER;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_draw_indirect(
+    CRGPU_COMMAND_LIST_TYPE type,
+    bool rendering,
+    const crgpu___bound_state *bound,
+    bool indexed,
+    const crgpu_buffer_desc *buffer,
+    uint64_t offset,
+    uint32_t draw_count,
+    uint32_t stride,
+    uint32_t entry_size,
+    uint32_t max_draw_count) {
+	const CR_RESULT drawn = crgpu___internal_check_draw(type, rendering, bound, indexed);
+	if (drawn != CR_SUCCESS)
+		return drawn;
+	if (!(buffer->usage & CRGPU_BUFFER_USAGE_INDIRECT))
+		return CR_RESULT_GPU_INVALID_BUFFER_USAGE;
+	if (offset % 4 != 0)
+		return CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT;
+	// At any count: Metal's loop and D3D12's signature read the stride
+	// whatever the count, where Vulkan checks it only above 1.
+	if (stride % 4 != 0 || stride < entry_size)
+		return CR_RESULT_GPU_INDIRECT_STRIDE;
+	if (draw_count > max_draw_count)
+		return CR_RESULT_GPU_INDIRECT_DRAW_COUNT;
+	if (draw_count == 0)
+		return CR_SUCCESS;
+	// offset past the size: stops there, so the subtraction can't wrap. The
+	// bytes needed fit 64 bits: (2^32 - 1) squared plus an entry.
+	const uint64_t needed = (uint64_t)(draw_count - 1) * stride + entry_size;
+	if (offset > buffer->size || buffer->size - offset < needed)
+		return CR_RESULT_GPU_INDIRECT_RANGE;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_draw_indirect_count(
+    CRGPU_COMMAND_LIST_TYPE type,
+    bool counted,
+    bool rendering,
+    const crgpu___bound_state *bound,
+    bool indexed,
+    const crgpu_buffer_desc *buffer,
+    uint64_t offset,
+    const crgpu_buffer_desc *count_buffer,
+    uint64_t count_offset,
+    uint32_t max_draw_count,
+    uint32_t stride,
+    uint32_t entry_size,
+    uint32_t max_allowed) {
+	// The type before the feature: a copy or compute list never draws,
+	// whatever the device has.
+	if (type != CRGPU_COMMAND_LIST_TYPE_DIRECT && type != CRGPU_COMMAND_LIST_TYPE_BUNDLE)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE;
+	if (!counted)
+		return CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED;
+	const CR_RESULT drawn = crgpu___internal_check_draw(type, rendering, bound, indexed);
+	if (drawn != CR_SUCCESS)
+		return drawn;
+	// Both buffers' usage, then both offsets: the same code for either.
+	if (!(buffer->usage & CRGPU_BUFFER_USAGE_INDIRECT) || !(count_buffer->usage & CRGPU_BUFFER_USAGE_INDIRECT))
+		return CR_RESULT_GPU_INVALID_BUFFER_USAGE;
+	if (offset % 4 != 0 || count_offset % 4 != 0)
+		return CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT;
+	// At any maximum, as the plain indirect draws.
+	if (stride % 4 != 0 || stride < entry_size)
+		return CR_RESULT_GPU_INDIRECT_STRIDE;
+	if (max_draw_count > max_allowed)
+		return CR_RESULT_GPU_INDIRECT_DRAW_COUNT;
+	// Each offset past its size: stops there, so the subtraction can't wrap.
+	// The entries' bytes fit 64 bits: (2^32 - 1) squared plus an entry.
+	if (max_draw_count != 0) {
+		const uint64_t needed = (uint64_t)(max_draw_count - 1) * stride + entry_size;
+		if (offset > buffer->size || buffer->size - offset < needed)
+			return CR_RESULT_GPU_INDIRECT_RANGE;
+	}
+	if (count_offset > count_buffer->size || count_buffer->size - count_offset < sizeof(uint32_t))
+		return CR_RESULT_GPU_INDIRECT_RANGE;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_memory_budget(
+    CRGPU_FEATURES features,
+    const CRGPU_MEMORY_BUDGET *out_budget) {
+	if (!out_budget)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	const CR_RESULT base_result = cr_struct_out_check(&out_budget->base, CR_STRUCT_TYPE_GPU_MEMORY_BUDGET);
+	if (base_result != CR_SUCCESS)
+		return base_result;
+	if (!(features & CRGPU_FEATURE_MEMORY_BUDGET))
+		return CR_RESULT_GPU_FEATURE_NOT_SUPPORTED;
+	return CR_SUCCESS;
+}
+
+void crgpu___internal_put_memory_budget(
+    CRGPU_MEMORY_BUDGET *out_budget,
+    const CRGPU_MEMORY_BUDGET *read) {
+	out_budget->local_budget     = read->local_budget;
+	out_budget->local_usage      = read->local_usage;
+	out_budget->non_local_budget = read->non_local_budget;
+	out_budget->non_local_usage  = read->non_local_usage;
+}
+
+CR_RESULT crgpu___internal_check_dispatch(
+    CRGPU_COMMAND_LIST_TYPE type,
+    bool rendering,
+    const crgpu___bound_state *bound,
+    uint32_t group_count_x,
+    uint32_t group_count_y,
+    uint32_t group_count_z) {
+	if (type != CRGPU_COMMAND_LIST_TYPE_DIRECT && type != CRGPU_COMMAND_LIST_TYPE_COMPUTE)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE;
+	if (rendering)
+		return CR_RESULT_GPU_COMMAND_INSIDE_RENDERING;
+	if (!bound->compute)
+		return CR_RESULT_GPU_NO_COMPUTE_PIPELINE;
+	if (group_count_x > CRGPU___MAX_DISPATCH_GROUPS || group_count_y > CRGPU___MAX_DISPATCH_GROUPS ||
+	    group_count_z > CRGPU___MAX_DISPATCH_GROUPS)
+		return CR_RESULT_GPU_DISPATCH_GROUP_COUNT;
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu___internal_check_dispatch_mesh(
+    CRGPU_COMMAND_LIST_TYPE type,
+    bool rendering,
+    const crgpu___bound_state *bound,
+    uint32_t group_count_x,
+    uint32_t group_count_y,
+    uint32_t group_count_z) {
+	// Only a direct list's pass draws a mesh: Metal has no bundles, and a
+	// mesh dispatch is no bundle's command here.
+	if (type != CRGPU_COMMAND_LIST_TYPE_DIRECT)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE;
+	if (!rendering)
+		return CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING;
+	if (bound->graphics == CRGPU___BOUND_NONE)
+		return CR_RESULT_GPU_NO_GRAPHICS_PIPELINE;
+	if (bound->graphics != CRGPU___BOUND_MESH)
+		return CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND;
+	// The product in 64 bits: three counts of 65535 overflow 32.
+	if (group_count_x > CRGPU___MAX_DISPATCH_GROUPS || group_count_y > CRGPU___MAX_DISPATCH_GROUPS ||
+	    group_count_z > CRGPU___MAX_DISPATCH_GROUPS ||
+	    (uint64_t)group_count_x * group_count_y * group_count_z > CRGPU___MAX_MESH_GROUPS)
+		return CR_RESULT_GPU_DISPATCH_GROUP_COUNT;
 	return CR_SUCCESS;
 }
 

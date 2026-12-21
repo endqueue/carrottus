@@ -368,6 +368,7 @@ void crgpu_command_list_copy_buffer(
 	region.dstOffset    = (VkDeviceSize)dst_offset;
 	region.size         = (VkDeviceSize)size;
 	vkCmdCopyBuffer(cmd->_command_buffer_vk, src_buffer->_buffer_vk, dst_buffer->_buffer_vk, 1, &region);
+	crgpu___bound_compute_break(&cmd->_bound);
 }
 
 CR_RESULT crgpu_command_list_copy_image_to_buffer(
@@ -399,6 +400,7 @@ CR_RESULT crgpu_command_list_copy_image_to_buffer(
 	VkBufferImageCopy region = crgpuvulkan___make_buffer_image_copy(cr_format_aspect(src_image->_format_vk), desc);
 
 	vkCmdCopyImageToBuffer(cmd->_command_buffer_vk, src_image->_image_vk, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buffer->_buffer_vk, 1, &region);
+	crgpu___bound_compute_break(&cmd->_bound);
 	return CR_SUCCESS;
 }
 
@@ -431,6 +433,7 @@ CR_RESULT crgpu_command_list_copy_buffer_to_image(
 	VkBufferImageCopy region = crgpuvulkan___make_buffer_image_copy(cr_format_aspect(dst_image->_format_vk), desc);
 
 	vkCmdCopyBufferToImage(cmd->_command_buffer_vk, src_buffer->_buffer_vk, dst_image->_image_vk, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	crgpu___bound_compute_break(&cmd->_bound);
 	return CR_SUCCESS;
 }
 
@@ -530,6 +533,7 @@ void crgpu_command_list_blit_image(
 	vkCmdBlitImage(
 	    cmd->_command_buffer_vk, src_image->_image_vk, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_image->_image_vk, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
 	    &region, cr_filter_to_vk(desc->filter));
+	crgpu___bound_compute_break(&cmd->_bound);
 }
 
 // ---------------------------------------------------------------------------
@@ -689,6 +693,7 @@ void crgpu_command_list_begin_rendering(
     }
 
     vkCmdBeginRendering(cmd->_command_buffer_vk, &rendering_info);
+    crgpu___bound_pass_begin(&cmd->_bound);
 
     // Recorded so crgpu_command_list_clear_color_attachment/depth_attachment can
     // take the vkCmdClearAttachments fast path below instead of nesting a
@@ -744,6 +749,7 @@ void crgpu_command_list_begin_bundle(
 #endif
 
     vkResetCommandBuffer(bundle->_command_buffer_vk, 0);
+    crgpu___bound_begin(&bundle->_bound);
 
     // Past CRGPU_MAX_COLOR_ATTACHMENTS is not read.
     uint32_t color_count = desc->color_attachment_count;
@@ -800,6 +806,7 @@ void crgpu_command_list_execute_bundle(crgpu_command_list cmd, crgpu_command_lis
     if (CR_STALE(bundle, "crgpu_command_list_execute_bundle", "bundle"))
         return;
     vkCmdExecuteCommands(cmd->_command_buffer_vk, 1, &bundle->_command_buffer_vk);
+    crgpu___bound_bundle_executed(&cmd->_bound);
 }
 #endif // CRGPU_EXT_BUNDLES
 
@@ -880,6 +887,8 @@ void crgpu_command_list_clear_color_attachment(
     desc.width = width;
     desc.height = height;
 
+    // A pass of its own: its begin ends the pipelines' bindings, a clear
+    // outside a pass's event (crgpu_command_list_dispatch()).
     crgpu_command_list_begin_rendering(cmd, &desc);
     crgpu_command_list_end_rendering(cmd);
 }
@@ -937,6 +946,8 @@ void crgpu_command_list_clear_depth_attachment(
     desc.width = width;
     desc.height = height;
 
+    // A pass of its own: its begin ends the pipelines' bindings, a clear
+    // outside a pass's event (crgpu_command_list_dispatch()).
     crgpu_command_list_begin_rendering(cmd, &desc);
     crgpu_command_list_end_rendering(cmd);
 }

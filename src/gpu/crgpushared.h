@@ -50,20 +50,37 @@ crgpu___texel_block crgpu___internal_texel_block(CRGPU_FORMAT fmt);
  * DXIL (D3D12) or a .metallib (Metal). */
 CRGPU_SHADER_FORMAT crgpu___internal_shader_format(void);
 
+/* crgpu_shader_module_create()'s check of [desc]'s base, in place of
+ * cr_struct_check() (card S93): CR_RESULT_STRUCT_WRONG_TYPE,
+ * CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN for anything chained but a
+ * crgpu_shader_module_task_desc, or one on a stage other than
+ * CRGPU_SHADER_STAGE_TASK, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN for two.
+ * [out_task] is the chained struct, or NULL. */
+CR_RESULT crgpu___internal_shader_module_chain(
+    const crgpu_shader_module_desc *desc,
+    const crgpu_shader_module_task_desc **out_task);
+
 /* The checks of crgpu_shader_module_create() every backend makes the same
  * way, in the header's order, after the device, desc, base and out_module
  * checks: CR_RESULT_GPU_INVALID_SHADER_STAGE,
  * CR_RESULT_GPU_SHADER_FORMAT_NOT_SUPPORTED, CR_RESULT_GPU_NULL_SHADER_CODE,
  * CR_RESULT_GPU_INVALID_SHADER_CODE_ALIGNMENT,
  * CR_RESULT_GPU_NULL_ENTRY_POINT, CR_RESULT_GPU_INVALID_WORKGROUP_SIZE,
- * CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED,
+ * CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED, then a task stage's
+ * (card S93) CR_RESULT_GPU_FEATURE_NOT_SUPPORTED, CR_RESULT_NULL_DESC (no
+ * [task]) and CR_RESULT_DESC_INVALID_PARAMETERS (its payload, then the
+ * workgroup against [adapter]'s limits),
  * CR_RESULT_GPU_EXT_GEOMETRY_SHADER_NOT_SUPPORTED and
  * CR_RESULT_GPU_EXT_TESSELLATION_NOT_SUPPORTED. What is left (whether the
  * code is its format, and has the entry point) only the backend can read.
- * [features] are the device's. */
+ * [task] is crgpu___internal_shader_module_chain()'s; [features] are the
+ * device's, [adapter] the facts of the adapter it was made on. */
+struct crgpu___adapter_facts;
 CR_RESULT crgpu___internal_check_shader_module_desc(
     const crgpu_shader_module_desc *desc,
-    CRGPU_FEATURES features);
+    const crgpu_shader_module_task_desc *task,
+    CRGPU_FEATURES features,
+    const struct crgpu___adapter_facts *adapter);
 
 /* The checks of crgpu_graphics_pipeline_create() on its geometry and
  * tessellation stages, its color attachments and its depth bias, in this
@@ -77,7 +94,10 @@ CR_RESULT crgpu___internal_check_shader_module_desc(
  * CR_RESULT_GPU_DEPTH_BIAS_CLAMP_NOT_SUPPORTED,
  * CR_RESULT_GPU_INVALID_BLEND_FACTOR and CR_RESULT_GPU_INVALID_BLEND_OP (an
  * enabled attachment's, in index order and field order),
- * CR_RESULT_GPU_INDEPENDENT_BLEND_NOT_SUPPORTED,
+ * CR_RESULT_GPU_INVALID_COLOR_WRITE_MASK (a mask of [color_write], NULL for
+ * none, in index order; card S89),
+ * CR_RESULT_GPU_INDEPENDENT_BLEND_NOT_SUPPORTED (the blend attachments or
+ * the masks differing),
  * CR_RESULT_GPU_FEATURE_NOT_SUPPORTED (an SRC1 factor without
  * CRGPU_FEATURE_DUAL_SOURCE_BLEND), CR_RESULT_GPU_TOO_MANY_COLOR_ATTACHMENTS
  * (an SRC1 factor with more than one attachment), and last
@@ -86,21 +106,51 @@ CR_RESULT crgpu___internal_check_shader_module_desc(
  * CRGPU_FORMAT_CAPABILITY_BLEND in [adapter]). So a backend translates
  * only values of the enums. [features] are the device's, [adapter] the
  * facts of the adapter it was made on. */
-struct crgpu___adapter_facts;
 CR_RESULT crgpu___internal_check_pipeline_outputs(
     const crgpu_graphics_pipeline_desc *desc,
+    const crgpu_graphics_pipeline_color_write_desc *color_write,
     CRGPU_FEATURES features,
     const struct crgpu___adapter_facts *adapter);
 
 /* crgpu_graphics_pipeline_create()'s check of [desc]'s base, in place of
  * cr_struct_check() (card A5, 0.7.0): CR_RESULT_STRUCT_WRONG_TYPE,
  * CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN for anything chained but a
- * crgpu_graphics_pipeline_stencil_desc, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN
- * for two. [out_stencil] is the chained stencil state, or NULL. */
+ * crgpu_graphics_pipeline_stencil_desc, a
+ * crgpu_graphics_pipeline_multisample_desc and a
+ * crgpu_graphics_pipeline_color_write_desc (card S89),
+ * CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN for two of one. Each out is the
+ * chained struct, or NULL. */
 CR_RESULT crgpu___internal_graphics_pipeline_chain(
     const crgpu_graphics_pipeline_desc *desc,
     const crgpu_graphics_pipeline_stencil_desc **out_stencil,
-    const crgpu_graphics_pipeline_multisample_desc **out_multisample);
+    const crgpu_graphics_pipeline_multisample_desc **out_multisample,
+    const crgpu_graphics_pipeline_color_write_desc **out_color_write);
+
+/* crgpu_graphics_pipeline_create()'s stage rule, after the out_pipeline
+ * check and before the vertex-and-mesh check:
+ * CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED with neither a vertex
+ * nor a mesh module, or with no fragment module and a colour attachment
+ * (card S89; alpha to coverage's half is the multisample check's). */
+CR_RESULT crgpu___internal_check_pipeline_stages(const crgpu_graphics_pipeline_desc *desc);
+
+/* crgpu_graphics_pipeline_create()'s task stage (card S93), after the mesh
+ * check and before crgpu___internal_check_pipeline_outputs():
+ * CR_RESULT_GPU_INVALID_SHADER_STAGE with a task module and no mesh module,
+ * or a task module whose stage ([task_stage], read from the module by the
+ * backend; ignored without one) is not CRGPU_SHADER_STAGE_TASK;
+ * CR_RESULT_GPU_FEATURE_NOT_SUPPORTED with a task module on a device
+ * without CRGPU_FEATURE_TASK_SHADING. [features] are the device's. */
+CR_RESULT crgpu___internal_check_pipeline_task(
+    const crgpu_graphics_pipeline_desc *desc,
+    CRGPU_SHADER_STAGE task_stage,
+    CRGPU_FEATURES features);
+
+/* The write mask of colour attachment [attachment]: [color_write]'s entry,
+ * or every channel without one (card S89). [attachment] is below
+ * CRGPU_MAX_COLOR_ATTACHMENTS. */
+CRGPU_COLOR_WRITE_MASK crgpu___internal_color_write_mask(
+    const crgpu_graphics_pipeline_color_write_desc *color_write,
+    uint32_t attachment);
 
 /* The stencil state's checks, after crgpu___internal_check_pipeline_outputs()
  * (card A5): CR_RESULT_GPU_INVALID_FORMAT ([depth_format] has no stencil),
@@ -160,13 +210,45 @@ bool crgpu___internal_format_is_integer(CRGPU_FORMAT fmt);
 bool crgpu___internal_sample_count_valid(uint32_t count);
 
 /* crgpu_image_create()'s (and the placement calls') check of [desc]'s base,
- * in place of cr_struct_check() (card A4): CR_RESULT_STRUCT_WRONG_TYPE,
- * _UNKNOWN_IN_CHAIN for anything but a crgpu_image_multisample_desc,
- * _DUPLICATE_IN_CHAIN for two. [out_sample_count] is the chained count, or
- * 1 with none (written only on success). */
+ * in place of cr_struct_check() (cards A4 and S94):
+ * CR_RESULT_STRUCT_WRONG_TYPE, _UNKNOWN_IN_CHAIN for anything but a
+ * crgpu_image_multisample_desc and a crgpu_resource_queue_kinds_desc,
+ * _DUPLICATE_IN_CHAIN for two of either. [out_sample_count] is the chained
+ * count, or 1 with none; [out_kinds] the chained kinds, or NULL (both
+ * written only on success). */
 CR_RESULT crgpu___internal_image_chain(
     const crgpu_image_desc *desc,
-    uint32_t *out_sample_count);
+    uint32_t *out_sample_count,
+    const crgpu_resource_queue_kinds_desc **out_kinds);
+
+/* crgpu_buffer_create()'s (and the placement calls') check of [desc]'s
+ * base, in place of cr_struct_check() (card S94): CR_RESULT_STRUCT_WRONG_TYPE,
+ * _UNKNOWN_IN_CHAIN for anything but a crgpu_resource_queue_kinds_desc,
+ * _DUPLICATE_IN_CHAIN for two. [out_kinds] is the chained kinds, or NULL
+ * (written only on success). */
+CR_RESULT crgpu___internal_buffer_chain(
+    const crgpu_buffer_desc *desc,
+    const crgpu_resource_queue_kinds_desc **out_kinds);
+
+/* The checks of a chained crgpu_resource_queue_kinds_desc (card S94), NULL
+ * passing, the same on every backend, right after the out-parameter check
+ * and before every check of the desc's own fields:
+ * CR_RESULT_GPU_INVALID_QUEUE_KINDS (fewer than two kinds, or a bit that is
+ * no kind), then CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE (a kind of which
+ * the device was made with no queue: its three counts). */
+CR_RESULT crgpu___internal_check_queue_kinds(
+    const crgpu_resource_queue_kinds_desc *kinds,
+    uint32_t direct_count,
+    uint32_t compute_count,
+    uint32_t copy_count);
+
+/* An image's own rule for [kinds] (card S94, Q3), NULL passing, right after
+ * crgpu___internal_check_queue_kinds(): CR_RESULT_GPU_INVALID_IMAGE_USAGE
+ * for a depth-stencil attachment or a [sample_count] above 1. */
+CR_RESULT crgpu___internal_check_image_queue_kinds(
+    const crgpu_resource_queue_kinds_desc *kinds,
+    const crgpu_image_desc *desc,
+    uint32_t sample_count);
 
 /* The multisample checks of an image desc (card A4), after the block-format
  * checks and before the size check, the same on every backend, in the
@@ -181,6 +263,8 @@ CR_RESULT crgpu___internal_check_image_multisample(
 /* The multisample checks of a graphics pipeline (card A4), after the
  * stencil state's, for a chained [multisample] (NULL: none):
  * CR_RESULT_GPU_INVALID_SAMPLE_COUNT, then
+ * CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED (alpha to coverage with
+ * no fragment module, card S89), then
  * CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED for the colour formats in order,
  * then the depth format. */
 CR_RESULT crgpu___internal_check_pipeline_multisample(
@@ -258,6 +342,11 @@ typedef struct crgpu___adapter_facts {
 	uint32_t mesh_max_output_vertices;
 	uint32_t mesh_max_output_primitives;
 	uint32_t mesh_max_workgroup_invocations;
+	// CRGPU_TASK_SHADING_LIMITS, all 0 without CRGPU_FEATURE_TASK_SHADING
+	// (card S93).
+	uint32_t task_max_payload_size;
+	uint32_t task_max_workgroup_invocations;
+	uint32_t task_max_mesh_workgroups;
 	uint32_t bindless_max_sampled_images;
 	uint32_t bindless_max_storage_images;
 	uint32_t bindless_max_storage_buffers;
@@ -636,16 +725,180 @@ CR_RESULT crgpu___internal_check_acceleration_structure_inputs(
  * (CR_RESULT_GPU_ACCELERATION_STRUCTURE_INSIDE_RENDERING). */
 CR_RESULT crgpu___internal_check_acceleration_structure_list(CRGPU_COMMAND_LIST_TYPE type, bool rendering);
 
+/* What a command list has bound that a draw or dispatch reads, by the rule
+ * crgpu.h states on crgpu_command_list_draw() and _dispatch() (cards S55
+ * and S56): written by the same events at the same point of the same call
+ * on every backend, the union of what any API underneath loses, so that a
+ * draw or dispatch is refused alike everywhere. A call refused, or one that
+ * records nothing, changes nothing. 4 bytes of plain data, kept by each
+ * backend's list beside the fields its draws already read. */
+typedef struct crgpu___bound_state {
+	uint8_t graphics;     /* CRGPU___BOUND_NONE, _VERTEX or _MESH */
+	uint8_t compute;      /* 1 when a compute pipeline is bound */
+	uint8_t index_buffer; /* 1 when an index buffer is bound */
+	uint8_t reserved;     /* 0 */
+} crgpu___bound_state;
+
+/* crgpu___bound_state::graphics: no graphics pipeline, one of vertex
+ * input, a mesh one (crgpu_graphics_pipeline_desc::mesh_module). */
+enum {
+	CRGPU___BOUND_NONE   = 0,
+	CRGPU___BOUND_VERTEX = 1,
+	CRGPU___BOUND_MESH   = 2,
+};
+
+/* A dispatch's group count in any dimension, at most: D3D12's
+ * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION, the smallest of the
+ * three APIs' (crgpu_command_list_dispatch()). */
+#define CRGPU___MAX_DISPATCH_GROUPS 65535u
+/* A mesh dispatch's groups in all, at most: a mesh grid on every Metal 3
+ * GPU (crgpu_command_list_dispatch_mesh()). */
+#define CRGPU___MAX_MESH_GROUPS 1024u
+
+/* The events (drafts/built/crgpu_draw_dispatch_checks_draft.h, "The
+ * tracked state"). */
+/* crgpu_command_list_begin(), _begin_bundle(): nothing bound. */
+static inline void crgpu___bound_begin(crgpu___bound_state *bound) {
+	bound->graphics     = CRGPU___BOUND_NONE;
+	bound->compute      = 0;
+	bound->index_buffer = 0;
+}
+/* crgpu_command_list_begin_rendering(): the pipelines end; the index buffer
+ * stays. */
+static inline void crgpu___bound_pass_begin(crgpu___bound_state *bound) {
+	bound->graphics = CRGPU___BOUND_NONE;
+	bound->compute  = 0;
+}
+/* A copy, blit or clear outside a pass, a debug label begun or ended
+ * outside a pass, an acceleration structure build, copy or compacted-size
+ * write: the compute pipeline ends (Metal's compute encoder ends there). */
+static inline void crgpu___bound_compute_break(crgpu___bound_state *bound) { bound->compute = 0; }
+/* crgpu_command_list_execute_bundle(): the graphics pipeline and the index
+ * buffer end. */
+static inline void crgpu___bound_bundle_executed(crgpu___bound_state *bound) {
+	bound->graphics     = CRGPU___BOUND_NONE;
+	bound->index_buffer = 0;
+}
+/* A graphics bind that records: its kind, and the compute pipeline ends
+ * (D3D12's one pipeline slot). */
+static inline void crgpu___bound_graphics(crgpu___bound_state *bound, bool mesh) {
+	bound->graphics = mesh ? CRGPU___BOUND_MESH : CRGPU___BOUND_VERTEX;
+	bound->compute  = 0;
+}
+/* A compute bind that records: and the graphics pipeline ends. */
+static inline void crgpu___bound_compute(crgpu___bound_state *bound) {
+	bound->compute  = 1;
+	bound->graphics = CRGPU___BOUND_NONE;
+}
+/* crgpu_command_list_set_index_buffer() that records. */
+static inline void crgpu___bound_index(crgpu___bound_state *bound) { bound->index_buffer = 1; }
+/* Whether a graphics bind records: inside a pass, or on a bundle. */
+static inline bool crgpu___bound_graphics_bind_records(CRGPU_COMMAND_LIST_TYPE type, bool rendering) {
+	return rendering || type == CRGPU_COMMAND_LIST_TYPE_BUNDLE;
+}
+
 /* The checks of crgpu_command_list_dispatch_indirect() after its handles,
  * in the header's order (card A15): the list's type (DIRECT or COMPUTE),
- * no rendering pass open, the buffer's CRGPU_BUFFER_USAGE_INDIRECT, the
+ * no rendering pass open, a compute pipeline bound (card S56), the
+ * buffer's CRGPU_BUFFER_USAGE_INDIRECT, the
  * offset a multiple of 4, and the 12 bytes from it within the buffer. No
  * allocation. */
 CR_RESULT crgpu___internal_check_dispatch_indirect(
     CRGPU_COMMAND_LIST_TYPE type,
     bool rendering,
+    const crgpu___bound_state *bound,
     const crgpu_buffer_desc *buffer,
     uint64_t offset);
+
+/* The checks of a direct draw after its handle (cards S55 and S56), in the
+ * header's order: the list's type (DIRECT or BUNDLE), a DIRECT list's pass,
+ * a graphics pipeline bound, of vertex input, and for an indexed draw an
+ * index buffer. No allocation. */
+CR_RESULT crgpu___internal_check_draw(
+    CRGPU_COMMAND_LIST_TYPE type,
+    bool rendering,
+    const crgpu___bound_state *bound,
+    bool indexed);
+
+/* The checks of an indirect draw after its two handles: those of
+ * crgpu___internal_check_draw(), then the buffer's
+ * CRGPU_BUFFER_USAGE_INDIRECT, the offset a multiple of 4, the stride (a
+ * multiple of 4, at least [entry_size]), [draw_count] at most
+ * [max_draw_count] (1 on a device without
+ * CRGPU_FEATURE_MULTI_DRAW_INDIRECT), and the entries within the buffer,
+ * worked out with no wrap. No allocation. */
+CR_RESULT crgpu___internal_check_draw_indirect(
+    CRGPU_COMMAND_LIST_TYPE type,
+    bool rendering,
+    const crgpu___bound_state *bound,
+    bool indexed,
+    const crgpu_buffer_desc *buffer,
+    uint64_t offset,
+    uint32_t draw_count,
+    uint32_t stride,
+    uint32_t entry_size,
+    uint32_t max_draw_count);
+
+/* The checks of an indirect draw with a count from the GPU (card S91)
+ * after its three handles, in the header's order: the list's type (DIRECT
+ * or BUNDLE), the device's CRGPU_FEATURE_DRAW_INDIRECT_COUNT ([counted]),
+ * then crgpu___internal_check_draw()'s pass and binds, both buffers'
+ * CRGPU_BUFFER_USAGE_INDIRECT, both offsets a multiple of 4, the stride,
+ * [max_draw_count] at most [max_allowed], and the ranges: the entries'
+ * when [max_draw_count] is 1 or more, the count's 4 bytes always, each
+ * worked out with no wrap. No allocation. */
+CR_RESULT crgpu___internal_check_draw_indirect_count(
+    CRGPU_COMMAND_LIST_TYPE type,
+    bool counted,
+    bool rendering,
+    const crgpu___bound_state *bound,
+    bool indexed,
+    const crgpu_buffer_desc *buffer,
+    uint64_t offset,
+    const crgpu_buffer_desc *count_buffer,
+    uint64_t count_offset,
+    uint32_t max_draw_count,
+    uint32_t stride,
+    uint32_t entry_size,
+    uint32_t max_allowed);
+
+/* The checks of crgpu_device_get_memory_budget() after its device (card
+ * S92), in the header's order: [out_budget] NULL, its base's type, its
+ * chain, then the device's CRGPU_FEATURE_MEMORY_BUDGET ([features]).
+ * Nothing written. */
+CR_RESULT crgpu___internal_check_memory_budget(
+    CRGPU_FEATURES features,
+    const CRGPU_MEMORY_BUDGET *out_budget);
+
+/* Copies the four values a backend read into its own [read] out to the
+ * caller's [out_budget], once the read has succeeded: a refusal or a
+ * failed read leaves the caller's struct as it was. Its base is kept. */
+void crgpu___internal_put_memory_budget(
+    CRGPU_MEMORY_BUDGET *out_budget,
+    const CRGPU_MEMORY_BUDGET *read);
+
+/* The checks of a direct dispatch after its handle: the list's type
+ * (DIRECT or COMPUTE), no pass open, a compute pipeline bound, and each
+ * count at most CRGPU___MAX_DISPATCH_GROUPS. No allocation. */
+CR_RESULT crgpu___internal_check_dispatch(
+    CRGPU_COMMAND_LIST_TYPE type,
+    bool rendering,
+    const crgpu___bound_state *bound,
+    uint32_t group_count_x,
+    uint32_t group_count_y,
+    uint32_t group_count_z);
+
+/* The checks of a mesh dispatch after its handle and the device's feature:
+ * the list's type (DIRECT), a pass open, a graphics pipeline bound, a mesh
+ * one, and the counts (each at most CRGPU___MAX_DISPATCH_GROUPS, their
+ * product at most CRGPU___MAX_MESH_GROUPS). No allocation. */
+CR_RESULT crgpu___internal_check_dispatch_mesh(
+    CRGPU_COMMAND_LIST_TYPE type,
+    bool rendering,
+    const crgpu___bound_state *bound,
+    uint32_t group_count_x,
+    uint32_t group_count_y,
+    uint32_t group_count_z);
 
 /* crgpu_command_list_set_vertex_buffers()'s checks after the list's
  * handle (card S97), in the header's order: [bindings] NULL or
@@ -747,6 +1000,65 @@ bool crgpu___internal_check_acceleration_structure_writes(
 CR_RESULT crgpu___internal_check_descriptor_type(CRGPU_DESCRIPTOR_TYPE type, CRGPU_FEATURES features);
 
 /* ---------------------------------------------------------------------------
+ * Immutable samplers and the border colour (card S90)
+ *
+ * The sampler desc's field checks, written once for crgpu_sampler_create()
+ * and a layout's immutable samplers so the two never disagree; the layout's
+ * chain and its immutable samplers desc's checks; and what a layout keeps
+ * of its immutable bindings, which a set copies and the write check reads.
+ * ------------------------------------------------------------------------- */
+
+/* A layout's bindings with immutable samplers, by binding number, in the
+ * immutable samplers desc's order. */
+typedef struct crgpu___immutable_bindings {
+	uint32_t count;
+	uint32_t bindings[CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET];
+} crgpu___immutable_bindings;
+
+/* crgpu_sampler_create()'s checks of [desc]'s fields, after its base and
+ * output checks (an immutable sampler's after its base):
+ * CR_RESULT_GPU_INVALID_BORDER_COLOR where an address mode is
+ * CLAMP_TO_BORDER and border_color is not a CRGPU_BORDER_COLOR. */
+CR_RESULT crgpu___internal_check_sampler_fields(const crgpu_sampler_desc *desc);
+
+/* Whether one of [desc]'s address modes is CLAMP_TO_BORDER: where its
+ * border_color is read. */
+bool crgpu___internal_sampler_reads_border(const crgpu_sampler_desc *desc);
+
+/* crgpu_descriptor_set_layout_create()'s base check, in place of
+ * cr_struct_check(): [desc]'s type, then its chain, which may hold one
+ * crgpu_descriptor_set_layout_immutable_samplers_desc ([out_immutable], or
+ * NULL when there is none; NULL on a refusal too). */
+CR_RESULT crgpu___internal_layout_chain(
+    const crgpu_descriptor_set_layout_desc *desc,
+    const crgpu_descriptor_set_layout_immutable_samplers_desc **out_immutable);
+
+/* The index in [desc]'s bindings of the binding numbered [binding], or -1. */
+int32_t crgpu___internal_layout_binding_index(const crgpu_descriptor_set_layout_desc *desc, uint32_t binding);
+
+/* crgpu_descriptor_set_layout_create()'s checks of [immutable], after its
+ * binding checks (crgpu.h's order): its entry_count and entries
+ * (CR_RESULT_DESC_INVALID_PARAMETERS); each entry in order, its binding
+ * declared, a SAMPLER or COMBINED_IMAGE_SAMPLER one, not named by an
+ * earlier entry, and its samplers not NULL
+ * (CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING); then each sampler
+ * desc, entry by entry and element by element, its base (cr_struct_check())
+ * then its fields (crgpu___internal_check_sampler_fields()). Fills [out]
+ * on success. */
+CR_RESULT crgpu___internal_check_immutable_samplers(
+    const crgpu_descriptor_set_layout_desc *desc,
+    const crgpu_descriptor_set_layout_immutable_samplers_desc *immutable,
+    crgpu___immutable_bindings *out);
+
+/* Whether [bindings] holds the binding numbered [binding]. */
+bool crgpu___internal_is_immutable(const crgpu___immutable_bindings *bindings, uint32_t binding);
+
+/* Whether [write], to a set whose layout's immutable bindings are
+ * [bindings], is a SAMPLER write to one of them: refused, and with it the
+ * whole crgpu_device_update_descriptor_sets() call (crgpu.h). */
+bool crgpu___internal_immutable_write_refused(const crgpu___immutable_bindings *bindings, const crgpu_write_descriptor_set *write);
+
+/* ---------------------------------------------------------------------------
  * Dynamic uniform buffers (card A3)
  *
  * What every backend keeps of CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
@@ -799,14 +1111,18 @@ CR_RESULT crgpu___internal_check_pipeline_dynamic(
 /* The index of [binding] among [layout]'s dynamic bindings, or -1. */
 int32_t crgpu___internal_dynamic_index(const crgpu___dynamic_layout *layout, uint32_t binding);
 
-/* crgpu_device_update_descriptor_sets()'s checks of its dynamic writes
- * (crgpu.h): false, and nothing is written, if one has a descriptor_count
- * other than 1, no buffer info or buffer, a range of 0, an offset not a
- * multiple of [alignment], or an offset plus range past its buffer. */
-bool crgpu___internal_check_dynamic_writes(
+/* crgpu_device_update_descriptor_sets()'s checks of its buffer writes
+ * (crgpu.h), with the adapter's [properties]: false, and nothing is
+ * written, if a dynamic one has a descriptor_count other than 1, no buffer
+ * info or buffer, a range of 0 or an offset not a multiple of the uniform
+ * alignment (card A3); or if any uniform, dynamic uniform or storage
+ * buffer's window doesn't start inside its buffer or ends past it, its
+ * effective range is past the type's limit, or a uniform window's end
+ * rounded up to the uniform alignment is past the buffer (card S96). */
+bool crgpu___internal_check_buffer_writes(
     const crgpu_write_descriptor_set *writes,
     uint32_t write_count,
-    uint32_t alignment);
+    const CRGPU_ADAPTER_PROPERTIES *properties);
 
 /* Keeps [write], a checked dynamic write, in [set] at its binding's index;
  * a binding [set]'s layout has no dynamic binding of is left. */

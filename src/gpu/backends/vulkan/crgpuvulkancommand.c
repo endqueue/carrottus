@@ -51,7 +51,7 @@ CR_RESULT crgpu_command_queue_get(
 
 CR_RESULT crgpu_command_queue_submit_lists(
     crgpu_command_queue queue,
-    crgpu_command_list *cmd_lists,
+    const crgpu_command_list *cmd_lists,
     uint32_t cmd_list_count) {
     if (!queue) return CR_RESULT_GPU_INVALID_COMMAND_QUEUE;
     if (CR_STALE(queue, "crgpu_command_queue_submit_lists", "queue")) return CR_RESULT_GPU_INVALID_COMMAND_QUEUE;
@@ -84,7 +84,7 @@ CR_RESULT crgpu_command_queue_submit_lists(
 // crgpu_command_queue_submit with only the command lists and the swap chain set.
 CR_RESULT crgpu_command_queue_submit_lists_synced(
     crgpu_command_queue queue,
-    crgpu_command_list *cmd_lists,
+    const crgpu_command_list *cmd_lists,
     uint32_t cmd_list_count,
     crgpu_swap_chain swap_chain) {
     if (!queue) return CR_RESULT_GPU_INVALID_COMMAND_QUEUE;
@@ -267,6 +267,7 @@ void crgpu_command_list_begin(crgpu_command_list cmd) {
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd->_command_buffer_vk, &begin);
+    crgpu___bound_begin(&cmd->_bound);
 }
 
 void crgpu_command_list_end(crgpu_command_list cmd) {
@@ -281,6 +282,8 @@ void crgpu_command_list_end(crgpu_command_list cmd) {
 void crgpu_command_list_begin_debug_label(crgpu_command_list cmd, const char *label) {
     if (!cmd) return;
     if (CR_STALE(cmd, "crgpu_command_list_begin_debug_label", "cmd")) return;
+    // An event whether or not the label reaches Vulkan (crgpu_command_list_dispatch()).
+    crgpu___bound_compute_break(&cmd->_bound);
     PFN_vkCmdBeginDebugUtilsLabelEXT begin = cmd->_allocator._device._vkCmdBeginDebugUtilsLabelEXT;
     if (!begin) return;
     VkDebugUtilsLabelEXT info = {0};
@@ -292,6 +295,7 @@ void crgpu_command_list_begin_debug_label(crgpu_command_list cmd, const char *la
 void crgpu_command_list_end_debug_label(crgpu_command_list cmd) {
     if (!cmd) return;
     if (CR_STALE(cmd, "crgpu_command_list_end_debug_label", "cmd")) return;
+    crgpu___bound_compute_break(&cmd->_bound);
     PFN_vkCmdEndDebugUtilsLabelEXT end = cmd->_allocator._device._vkCmdEndDebugUtilsLabelEXT;
     if (!end) return;
     end(cmd->_command_buffer_vk);
@@ -395,20 +399,25 @@ void crgpu_command_list_set_index_buffer(
         buffer->_buffer_vk,
         (VkDeviceSize) offset,
         format == CRGPU_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    crgpu___bound_index(&cmd->_bound);
 }
 
-void crgpu_command_list_draw(
+CR_RESULT crgpu_command_list_draw(
     crgpu_command_list cmd,
     uint32_t vertex_count,
     uint32_t start_vertex_location) {
-    if (!cmd) return;
-    if (CR_STALE(cmd, "crgpu_command_list_draw", "cmd")) return;
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_draw", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    const CR_RESULT checked = crgpu___internal_check_draw(cmd->_allocator._type, cmd->_rendering_active, &cmd->_bound, false);
+    if (checked != CR_SUCCESS) return checked;
+    if (vertex_count == 0) return CR_SUCCESS;
     vkCmdDraw(
         cmd->_command_buffer_vk,
         vertex_count,
         1,
         start_vertex_location,
         0);
+    return CR_SUCCESS;
 }
 
 void crgpu_command_list_bind_graphics_pipeline(
@@ -417,20 +426,26 @@ void crgpu_command_list_bind_graphics_pipeline(
     if (!cmd || !pipeline) return;
     if (CR_STALE(cmd, "crgpu_command_list_bind_graphics_pipeline", "cmd")) return;
     if (CR_STALE(pipeline, "crgpu_command_list_bind_graphics_pipeline", "pipeline")) return;
+    // Inside a pass or on a bundle only, on every backend (crgpu.h).
+    if (!crgpu___bound_graphics_bind_records(cmd->_allocator._type, cmd->_rendering_active)) return;
 
     vkCmdBindPipeline(
         cmd->_command_buffer_vk,
         VK_PIPELINE_BIND_POINT_GRAPHICS,
         pipeline->_pipeline_vk);
+    crgpu___bound_graphics(&cmd->_bound, pipeline->_desc.mesh_module != NULL);
 }
 
-void crgpu_command_list_draw_indexed(
+CR_RESULT crgpu_command_list_draw_indexed(
     crgpu_command_list cmd,
     uint32_t index_count,
     uint32_t start_index_location,
     int32_t base_vertex_location) {
-    if (!cmd) return;
-    if (CR_STALE(cmd, "crgpu_command_list_draw_indexed", "cmd")) return;
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_draw_indexed", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    const CR_RESULT checked = crgpu___internal_check_draw(cmd->_allocator._type, cmd->_rendering_active, &cmd->_bound, true);
+    if (checked != CR_SUCCESS) return checked;
+    if (index_count == 0) return CR_SUCCESS;
     vkCmdDrawIndexed(
         cmd->_command_buffer_vk,
         index_count,
@@ -438,33 +453,41 @@ void crgpu_command_list_draw_indexed(
         start_index_location,
         base_vertex_location,
         0);
+    return CR_SUCCESS;
 }
 
-void crgpu_command_list_draw_instanced(
+CR_RESULT crgpu_command_list_draw_instanced(
     crgpu_command_list cmd,
     uint32_t vertex_count_per_instance,
     uint32_t instance_count,
     uint32_t start_vertex_location,
     uint32_t start_instance_location) {
-    if (!cmd) return;
-    if (CR_STALE(cmd, "crgpu_command_list_draw_instanced", "cmd")) return;
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_draw_instanced", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    const CR_RESULT checked = crgpu___internal_check_draw(cmd->_allocator._type, cmd->_rendering_active, &cmd->_bound, false);
+    if (checked != CR_SUCCESS) return checked;
+    if (vertex_count_per_instance == 0 || instance_count == 0) return CR_SUCCESS;
     vkCmdDraw(
         cmd->_command_buffer_vk,
         vertex_count_per_instance,
         instance_count,
         start_vertex_location,
         start_instance_location);
+    return CR_SUCCESS;
 }
 
-void crgpu_command_list_draw_indexed_instanced(
+CR_RESULT crgpu_command_list_draw_indexed_instanced(
     crgpu_command_list cmd,
     uint32_t index_count_per_instance,
     uint32_t instance_count,
     uint32_t start_index_location,
     int32_t base_vertex_location,
     uint32_t start_instance_location) {
-    if (!cmd) return;
-    if (CR_STALE(cmd, "crgpu_command_list_draw_indexed_instanced", "cmd")) return;
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_draw_indexed_instanced", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    const CR_RESULT checked = crgpu___internal_check_draw(cmd->_allocator._type, cmd->_rendering_active, &cmd->_bound, true);
+    if (checked != CR_SUCCESS) return checked;
+    if (index_count_per_instance == 0 || instance_count == 0) return CR_SUCCESS;
     vkCmdDrawIndexed(
         cmd->_command_buffer_vk,
         index_count_per_instance,
@@ -472,6 +495,7 @@ void crgpu_command_list_draw_indexed_instanced(
         start_index_location,
         base_vertex_location,
         start_instance_location);
+    return CR_SUCCESS;
 }
 
 // One vkQueueSubmit carrying everything the desc asks for:
@@ -687,21 +711,29 @@ void crgpu_command_list_bind_compute_pipeline(
     if (!cmd || !pipeline) return;
     if (CR_STALE(cmd, "crgpu_command_list_bind_compute_pipeline", "cmd")) return;
     if (CR_STALE(pipeline, "crgpu_command_list_bind_compute_pipeline", "pipeline")) return;
+    // Outside a pass only, on every backend (crgpu.h): Vulkan would take it.
+    if (cmd->_rendering_active) return;
 
     vkCmdBindPipeline(
         cmd->_command_buffer_vk,
         VK_PIPELINE_BIND_POINT_COMPUTE,
         pipeline->_pipeline_vk);
+    crgpu___bound_compute(&cmd->_bound);
 }
 
-void crgpu_command_list_dispatch(
+CR_RESULT crgpu_command_list_dispatch(
     crgpu_command_list cmd,
     uint32_t group_count_x,
     uint32_t group_count_y,
     uint32_t group_count_z) {
-    if (!cmd) return;
-    if (CR_STALE(cmd, "crgpu_command_list_dispatch", "cmd")) return;
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_dispatch", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    const CR_RESULT checked = crgpu___internal_check_dispatch(
+        cmd->_allocator._type, cmd->_rendering_active, &cmd->_bound, group_count_x, group_count_y, group_count_z);
+    if (checked != CR_SUCCESS) return checked;
+    if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0) return CR_SUCCESS;
     vkCmdDispatch(cmd->_command_buffer_vk, group_count_x, group_count_y, group_count_z);
+    return CR_SUCCESS;
 }
 
 // VkDispatchIndirectCommand is the 12 bytes the call reads.
@@ -717,66 +749,145 @@ CR_RESULT crgpu_command_list_dispatch_indirect(
     if (!buffer) return CR_RESULT_GPU_INVALID_BUFFER;
     if (CR_STALE(buffer, "crgpu_command_list_dispatch_indirect", "buffer")) return CR_RESULT_GPU_INVALID_BUFFER;
     const CR_RESULT checked =
-        crgpu___internal_check_dispatch_indirect(cmd->_allocator._type, cmd->_rendering_active, &buffer->_desc, offset);
+        crgpu___internal_check_dispatch_indirect(cmd->_allocator._type, cmd->_rendering_active, &cmd->_bound, &buffer->_desc, offset);
     if (checked != CR_SUCCESS) return checked;
     vkCmdDispatchIndirect(cmd->_command_buffer_vk, buffer->_buffer_vk, (VkDeviceSize) offset);
     return CR_SUCCESS;
 }
 
-void crgpu_command_list_draw_indirect(
+CR_RESULT crgpu_command_list_draw_indirect(
     crgpu_command_list cmd,
     crgpu_buffer buffer,
     uint64_t offset,
     uint32_t draw_count,
     uint32_t stride) {
-    if (!cmd || !buffer || draw_count == 0) return;
-    if (CR_STALE(cmd, "crgpu_command_list_draw_indirect", "cmd")) return;
-    if (CR_STALE(buffer, "crgpu_command_list_draw_indirect", "buffer")) return;
-    if (draw_count > crgpuvulkan___max_draw_indirect_count(&cmd->_allocator._device)) return;
-    if (stride % 4 != 0 || stride < sizeof(crgpu_draw_indirect_args)) return;
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_draw_indirect", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (!buffer) return CR_RESULT_GPU_INVALID_BUFFER;
+    if (CR_STALE(buffer, "crgpu_command_list_draw_indirect", "buffer")) return CR_RESULT_GPU_INVALID_BUFFER;
+    const CR_RESULT checked = crgpu___internal_check_draw_indirect(
+        cmd->_allocator._type, cmd->_rendering_active, &cmd->_bound, false, &buffer->_desc, offset, draw_count, stride,
+        (uint32_t) sizeof(crgpu_draw_indirect_args), crgpuvulkan___max_draw_indirect_count(&cmd->_allocator._device));
+    if (checked != CR_SUCCESS) return checked;
+    if (draw_count == 0) return CR_SUCCESS;
     vkCmdDrawIndirect(
         cmd->_command_buffer_vk,
         buffer->_buffer_vk,
         (VkDeviceSize) offset,
         draw_count,
         stride);
+    return CR_SUCCESS;
 }
 
-void crgpu_command_list_draw_indexed_indirect(
+CR_RESULT crgpu_command_list_draw_indexed_indirect(
     crgpu_command_list cmd,
     crgpu_buffer buffer,
     uint64_t offset,
     uint32_t draw_count,
     uint32_t stride) {
-    if (!cmd || !buffer || draw_count == 0) return;
-    if (CR_STALE(cmd, "crgpu_command_list_draw_indexed_indirect", "cmd")) return;
-    if (CR_STALE(buffer, "crgpu_command_list_draw_indexed_indirect", "buffer")) return;
-    if (draw_count > crgpuvulkan___max_draw_indirect_count(&cmd->_allocator._device)) return;
-    if (stride % 4 != 0 || stride < sizeof(crgpu_draw_indexed_indirect_args)) return;
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_draw_indexed_indirect", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (!buffer) return CR_RESULT_GPU_INVALID_BUFFER;
+    if (CR_STALE(buffer, "crgpu_command_list_draw_indexed_indirect", "buffer")) return CR_RESULT_GPU_INVALID_BUFFER;
+    const CR_RESULT checked = crgpu___internal_check_draw_indirect(
+        cmd->_allocator._type, cmd->_rendering_active, &cmd->_bound, true, &buffer->_desc, offset, draw_count, stride,
+        (uint32_t) sizeof(crgpu_draw_indexed_indirect_args), crgpuvulkan___max_draw_indirect_count(&cmd->_allocator._device));
+    if (checked != CR_SUCCESS) return checked;
+    if (draw_count == 0) return CR_SUCCESS;
     vkCmdDrawIndexedIndirect(
         cmd->_command_buffer_vk,
         buffer->_buffer_vk,
         (VkDeviceSize) offset,
         draw_count,
         stride);
+    return CR_SUCCESS;
+}
+
+// The count draws (card S91): the device's feature, then the shared checks.
+CR_RESULT crgpu_command_list_draw_indirect_count(
+    crgpu_command_list cmd,
+    crgpu_buffer buffer,
+    uint64_t offset,
+    crgpu_buffer count_buffer,
+    uint64_t count_offset,
+    uint32_t max_draw_count,
+    uint32_t stride) {
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_draw_indirect_count", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (!buffer) return CR_RESULT_GPU_INVALID_BUFFER;
+    if (CR_STALE(buffer, "crgpu_command_list_draw_indirect_count", "buffer")) return CR_RESULT_GPU_INVALID_BUFFER;
+    if (!count_buffer) return CR_RESULT_GPU_INVALID_BUFFER;
+    if (CR_STALE(count_buffer, "crgpu_command_list_draw_indirect_count", "count_buffer")) return CR_RESULT_GPU_INVALID_BUFFER;
+    const crgpu_device_vulkan *device = &cmd->_allocator._device;
+    const CR_RESULT checked           = crgpu___internal_check_draw_indirect_count(
+        cmd->_allocator._type, (device->_features & CRGPU_FEATURE_DRAW_INDIRECT_COUNT) != 0, cmd->_rendering_active, &cmd->_bound, false,
+        &buffer->_desc, offset, &count_buffer->_desc, count_offset, max_draw_count, stride, (uint32_t) sizeof(crgpu_draw_indirect_args),
+        crgpuvulkan___max_draw_indirect_count(device));
+    if (checked != CR_SUCCESS) return checked;
+    if (max_draw_count == 0) return CR_SUCCESS;
+    vkCmdDrawIndirectCount(
+        cmd->_command_buffer_vk,
+        buffer->_buffer_vk,
+        (VkDeviceSize) offset,
+        count_buffer->_buffer_vk,
+        (VkDeviceSize) count_offset,
+        max_draw_count,
+        stride);
+    return CR_SUCCESS;
+}
+
+CR_RESULT crgpu_command_list_draw_indexed_indirect_count(
+    crgpu_command_list cmd,
+    crgpu_buffer buffer,
+    uint64_t offset,
+    crgpu_buffer count_buffer,
+    uint64_t count_offset,
+    uint32_t max_draw_count,
+    uint32_t stride) {
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_draw_indexed_indirect_count", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (!buffer) return CR_RESULT_GPU_INVALID_BUFFER;
+    if (CR_STALE(buffer, "crgpu_command_list_draw_indexed_indirect_count", "buffer")) return CR_RESULT_GPU_INVALID_BUFFER;
+    if (!count_buffer) return CR_RESULT_GPU_INVALID_BUFFER;
+    if (CR_STALE(count_buffer, "crgpu_command_list_draw_indexed_indirect_count", "count_buffer")) return CR_RESULT_GPU_INVALID_BUFFER;
+    const crgpu_device_vulkan *device = &cmd->_allocator._device;
+    const CR_RESULT checked           = crgpu___internal_check_draw_indirect_count(
+        cmd->_allocator._type, (device->_features & CRGPU_FEATURE_DRAW_INDIRECT_COUNT) != 0, cmd->_rendering_active, &cmd->_bound, true,
+        &buffer->_desc, offset, &count_buffer->_desc, count_offset, max_draw_count, stride,
+        (uint32_t) sizeof(crgpu_draw_indexed_indirect_args), crgpuvulkan___max_draw_indirect_count(device));
+    if (checked != CR_SUCCESS) return checked;
+    if (max_draw_count == 0) return CR_SUCCESS;
+    vkCmdDrawIndexedIndirectCount(
+        cmd->_command_buffer_vk,
+        buffer->_buffer_vk,
+        (VkDeviceSize) offset,
+        count_buffer->_buffer_vk,
+        (VkDeviceSize) count_offset,
+        max_draw_count,
+        stride);
+    return CR_SUCCESS;
 }
 
 #if CRGPU_EXT_MESH_SHADING
-void crgpu_command_list_dispatch_mesh(
+CR_RESULT crgpu_command_list_dispatch_mesh(
     crgpu_command_list cmd,
     uint32_t group_count_x,
     uint32_t group_count_y,
     uint32_t group_count_z) {
-    if (!cmd) return;
-    if (CR_STALE(cmd, "crgpu_command_list_dispatch_mesh", "cmd")) return;
-    // Loaded once at device creation via vkGetDeviceProcAddr - see
-    // crgpuvulkancontext.c - since VK_EXT_mesh_shader's entry points
-    // don't come statically linked. NULL here means the device this
-    // command list's allocator was created against never enabled mesh
-    // shading (it was created without CRGPU_FEATURE_MESH_SHADING).
+    if (!cmd) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (CR_STALE(cmd, "crgpu_command_list_dispatch_mesh", "cmd")) return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+    if (!(cmd->_allocator._device._features & CRGPU_FEATURE_MESH_SHADING)) return CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED;
+    const CR_RESULT checked = crgpu___internal_check_dispatch_mesh(
+        cmd->_allocator._type, cmd->_rendering_active, &cmd->_bound, group_count_x, group_count_y, group_count_z);
+    if (checked != CR_SUCCESS) return checked;
+    if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0) return CR_SUCCESS;
+    // Loaded once at device creation via vkGetDeviceProcAddr (see
+    // crgpuvulkancontext.c), on a device created with
+    // CRGPU_FEATURE_MESH_SHADING, which the check above holds.
     PFN_vkCmdDrawMeshTasksEXT draw_mesh_tasks = cmd->_allocator._device._vkCmdDrawMeshTasksEXT;
-    if (!draw_mesh_tasks) return;
+    assert(draw_mesh_tasks);
     draw_mesh_tasks(cmd->_command_buffer_vk, group_count_x, group_count_y, group_count_z);
+    return CR_SUCCESS;
 }
 #endif
 
@@ -1041,3 +1152,4 @@ void crgpu_command_list_pipeline_barrier(
 #endif
 
 #endif // CRGPU_COMPILE_VULKAN_API
+

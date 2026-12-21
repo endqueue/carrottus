@@ -181,6 +181,13 @@ UINT crgpu_d3d12___texture_barriers(
 		b.AccessAfter                         = after.access;
 		b.LayoutBefore                        = before.layout;
 		b.LayoutAfter                         = after.layout;
+		// A simultaneous-access image (card S94) is in COMMON for good, with
+		// every access the table names allowed there: the barrier keeps its
+		// accesses and syncs and changes no layout. Not verified yet (card X64).
+		if (image->_simultaneous) {
+			b.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
+			b.LayoutAfter  = D3D12_BARRIER_LAYOUT_COMMON;
+		}
 		b.pResource                           = image->_d3d_resource.Get();
 		b.Subresources.IndexOrFirstMipLevel   = mip0;
 		b.Subresources.NumMipLevels           = mips;
@@ -191,9 +198,11 @@ UINT crgpu_d3d12___texture_barriers(
 		// Out of UNDEFINED the contents are the caller's to lose, and a
 		// discard initialises the compression metadata a render target,
 		// depth or storage image has; a copy list makes no transition and
-		// takes none.
-		b.Flags = old_layout == CRGPU_IMAGE_LAYOUT_UNDEFINED && type != CRGPU_COMMAND_LIST_TYPE_COPY ? D3D12_TEXTURE_BARRIER_FLAG_DISCARD
-		                                                                                              : D3D12_TEXTURE_BARRIER_FLAG_NONE;
+		// takes none; nor does a simultaneous-access image, whose layout
+		// never changes.
+		b.Flags = old_layout == CRGPU_IMAGE_LAYOUT_UNDEFINED && type != CRGPU_COMMAND_LIST_TYPE_COPY && !image->_simultaneous
+		              ? D3D12_TEXTURE_BARRIER_FLAG_DISCARD
+		              : D3D12_TEXTURE_BARRIER_FLAG_NONE;
 	}
 	return count;
 }
@@ -213,7 +222,8 @@ void crgpu_d3d12___record_texture_barriers(crgpu_command_list_d3d12 *cmd, const 
 // attachment's: DEPTH_STENCIL_WRITE for [depth], else RENDER_TARGET) and [resolve_layout]
 // (RESOLVE_DEST, or RESOLVE_SOURCE), towards it when [to_resolve], back
 // otherwise. The attachment's side waits for, or is waited for by, the
-// attachment's work; the resolve's, SYNC_RESOLVE.
+// attachment's work; the resolve's, SYNC_RESOLVE. [common]: a
+// simultaneous-access destination (card S94), COMMON on both sides.
 static D3D12_TEXTURE_BARRIER crgpu_d3d12_resolve_barrier(
     ID3D12Resource *resource,
     UINT mip,
@@ -222,7 +232,8 @@ static D3D12_TEXTURE_BARRIER crgpu_d3d12_resolve_barrier(
     bool depth,
     bool to_resolve,
     D3D12_BARRIER_LAYOUT resolve_layout,
-    bool destination) {
+    bool destination,
+    bool common) {
 	const D3D12_BARRIER_ACCESS attachment_access =
 	    depth ? D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ : D3D12_BARRIER_ACCESS_RENDER_TARGET;
 	const D3D12_BARRIER_SYNC attachment_sync = depth ? D3D12_BARRIER_SYNC_DEPTH_STENCIL : D3D12_BARRIER_SYNC_RENDER_TARGET;
@@ -234,6 +245,10 @@ static D3D12_TEXTURE_BARRIER crgpu_d3d12_resolve_barrier(
 	b.AccessAfter                       = to_resolve ? resolve_access : attachment_access;
 	b.LayoutBefore                      = to_resolve ? attachment_layout : resolve_layout;
 	b.LayoutAfter                       = to_resolve ? resolve_layout : attachment_layout;
+	if (common) {
+		b.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
+		b.LayoutAfter  = D3D12_BARRIER_LAYOUT_COMMON;
+	}
 	b.pResource                         = resource;
 	b.Subresources.IndexOrFirstMipLevel = mip;
 	b.Subresources.NumMipLevels         = 1;
@@ -374,6 +389,7 @@ void crgpu_command_list_copy_buffer(
 	cmd->_d3d_cmd_list->CopyBufferRegion(
 	    dst_buffer->_d3d_resource.Get(), dst_offset,
 	    src_buffer->_d3d_resource.Get(), src_offset, size);
+	crgpu___bound_compute_break(&cmd->_bound);
 }
 
 CR_RESULT crgpu_command_list_copy_buffer_to_image(
@@ -419,6 +435,7 @@ CR_RESULT crgpu_command_list_copy_buffer_to_image(
 		cmd->_d3d_cmd_list->CopyTextureRegion(
 		    &dstLoc, desc->image_x, desc->image_y, desc->image_z, &srcLoc, nullptr);
 	}
+	crgpu___bound_compute_break(&cmd->_bound);
 	return CR_SUCCESS;
 }
 
@@ -474,6 +491,7 @@ CR_RESULT crgpu_command_list_copy_image_to_buffer(
 
 		cmd->_d3d_cmd_list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
 	}
+	crgpu___bound_compute_break(&cmd->_bound);
 	return CR_SUCCESS;
 }
 
@@ -609,6 +627,7 @@ void crgpu_command_list_blit_image(
 		cmd->_d3d_cmd_list->CopyTextureRegion(
 		    &dstLoc, desc->dst_x0, desc->dst_y0, desc->dst_z0, &srcLoc, &srcBox);
 	}
+	crgpu___bound_compute_break(&cmd->_bound);
 }
 
 static D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE crgpu_d3d12_load_op_to_beginning_access(CRGPU_LOAD_OP op) {
@@ -818,13 +837,15 @@ void crgpu_command_list_begin_rendering(
 			r.dst_layer                                    = dstLayer;
 			r.dst_subresource                              = dstIndex;
 			r.depth                                        = depth;
+			r.dst_simultaneous                             = dstImage->_simultaneous;
 			r.src_layout = depth ? D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE : D3D12_BARRIER_LAYOUT_RENDER_TARGET;
 			r.dst_layout = r.src_layout;
 			r.format     = depth ? src->_d3d_view_desc._dsv.Format : src->_d3d_view_desc._rtv.Format;
 			r.mode       = !depth                                                      ? D3D12_RESOLVE_MODE_AVERAGE
 			               : resolve->depth_resolve_mode == CRGPU_RESOLVE_MODE_MIN ? D3D12_RESOLVE_MODE_MIN
 			                                                                       : D3D12_RESOLVE_MODE_MAX;
-			barriers[n] = crgpu_d3d12_resolve_barrier(r.dst, dstMip, dstLayer, r.dst_layout, depth, true, D3D12_BARRIER_LAYOUT_RESOLVE_DEST, true);
+			barriers[n] = crgpu_d3d12_resolve_barrier(r.dst, dstMip, dstLayer, r.dst_layout, depth, true, D3D12_BARRIER_LAYOUT_RESOLVE_DEST, true,
+			                                          r.dst_simultaneous);
 
 			D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS &region = cmd->_resolve_regions[n];
 			region.SrcSubresource                                                = 0;
@@ -890,6 +911,7 @@ void crgpu_command_list_begin_rendering(
 		}
 		cmd->_using_render_pass = false;
 		cmd->_rendering_active  = true;
+		crgpu___bound_pass_begin(&cmd->_bound);
 		return;
 	}
 
@@ -899,6 +921,7 @@ void crgpu_command_list_begin_rendering(
 	    passFlags);
 	cmd->_using_render_pass = true;
 	cmd->_rendering_active  = true;
+	crgpu___bound_pass_begin(&cmd->_bound);
 }
 
 void crgpu_command_list_end_rendering(crgpu_command_list cmd) {
@@ -921,7 +944,7 @@ void crgpu_command_list_end_rendering(crgpu_command_list cmd) {
 			// layout to RESOLVE_SOURCE and back around the resolves.
 			for (UINT n = 0; n < cmd->_resolve_count; ++n)
 				barriers[n] =
-				    crgpu_d3d12_resolve_barrier(cmd->_resolves[n].src, 0, 0, cmd->_resolves[n].src_layout, cmd->_resolves[n].depth, true, D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE, false);
+				    crgpu_d3d12_resolve_barrier(cmd->_resolves[n].src, 0, 0, cmd->_resolves[n].src_layout, cmd->_resolves[n].depth, true, D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE, false, false);
 			crgpu_d3d12___record_texture_barriers(cmd, barriers, cmd->_resolve_count);
 			for (UINT n = 0; n < cmd->_resolve_count; ++n) {
 				const crgpu_command_list_d3d12::resolve &r = cmd->_resolves[n];
@@ -930,12 +953,13 @@ void crgpu_command_list_end_rendering(crgpu_command_list cmd) {
 			}
 			for (UINT n = 0; n < cmd->_resolve_count; ++n)
 				barriers[n] =
-				    crgpu_d3d12_resolve_barrier(cmd->_resolves[n].src, 0, 0, cmd->_resolves[n].src_layout, cmd->_resolves[n].depth, false, D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE, false);
+				    crgpu_d3d12_resolve_barrier(cmd->_resolves[n].src, 0, 0, cmd->_resolves[n].src_layout, cmd->_resolves[n].depth, false, D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE, false, false);
 			crgpu_d3d12___record_texture_barriers(cmd, barriers, cmd->_resolve_count);
 		}
 		for (UINT n = 0; n < cmd->_resolve_count; ++n) {
 			const crgpu_command_list_d3d12::resolve &r = cmd->_resolves[n];
-			barriers[n] = crgpu_d3d12_resolve_barrier(r.dst, r.dst_mip, r.dst_layer, r.dst_layout, r.depth, false, D3D12_BARRIER_LAYOUT_RESOLVE_DEST, true);
+			barriers[n] = crgpu_d3d12_resolve_barrier(r.dst, r.dst_mip, r.dst_layer, r.dst_layout, r.depth, false, D3D12_BARRIER_LAYOUT_RESOLVE_DEST, true,
+			                                          r.dst_simultaneous);
 		}
 		crgpu_d3d12___record_texture_barriers(cmd, barriers, cmd->_resolve_count);
 		cmd->_resolve_count = 0;
@@ -989,6 +1013,9 @@ void crgpu_command_list_clear_color_attachment(
 
 	float clearColor[4] = {r, g, b, a};
 	cmdList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
+	// A clear outside a pass is an event (crgpu_command_list_dispatch());
+	// inside one no compute pipeline is ever bound.
+	crgpu___bound_compute_break(&cmd->_bound);
 	// rtvHeap released here — safe: ClearRenderTargetView records the CPU
 	// descriptor's contents by value, same as BeginRenderPass above.
 }
@@ -1038,6 +1065,7 @@ void crgpu_command_list_clear_depth_attachment(
 
 	cmdList->ClearDepthStencilView(
 	    dsvHandle, (D3D12_CLEAR_FLAGS)flags, depth, (UINT8)stencil, 0, nullptr);
+	crgpu___bound_compute_break(&cmd->_bound);
 }
 
 } // extern "C"

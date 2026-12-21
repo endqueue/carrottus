@@ -2808,7 +2808,7 @@ and take the indirect dispatch's checks, written once beside
 a range past the buffer (378), on every backend ("Found in the code" 4).
 A signature change on four calls, so a Carrottus draft first (seven
 critique passes); **not yet written**.
-Approved 2026-11-20 with the user after a second seven-pass critique: `carrottus/crgpu_draw_dispatch_checks_draft.h` version 3, 2e885fec; not built.
+Approved 2026-11-20 with the user after a second seven-pass critique: `carrottus/crgpu_draw_dispatch_checks_draft.h` version 3, 2e885fec; built with S56 (below).
 
 **Card S56 decided 2026-11-20 with the user (a):** every backend tracks
 what is bound and refuses a dispatch (and a draw) with nothing valid
@@ -2819,7 +2819,45 @@ by kind ("Found in the code" 1 to 3, Q4's check); the direct dispatches'
 counts checked on the CPU against 65,535 (Q3's). Three backends behaving
 three ways breaks Carrottus's rule. A Carrottus draft first (seven
 critique passes); **not yet written**.
-Approved 2026-11-20 with the user after a second seven-pass critique: `carrottus/crgpu_draw_dispatch_checks_draft.h` version 3, 2e885fec; not built.
+Approved 2026-11-20 with the user after a second seven-pass critique: `carrottus/crgpu_draw_dispatch_checks_draft.h` version 3, 2e885fec.
+- **S55 and S56 built on the Fedora desktop 2026-12-19** (the owed builds
+  chain's step 11, `../prompts/owed_builds_11_s55_s56_record.md`); the
+  draft is `drafts/built/crgpu_draw_dispatch_checks_draft.h`. Codes by
+  card S126 (c): 380 to 385 the draft's first six,
+  `CR_RESULT_GPU_INDIRECT_DRAW_COUNT` 394; 376 built. Vulkan built and run
+  on RADV and llvmpipe: `crgpu_objects_test`'s objects_draw_refusals,
+  _draw_events, _dispatch_refusals, _dispatch_events,
+  _dispatch_indirect_pipeline, _mesh_refusals, _draw_indirect_refusals,
+  _zero_counts and _clear_record (140 cases on a featureless device, 85 on
+  one with mesh shading, multi-draw indirect and ray queries), each seen
+  failing first against today's bodies (several by crashing RADV, a draw on
+  a COPY list or a dispatch with nothing bound), passing under validation
+  and synchronization validation. `cr_noalloc_tests`: a draw of each kind
+  in the offscreen frame, 0 of ours. Every caller reads the results
+  (Rend, the samples) and every suite passes.
+- **objects_record_measure** (`tests/crgpu_record_measure.c`, Release, no
+  layer, RADV RX 7800 XT, two runs of three rounds): draw_instanced inside
+  one pass, 1,000,000 calls, before 24.95 / 24.88 ns a call (spread 24.84
+  to 25.09), after 26.00 / 25.92 (25.68 to 26.01); dispatch after one
+  bind, 100,000 calls, before 22.45 / 22.10 (21.97 to 22.47), after 23.61
+  / 23.47 (23.34 to 23.70). About 1 ns a call more, outside the spread:
+  the shared check is an out-of-line call (`crgpushared.c`) plus the
+  record's load and branches. The M5 Pro's figures owed with the Mac's
+  pass.
+- **Not verified yet:** D3D12 (written, not compiled; the draw
+  signature's failure now a code; a Windows pass at your call) and Metal
+  (written, not compiled; the record kept at every encoder's end, the
+  draws' encoder and pipeline checks now asserts; the Mac's pass, where
+  objects_draw_events' compute bind inside a pass is the case that fails
+  first, and objects_zero_counts runs under Metal's validation).
+- **Left, card S61 (decided):** on Metal a clear inside a pass ends the
+  pass (it begins and ends one of its own), so a draw after it is refused
+  there with `CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING` where Vulkan and
+  D3D12 accept it. S61's fix removes the difference.
+- **Carded:** "Found in the code" 5 and 6, S127 and S128 (asserts on the
+  caller's input: the depth bounds, a layered pass). 3 and 8 were met by
+  card S97 (set_index_buffer() takes a format and checks the offset), 7 is
+  S61.
 
 **Card S57 decided 2026-11-20 with the user (a):** Vulkan's barrier stage
 masks are taken from the list's queue family, graphics stages only on a
@@ -3408,21 +3446,144 @@ Drafted 2026-12-01 beside `crgpu.h` 0.7.0; `crgpu.h` has changed since
 (A84's binds 12-04, the Windows fixes 12-10), so each build merges its
 draft onto the header as it stands, not as the draft quotes it. Each
 approved draft moves to `drafts/built/` once built.
-- **S89, approved 2026-12-16** (Q1 to Q4 each a): `crgpu_depth_only_pipeline_draft.h`,
-  SHA-256 `8e93af00e3d6a39e77950bc9c3357e7368b5b3e530be452e62e15071b1789dd3`. Owed: its build (a NULL fragment module with no colour
-  attachment and no alpha to coverage; the chained write mask on all three
-  backends; the new code), tests seen failing first, the crgpusamples'
-  empty fragment shaders removed.
-- **S90, approved 2026-12-16** (every question as recommended): `crgpu_immutable_samplers_draft.h`,
-  SHA-256 `11ebc07d94631c471e8ee36ffa404409ceec169129177dde6b2325b9423f8a2d`. Owed: its build on all three backends (D3D12's static-sampler limit, Vulkan's sampler lifetime behind a layout and Metal's border colour on iOS confirmed there), HelloTexture given its border colour in the same change.
-- **S91, approved 2026-12-16** (every question as recommended): `crgpu_draw_indirect_count_draft.h`,
-  SHA-256 `699c66eb46b46739befdd7a72629fece07fca2b880a050a700736591af3b12a7`. Owed: its build with or after S55/S56's approved draft (`crgpu_draw_dispatch_checks_draft.h` version 3, not built), Vulkan's VUIDs and D3D12's and Metal's details confirmed there.
-- **S92, approved 2026-12-16** (every question as recommended): `crgpu_memory_budget_draft.h`,
-  SHA-256 `176840d4de82462c5eaa18c5418aa5f7f0c9e28fa635fa0a5de66552cbc26181`. Owed: its build on all three backends with a two-thread test (Q6) run under -tsan; crgpusamples' Residency sample (M3/M4 in `crgpusamples/SAMPLES_TODO.md`) on it.
-- **S93, approved 2026-12-16** (every question as recommended): `crgpu_task_shaders_draft.h`,
-  SHA-256 `cf3f6b4f7adf3197390fe1af6baa183309c29602d95be55fa833faa670ce7432`. Owed: its build on all three backends (whether the shader tools make a `TaskEXT` entry point a Metal object function confirmed there; Metal reports no bit until then); then crgpusamples' MeshletCull and DynamicLOD.
-- **S94, approved 2026-12-16** (every question as recommended): `crgpu_queue_sharing_draft.h`,
-  SHA-256 `3fe9f3497d415c907b35c6a3b42bfddddd81d208aea35cd229cbf5171f5f99f3`. Owed: its build on all three backends (D3D12's cross-queue state rules, Metal's tracking across queues and RADV's compression on CONCURRENT images confirmed there); crgpusamples' Part 6b case given the struct.
+- **S89, approved 2026-12-16** (Q1 to Q4 each a): `drafts/built/crgpu_depth_only_pipeline_draft.h`,
+  SHA-256 `8e93af00e3d6a39e77950bc9c3357e7368b5b3e530be452e62e15071b1789dd3`.
+  **Built on the Fedora desktop 2026-12-19** (`../prompts/owed_builds_12_s89_record.md`):
+  a NULL `fragment_module` with no colour attachment and no alpha to
+  coverage (306 otherwise); `CRGPU_COLOR_WRITE_MASK` and the chained
+  `crgpu_graphics_pipeline_color_write_desc` (struct type 1043), its bits
+  refused by `CR_RESULT_GPU_INVALID_COLOR_WRITE_MASK` (395), differing
+  masks needing independent blend; the checks once in `crgpushared.c`.
+  Vulkan built and run (RADV, llvmpipe; `crgpu_objects_test`'s
+  `test_depth_only()`, tests 1 to 8, each seen failing first);
+  crgpusamples' Multithreading has no fragment stage in its shadow pass.
+  **Not verified yet:** D3D12 (PS empty, `RenderTargetWriteMask`,
+  `IndependentBlendEnable` over the masks; whether the debug layer is
+  silent for a depth-only PSO and for a mask of 0; a Windows pass at the
+  user's call) and Metal (`fragmentFunction` nil on both descriptors, the
+  layout check and fragment set mask skipping the absent stage, each
+  attachment's `writeMask` with its bits reversed; whether
+  `MTLMeshRenderPipelineDescriptor` takes a nil fragment function; the
+  Mac's port pass): each written, not compiled, with the same test and
+  `objects_two_targets_frag`'s .metallib.
+- **S90, approved 2026-12-16** (every question as recommended): `drafts/built/crgpu_immutable_samplers_draft.h`,
+  SHA-256 `11ebc07d94631c471e8ee36ffa404409ceec169129177dde6b2325b9423f8a2d`.
+  **Built on the Fedora desktop 2026-12-19** (`../prompts/owed_builds_13_s90_record.md`):
+  `CRGPU_BORDER_COLOR` (1 to 3) and `crgpu_sampler_desc::border_color`,
+  required where an address mode is CLAMP_TO_BORDER (396,
+  `CR_RESULT_GPU_INVALID_BORDER_COLOR`; a named behaviour break, the desc 72
+  to 80 bytes); `crgpu_descriptor_set_layout_immutable_samplers_desc` (struct
+  type 1044) chained on the layout desc, its frozen
+  `crgpu_immutable_sampler_binding` entries (397,
+  `CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING`); a SAMPLER write to a
+  listed binding refuses the update, a combined one writes its image only;
+  the checks once in `crgpushared.c`. Vulkan built and run (RADV, llvmpipe;
+  `crgpu_objects_test`'s `test_immutable_samplers()`, each test seen failing
+  first; `cr_noalloc_tests`' dispatch frame binds a set with an immutable
+  sampler): its samplers live with the layout and are destroyed after it,
+  which the layer is silent through. crgpusamples' HelloTexture takes the
+  original's static sampler as an immutable one, its picture unchanged.
+  **Not verified yet:** D3D12 (static samplers in the root signature,
+  RegisterSpace the set index, ShaderVisibility from the stage flags, the
+  binding out of the sampler table, version 1 root signatures; the
+  static-sampler limit per root signature, its failure the serializer's; the
+  heap sampler's BorderColor; a Windows pass at the user's call) and Metal
+  (the layout's sampler states encoded into each set at creation, the
+  combined binding's at `CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE`,
+  `borderColor` on iOS; a comparison sampler in an argument buffer; the
+  Mac's port pass): each written, not compiled, with the same tests and four
+  new compute shaders (`objects_border_comp`, `_border_compare_comp`,
+  `_immutable_comp`, `_immutable_set1_comp`), their DXIL and Slang Metal
+  routes checked by hand here. Owed beside, outside this repository: a
+  sampler border colour of its own in the layer above's sampler desc, which
+  passes the address modes through (a draft; the record's "For the user");
+  Fullscreen's post pass (`../crgpusamples/SAMPLES_TODO.md`).
+- **S91, approved 2026-12-16** (every question as recommended): `drafts/built/crgpu_draw_indirect_count_draft.h`,
+  SHA-256 `699c66eb46b46739befdd7a72629fece07fca2b880a050a700736591af3b12a7`.
+  **Built on the Fedora desktop 2026-12-19** (`../prompts/owed_builds_14_s91_record.md`):
+  `CRGPU_FEATURE_DRAW_INDIRECT_COUNT` (bit 20), `CRGPU_EXT_DRAW_INDIRECT_COUNT`
+  (1 on Vulkan and D3D12, 0 on Metal), `crgpu_command_list_draw_indirect_count()`
+  and `_draw_indexed_indirect_count()`, `CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED`
+  (398); the checks once in `crgpushared.c`. Vulkan built and run (RADV,
+  llvmpipe; `crgpu_device_test`'s `test_draw_indirect_count_bit()` and
+  `crgpu_objects_test`'s `dc_*` cases, each seen failing first; one count
+  draw a frame in `cr_noalloc_tests`, 0 allocations); its VUIDs confirmed
+  against `validusage.json` (the record). **Not verified yet:** D3D12 (the
+  bit on every adapter; ExecuteIndirect with the plain draws' signature and
+  the count buffer; whether the debug layer is silent for a count draw in
+  a bundle; a Windows pass at the user's call), written, not compiled, with
+  the same tests. Metal: nothing (the EXT is 0); its indirect command
+  buffers are Q1 b's later card, if a caller asks.
+- **S92, approved 2026-12-16** (every question as recommended): `drafts/built/crgpu_memory_budget_draft.h`,
+  SHA-256 `176840d4de82462c5eaa18c5418aa5f7f0c9e28fa635fa0a5de66552cbc26181`.
+  **Built on the Fedora desktop 2026-12-20** (`../prompts/owed_builds_15_s92_record.md`):
+  `CRGPU_FEATURE_MEMORY_BUDGET` (bit 21), `CRGPU_MEMORY_BUDGET`
+  (`CR_STRUCT_TYPE_GPU_MEMORY_BUDGET` 1045), `crgpu_device_get_memory_budget()`
+  with its `Thread:` exception; the checks once in `crgpushared.c`. Vulkan
+  built and run (RADV, llvmpipe; `crgpu_device_test`'s `test_memory_budget()`
+  and Q6's two threads, clean under `-tsan`, each seen failing first; one
+  reading a frame in `cr_noalloc_tests`, 0 allocations). RADV's heapUsage
+  follows an allocation at once (a 64 MiB buffer seen at the first
+  reading). llvmpipe reports one DEVICE_LOCAL heap and the whole system's
+  used memory as its heapUsage, so test 3's non-local check and test 4
+  skip a software adapter. **Not verified yet:** D3D12 (the bit on every
+  adapter; `QueryVideoMemoryInfo` local then non-local on node 0; whether
+  non-local is 0 on a UMA adapter, as Microsoft describes; whether
+  CurrentUsage follows an allocation at once; a Windows pass at the user's
+  call) and Metal (`recommendedMaxWorkingSetSize`, `currentAllocatedSize`
+  following an allocation; the Mac's port pass): each written, not
+  compiled, with the same tests. Owed beside: crgpusamples' Residency
+  sample and Heaps' figure (M4 in `../crgpusamples/SAMPLES_TODO.md`), a
+  session of their own.
+- **S93, approved 2026-12-16** (every question as recommended): `drafts/built/crgpu_task_shaders_draft.h`,
+  SHA-256 `cf3f6b4f7adf3197390fe1af6baa183309c29602d95be55fa833faa670ce7432`.
+  **Built on the Fedora desktop 2026-12-20** (`../prompts/owed_builds_16_s93_record.md`):
+  `CRGPU_FEATURE_TASK_SHADING` (bit 22), `CRGPU_TASK_SHADING_LIMITS`
+  (`CR_STRUCT_TYPE_GPU_TASK_SHADING_LIMITS` 1046), `crgpu_shader_module_task_desc`
+  (1047), the task stage's refusals in module and pipeline creation and the
+  device desc's, the checks once in `crgpushared.c`. Vulkan built and run
+  (RADV, llvmpipe: both report taskShader, a 16384-byte payload, 1024
+  invocations, 2^22 mesh workgroups a task workgroup; `crgpu_device_test`'s
+  `test_task_shading()` and `crgpu_objects_test`'s `test_task_shaders()`,
+  culling, none and a 2 x 2 grid, the largest payload, each seen failing
+  first; the layer's `VUID-VkPipelineShaderStageCreateInfo-stage-02092`
+  seen with taskShader withheld). The shader tools make a `TaskEXT` entry
+  point an `[[object]]` function on both Metal routes (Slang's own and
+  crgpu_msl's SPIRV-Cross), so Metal reports the bit with mesh shading.
+  **Not verified yet:** D3D12 (the bit with mesh shader tier 1, Shader
+  Model 6.5's limits, the AS subobject as before, the tests' `as_6_5`
+  DXIL; a Windows pass at the user's call) and Metal (objectFunction,
+  payloadMemoryLength from the module's desc, maxTotalThreadgroupsPerMeshGrid
+  1024, threadsPerObjectThreadgroup from the task module, the object
+  stage's sets and push constants by its own reflection mask; the object
+  function's limit of 1024 threads and whether an object grid has a limit
+  of its own; every test shader's two Metal sources compiled by `xcrun
+  metal`; the Mac's port pass): each written, not compiled, with the same
+  tests. `crgpu_command_list_dispatch_mesh_indirect()`'s sentence waits on
+  `crgpu_dispatch_indirect_draft.h`'s build. Owed beside: crgpusamples'
+  MeshletCull and DynamicLOD (`../crgpusamples/SAMPLES_TODO.md`), a
+  session of their own.
+- **S94, approved 2026-12-16** (every question as recommended): `drafts/built/crgpu_queue_sharing_draft.h`,
+  SHA-256 `3fe9f3497d415c907b35c6a3b42bfddddd81d208aea35cd229cbf5171f5f99f3`.
+  **Built on the Fedora desktop 2026-12-20** (`../prompts/owed_builds_17_s94_record.md`):
+  `crgpu_resource_queue_kinds_desc` chained on the buffer and image descs
+  (`CR_STRUCT_TYPE_GPU_RESOURCE_QUEUE_KINDS_DESC` 1048,
+  `CR_RESULT_GPU_INVALID_QUEUE_KINDS` 399), its checks once in
+  `crgpushared.c` after the out-parameter's; crgpusamples' nBodyGravity
+  (Part 6b) gives its particle buffers the struct. Vulkan built and run:
+  CONCURRENT over RADV's DIRECT and COMPUTE families, llvmpipe's one family
+  EXCLUSIVE; no query or layer message tells the two modes apart, and the
+  memory requirements are equal either way on RADV (no compression cost
+  seen). D3D12 confirmed from Microsoft's Enhanced Barriers specification:
+  no promotion or decay to track; a simultaneous-access texture is
+  immutably COMMON, so its barriers keep COMMON both sides. **Not verified
+  yet:** D3D12 (`ALLOW_SIMULTANEOUS_ACCESS` on a shared image, committed
+  and placed; its texture and resolve-destination barriers COMMON on both
+  sides with no discard; the debug layer's silence on the three uses; a
+  Windows pass at the user's call) and Metal (the checks; whether Metal's
+  hazard tracking orders a tracked resource across two queues without the
+  event is never relied on; the Mac's port pass): each written, not
+  compiled, with `crgpu_objects_test`'s `test_queue_kinds()`.
 - **S95, approved 2026-12-16** (every question as recommended): `drafts/built/crgpu_swap_chain_frames_draft.h`,
   SHA-256 `576079762b6d798a269cd1fb00c48c95ad6dcf557814a6c8206803425468dc98`.
   **Built on the Fedora desktop 2026-12-18** (`../prompts/owed_builds_10_s95_record.md`):
@@ -3442,5 +3603,23 @@ approved draft moves to `drafts/built/` once built.
   event by `waitUntilSignaledValue:timeoutMS:`; the Mac's port pass): each
   written, not compiled, with `crgpu_objects_test`'s overlap and
   `cr_noalloc_tests`' present loop at 1, 2 and 3 frames in flight.
-- **S96, approved 2026-12-16** (every question as recommended): `crgpu_uniform_range_draft.h`,
-  SHA-256 `2eea7ee0aa078367a8a6e9ff0741765ae077d736534f7fa6987d36fa08f10776`. Owed: its build (eight arrays made const, A84's vertex binds already so), the over-limit refusals "Not verified yet" on RADV, whose limits are 4 GiB.
+- **S96, approved 2026-12-16** (every question as recommended): `drafts/built/crgpu_uniform_range_draft.h`,
+  SHA-256 `2eea7ee0aa078367a8a6e9ff0741765ae077d736534f7fa6987d36fa08f10776`.
+  **Built on the Fedora desktop 2026-12-20** (`../prompts/owed_builds_18_s96_record.md`):
+  `CRGPU_ADAPTER_PROPERTIES::max_uniform_buffer_range` and
+  `max_storage_buffer_range` (296 to 312 bytes, a break);
+  `crgpu_device_update_descriptor_sets()` refuses a uniform, dynamic
+  uniform or storage write whose window isn't inside its buffer, whose
+  effective range passes its type's limit, or (uniform) whose end rounded
+  up to `uniform_buffer_offset_alignment` passes the buffer, the checks
+  once in `crgpushared.c` (`crgpu___internal_check_buffer_writes()`); five
+  input arrays `const` (the draft's nine less A84's vertex binds and the
+  three semaphore fields card S11 f replaced). Vulkan built and run (RADV,
+  llvmpipe; `crgpu_device_test`'s and `crgpu_objects_test`'s
+  `test_buffer_ranges()`, `test_const_arrays()`). **Not verified yet:** the
+  over-limit refusals on RADV (its limits are 4 GiB - 1, past what the test
+  makes; run on llvmpipe, 64 KiB and 128 MiB); D3D12 (65536 and 2^27 x 4,
+  whether the debug layer holds raw views to 2^27 elements, a CBV's size
+  never past 65536 nor the buffer; a Windows pass at the user's call) and
+  Metal (both `maxBufferLength`; the Mac's port pass): each written, not
+  compiled, with the same tests and `objects_range_comp`.

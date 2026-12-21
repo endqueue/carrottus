@@ -9,8 +9,14 @@
  * block-format bits (card S48) against what the graphics API says, each
  * asked for at device creation; and every format's capabilities (card S51),
  * printed, with their refusals and the rules every API keeps, and on Metal
- * each against Apple's feature set tables as transcribed here. Everything goes through a checking allocator, which must
- * end with nothing left.
+ * each against Apple's feature set tables as transcribed here; and the memory
+ * budget (card S92): its bit against what the graphics API lists, its
+ * refusals, its values, a 64 MiB buffer seen in them, and a second thread
+ * reading it while the first makes and destroys objects on the device; and
+ * task shading (card S93): its bit beside mesh shading, its limits, and a
+ * device asking for it without mesh shading refused.
+ * Everything goes through a checking allocator, which must end with nothing
+ * left.
  *
  * Needs a GPU but no window, nobody watching and nothing drawn, so it is a
  * ctest; with no adapter it exits 77, which ctest reports as skipped.
@@ -28,8 +34,16 @@
 #include <crgpu_vulkan_natives.h>
 #endif
 
+#include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 static int failures = 0;
 
@@ -218,6 +232,33 @@ static void test_image_limits(uint32_t index, crgpu_adapter adapter) {
 #endif
 }
 
+/* The largest uniform and storage buffer ranges (card S96) on one adapter:
+ * each non-zero, the uniform one at least 16384, and each the graphics
+ * API's own: Vulkan's maxUniformBufferRange and maxStorageBufferRange,
+ * D3D12's 65536 and 2^27 four-byte elements, Metal's maxBufferLength. */
+static void test_buffer_ranges(uint32_t index, crgpu_adapter adapter) {
+	const CRGPU_ADAPTER_PROPERTIES properties = properties_of(adapter);
+	printf("crgpu_device_test: adapter %u (%s): uniform range %llu, storage range %llu\n", index, properties.description,
+	    (unsigned long long)properties.max_uniform_buffer_range, (unsigned long long)properties.max_storage_buffer_range);
+	CHECK(properties.max_uniform_buffer_range >= 16384);
+	CHECK(properties.max_storage_buffer_range > 0);
+#if CRGPU_COMPILE_VULKAN_API
+	VkPhysicalDeviceProperties vk_properties;
+	memset(&vk_properties, 0, sizeof(vk_properties));
+	vkGetPhysicalDeviceProperties(crgpu_get_vk_physical_device(adapter), &vk_properties);
+	CHECK(properties.max_uniform_buffer_range == vk_properties.limits.maxUniformBufferRange);
+	CHECK(properties.max_storage_buffer_range == vk_properties.limits.maxStorageBufferRange);
+#elif CRGPU_COMPILE_D3D12_API
+	CHECK(properties.max_uniform_buffer_range == 65536);
+	CHECK(properties.max_storage_buffer_range == (uint64_t)4 << 27);
+#elif CRGPU_COMPILE_METAL_API
+	uint64_t length = 0;
+	CHECK(crgpu_test_metal_max_buffer_length(properties.adapter_id, &length));
+	CHECK(properties.max_uniform_buffer_range == length);
+	CHECK(properties.max_storage_buffer_range == length);
+#endif
+}
+
 /* The block-format bits (card S48) on one adapter: each as the graphics API
  * reports it (Metal: BC exactly when supportsBCTextureCompression, ASTC LDR
  * exactly when the GPU is in MTLGPUFamilyApple2; D3D12: BC on every
@@ -311,6 +352,448 @@ static void test_dual_source_bit(
 	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
 	CHECK((crgpu_device_get_features(device) & CRGPU_FEATURE_DUAL_SOURCE_BLEND) == 0);
 	crgpu_device_destroy(device);
+}
+
+/* The draw count bit (card S91) on one adapter, as the graphics API reports
+ * it (D3D12: every adapter; Vulkan: exactly when drawIndirectCount is true,
+ * printed; Metal: never, CRGPU_EXT_DRAW_INDIRECT_COUNT being 0). A device
+ * created with it reports it, and one created without it refuses both count
+ * draws with CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED. */
+static void test_draw_indirect_count_bit(
+    uint32_t index,
+    crgpu_adapter adapter) {
+	const CRGPU_ADAPTER_PROPERTIES properties = properties_of(adapter);
+	const bool counted                        = (properties.supported_features & CRGPU_FEATURE_DRAW_INDIRECT_COUNT) != 0;
+	printf("crgpu_device_test: adapter %u (%s): draw indirect count %s\n", index, properties.description, counted ? "yes" : "no");
+#if CRGPU_COMPILE_D3D12_API
+	CHECK(counted);
+#elif CRGPU_COMPILE_METAL_API
+	CHECK(!counted);
+#elif CRGPU_COMPILE_VULKAN_API
+	VkPhysicalDeviceVulkan12Features vk12;
+	memset(&vk12, 0, sizeof(vk12));
+	vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+	VkPhysicalDeviceFeatures2 features2;
+	memset(&features2, 0, sizeof(features2));
+	features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+	features2.pNext = &vk12;
+	vkGetPhysicalDeviceFeatures2(crgpu_get_vk_physical_device(adapter), &features2);
+	printf("crgpu_device_test: adapter %u: drawIndirectCount %u\n", index, (unsigned)vk12.drawIndirectCount);
+	CHECK(counted == (vk12.drawIndirectCount == VK_TRUE));
+#endif
+	crgpu_device_desc desc = device_desc();
+	crgpu_device device    = (crgpu_device)(uintptr_t)1;
+	desc.required_features = CRGPU_FEATURE_DRAW_INDIRECT_COUNT;
+	if (counted) {
+		CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+		CHECK(crgpu_device_get_features(device) == CRGPU_FEATURE_DRAW_INDIRECT_COUNT);
+		crgpu_device_destroy(device);
+	} else {
+		CHECK(crgpu_device_create(adapter, &desc, &device) == CR_RESULT_GPU_FEATURE_NOT_SUPPORTED);
+		CHECK(device == NULL);
+	}
+	desc   = device_desc();
+	device = NULL;
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+	if (!device)
+		return;
+	CHECK((crgpu_device_get_features(device) & CRGPU_FEATURE_DRAW_INDIRECT_COUNT) == 0);
+#if CRGPU_EXT_DRAW_INDIRECT_COUNT
+	// The refusal comes after the handles and the list's type, before the
+	// pass: a DIRECT list with no pass open, nothing bound.
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type          = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type               = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator allocator = NULL;
+	crgpu_command_list cmd            = NULL;
+	crgpu_buffer buffer               = NULL;
+	crgpu_buffer_desc buffer_desc;
+	memset(&buffer_desc, 0, sizeof(buffer_desc));
+	buffer_desc.base.type   = CR_STRUCT_TYPE_GPU_BUFFER_DESC;
+	buffer_desc.usage       = CRGPU_BUFFER_USAGE_INDIRECT;
+	buffer_desc.memory_kind = CRGPU_MEMORY_KIND_UPLOAD;
+	buffer_desc.size        = 64;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &cmd) == CR_SUCCESS);
+	CHECK(crgpu_buffer_create(device, &buffer_desc, &buffer) == CR_SUCCESS);
+	if (cmd && buffer) {
+		crgpu_command_list_begin(cmd);
+		CHECK(crgpu_command_list_draw_indirect_count(cmd, buffer, 0, buffer, 60, 1, sizeof(crgpu_draw_indirect_args)) ==
+		      CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED);
+		CHECK(crgpu_command_list_draw_indexed_indirect_count(cmd, buffer, 0, buffer, 60, 1, sizeof(crgpu_draw_indexed_indirect_args)) ==
+		      CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED);
+		crgpu_command_list_end(cmd);
+	}
+	crgpu_buffer_destroy(buffer);
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+#endif
+	crgpu_device_destroy(device);
+}
+
+/* ---- The memory budget (card S92) ------------------------------------------ */
+
+#define BUDGET_MIB (UINT64_C(1) << 20)
+/* The buffer test 4 makes, and how many readings a frame apart a driver
+ * that updates its usage later is given. */
+#define BUDGET_BUFFER_SIZE (64u * BUDGET_MIB)
+#define BUDGET_READINGS 10u
+/* The two-thread test (Q6): readings on the second thread, rounds of
+ * creation and destruction on the first. */
+#define BUDGET_THREAD_READINGS 2000u
+#define BUDGET_THREAD_ROUNDS 200u
+
+static CRGPU_MEMORY_BUDGET budget_out(void) {
+	CRGPU_MEMORY_BUDGET budget;
+	memset(&budget, 0, sizeof(budget));
+	budget.base.type = CR_STRUCT_TYPE_GPU_MEMORY_BUDGET;
+	return budget;
+}
+
+/* What the process uses where a buffer of CRGPU_MEMORY_KIND_DEVICE goes:
+ * local, and on unified memory non-local too (the split is the API's). */
+static uint64_t budget_used(const CRGPU_MEMORY_BUDGET *budget, bool unified) {
+	return budget->local_usage + (unified ? budget->non_local_usage : 0);
+}
+
+/* One reading a frame later: an empty list submitted and waited for. */
+static void budget_next_frame(crgpu_device device) {
+	crgpu_command_queue queue = NULL;
+	CHECK(crgpu_command_queue_get(device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &queue) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type          = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type               = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	crgpu_command_allocator allocator = NULL;
+	crgpu_command_list cmd            = NULL;
+	CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+	if (allocator)
+		CHECK(crgpu_command_list_create(allocator, &cmd) == CR_SUCCESS);
+	if (queue && cmd) {
+		crgpu_command_list_begin(cmd);
+		crgpu_command_list_end(cmd);
+		CHECK(crgpu_command_queue_submit_lists(queue, &cmd, 1) == CR_SUCCESS);
+		crgpu_command_queue_wait_idle(queue);
+	}
+	crgpu_command_list_destroy(cmd);
+	crgpu_command_allocator_destroy(allocator);
+}
+
+/* Test 1: each refusal, every earlier argument valid, leaves a pre-filled
+ * output byte for byte unchanged. */
+static void budget_refusals(crgpu_device without) {
+	CRGPU_MEMORY_BUDGET budget;
+	memset(&budget, 0xA5, sizeof(budget));
+	budget.base.type = CR_STRUCT_TYPE_GPU_MEMORY_BUDGET;
+	budget.base.next = NULL;
+	CRGPU_MEMORY_BUDGET before = budget;
+	CHECK(crgpu_device_get_memory_budget(NULL, &budget) == CR_RESULT_GPU_INVALID_DEVICE);
+	CHECK(memcmp(&budget, &before, sizeof(budget)) == 0);
+	CHECK(crgpu_device_get_memory_budget(without, NULL) == CR_RESULT_NULL_OUTPUT_PARAMETER);
+	budget.base.type = CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES;
+	before           = budget;
+	CHECK(crgpu_device_get_memory_budget(without, &budget) == CR_RESULT_STRUCT_WRONG_TYPE);
+	CHECK(memcmp(&budget, &before, sizeof(budget)) == 0);
+	CRGPU_RAY_QUERY_LIMITS limits;
+	memset(&limits, 0, sizeof(limits));
+	limits.base.type = CR_STRUCT_TYPE_GPU_RAY_QUERY_LIMITS;
+	budget.base.type = CR_STRUCT_TYPE_GPU_MEMORY_BUDGET;
+	budget.base.next = &limits.base;
+	before           = budget;
+	CHECK(crgpu_device_get_memory_budget(without, &budget) == CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN);
+	CHECK(memcmp(&budget, &before, sizeof(budget)) == 0);
+	budget.base.next = NULL;
+	before           = budget;
+	CHECK(crgpu_device_get_memory_budget(without, &budget) == CR_RESULT_GPU_FEATURE_NOT_SUPPORTED);
+	CHECK(memcmp(&budget, &before, sizeof(budget)) == 0);
+}
+
+/* Tests 3 and 4 on a device created with the feature. */
+static void budget_values(uint32_t index, crgpu_device device, const CRGPU_ADAPTER_PROPERTIES *properties) {
+	const bool unified          = properties->unified_memory;
+	// A software adapter (a rasterizer on the CPU: Mesa's llvmpipe) has no GPU
+	// memory of its own, and llvmpipe's heapUsage is the whole system's,
+	// not the process's (vulkaninfo, a small process, reads gigabytes):
+	// the non-local check and test 4 are for a GPU.
+	const bool gpu              = properties->adapter_type != CRGPU_ADAPTER_TYPE_SOFTWARE;
+	CRGPU_MEMORY_BUDGET first   = budget_out();
+	CHECK(crgpu_device_get_memory_budget(device, &first) == CR_SUCCESS);
+	printf("crgpu_device_test: adapter %u: memory budget local %llu MiB (using %llu MiB), non-local %llu MiB (using %llu MiB)\n", index,
+	       (unsigned long long)(first.local_budget / BUDGET_MIB), (unsigned long long)(first.local_usage / BUDGET_MIB),
+	       (unsigned long long)(first.non_local_budget / BUDGET_MIB), (unsigned long long)(first.non_local_usage / BUDGET_MIB));
+	CHECK(first.base.type == CR_STRUCT_TYPE_GPU_MEMORY_BUDGET);
+	CHECK(first.base.next == NULL);
+	CHECK(first.local_budget > 0);
+	CHECK(first.local_usage > 0);
+#if CRGPU_COMPILE_VULKAN_API || CRGPU_COMPILE_D3D12_API
+	if (!unified && gpu)
+		CHECK(first.non_local_budget > 0);
+#endif
+#if CRGPU_COMPILE_METAL_API
+	CHECK(first.non_local_budget == 0);
+	CHECK(first.non_local_usage == 0);
+#endif
+	if (!gpu) {
+		printf("crgpu_device_test: adapter %u: a software adapter: the 64 MiB buffer's reading not checked\n", index);
+		return;
+	}
+
+	crgpu_buffer_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type     = CR_STRUCT_TYPE_GPU_BUFFER_DESC;
+	desc.usage         = CRGPU_BUFFER_USAGE_STORAGE;
+	desc.memory_kind   = CRGPU_MEMORY_KIND_DEVICE;
+	desc.size          = BUDGET_BUFFER_SIZE;
+	desc.debug_name    = "crgpu_device_test budget";
+	crgpu_buffer buffer = NULL;
+	CHECK(crgpu_buffer_create(device, &desc, &buffer) == CR_SUCCESS);
+	if (!buffer)
+		return;
+	CRGPU_MEMORY_BUDGET with = budget_out();
+	uint32_t readings        = 0;
+	for (; readings < BUDGET_READINGS; ++readings) {
+		with = budget_out();
+		CHECK(crgpu_device_get_memory_budget(device, &with) == CR_SUCCESS);
+		if (budget_used(&with, unified) >= budget_used(&first, unified) + BUDGET_BUFFER_SIZE)
+			break;
+		budget_next_frame(device);
+	}
+	printf("crgpu_device_test: adapter %u: with a 64 MiB buffer, using %llu MiB where it goes (%llu before), reading %u\n", index,
+	       (unsigned long long)(budget_used(&with, unified) / BUDGET_MIB), (unsigned long long)(budget_used(&first, unified) / BUDGET_MIB),
+	       readings + 1);
+	CHECK(budget_used(&with, unified) >= budget_used(&first, unified) + BUDGET_BUFFER_SIZE);
+	crgpu_buffer_destroy(buffer);
+	CRGPU_MEMORY_BUDGET after = budget_out();
+	for (readings = 0; readings < BUDGET_READINGS; ++readings) {
+		after = budget_out();
+		CHECK(crgpu_device_get_memory_budget(device, &after) == CR_SUCCESS);
+		if (budget_used(&after, unified) < budget_used(&first, unified) + BUDGET_BUFFER_SIZE)
+			break;
+		budget_next_frame(device);
+	}
+	CHECK(budget_used(&after, unified) < budget_used(&first, unified) + BUDGET_BUFFER_SIZE);
+}
+
+/* Q6: the read may overlap any call on the device but its destroy. The
+ * reader's thread counts its readings and its failures; the main thread
+ * makes and destroys buffers, allocators and lists meanwhile. */
+typedef struct budget_reader {
+	crgpu_device device;
+	atomic_uint failed;
+	atomic_uint read;
+} budget_reader;
+
+#if defined(_WIN32)
+static DWORD WINAPI budget_reader_run(LPVOID context) {
+#else
+static void *budget_reader_run(void *context) {
+#endif
+	budget_reader *reader = (budget_reader *)context;
+	for (uint32_t i = 0; i < BUDGET_THREAD_READINGS; ++i) {
+		CRGPU_MEMORY_BUDGET budget = budget_out();
+		if (crgpu_device_get_memory_budget(reader->device, &budget) != CR_SUCCESS || budget.local_budget == 0)
+			atomic_fetch_add_explicit(&reader->failed, 1u, memory_order_relaxed);
+		atomic_fetch_add_explicit(&reader->read, 1u, memory_order_relaxed);
+	}
+	return 0;
+}
+
+static void budget_two_threads(uint32_t index, crgpu_device device) {
+	budget_reader reader;
+	reader.device = device;
+	atomic_init(&reader.failed, 0u);
+	atomic_init(&reader.read, 0u);
+#if defined(_WIN32)
+	HANDLE thread = CreateThread(NULL, 0, budget_reader_run, &reader, 0, NULL);
+	const bool started = thread != NULL;
+#else
+	pthread_t thread;
+	const bool started = pthread_create(&thread, NULL, budget_reader_run, &reader) == 0;
+#endif
+	CHECK(started);
+	uint32_t rounds = 0;
+	for (; rounds < BUDGET_THREAD_ROUNDS; ++rounds) {
+		crgpu_buffer_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type      = CR_STRUCT_TYPE_GPU_BUFFER_DESC;
+		desc.usage          = (rounds % 2) ? CRGPU_BUFFER_USAGE_TRANSFER_SRC : CRGPU_BUFFER_USAGE_STORAGE;
+		desc.memory_kind    = (rounds % 2) ? CRGPU_MEMORY_KIND_UPLOAD : CRGPU_MEMORY_KIND_DEVICE;
+		desc.size           = 1u << 20;
+		crgpu_buffer buffer = NULL;
+		CHECK(crgpu_buffer_create(device, &desc, &buffer) == CR_SUCCESS);
+		crgpu_command_allocator_desc allocator_desc;
+		memset(&allocator_desc, 0, sizeof(allocator_desc));
+		allocator_desc.base.type          = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+		allocator_desc.type               = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+		crgpu_command_allocator allocator = NULL;
+		CHECK(crgpu_command_allocator_create(device, &allocator_desc, &allocator) == CR_SUCCESS);
+		crgpu_command_allocator_destroy(allocator);
+		crgpu_buffer_destroy(buffer);
+		if (started && atomic_load_explicit(&reader.read, memory_order_relaxed) >= BUDGET_THREAD_READINGS)
+			break;
+	}
+#if defined(_WIN32)
+	if (thread) {
+		WaitForSingleObject(thread, INFINITE);
+		CloseHandle(thread);
+	}
+#else
+	if (started)
+		pthread_join(thread, NULL);
+#endif
+	const unsigned failed = atomic_load(&reader.failed);
+	const unsigned read   = atomic_load(&reader.read);
+	printf("crgpu_device_test: adapter %u: %u budget readings on a second thread over %u rounds of creation, %u refused\n", index, read,
+	       rounds, failed);
+	CHECK(failed == 0);
+	CHECK(!started || read == BUDGET_THREAD_READINGS);
+}
+
+/* Card S92, on one adapter: test 2 (the bit against what the graphics API
+ * lists), test 1 (the refusals, on a device created without it), and with
+ * the feature tests 3 and 4 and Q6's two threads. */
+static void test_memory_budget(uint32_t index, crgpu_adapter adapter) {
+	const CRGPU_ADAPTER_PROPERTIES properties = properties_of(adapter);
+	const bool has                            = (properties.supported_features & CRGPU_FEATURE_MEMORY_BUDGET) != 0;
+	printf("crgpu_device_test: adapter %u (%s): memory budget %s\n", index, properties.description, has ? "yes" : "no");
+#if CRGPU_COMPILE_D3D12_API || CRGPU_COMPILE_METAL_API
+	CHECK(has);
+#elif CRGPU_COMPILE_VULKAN_API
+	const VkPhysicalDevice physical = crgpu_get_vk_physical_device(adapter);
+	uint32_t count                  = 0;
+	CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &count, NULL) == VK_SUCCESS);
+	VkExtensionProperties *extensions = (VkExtensionProperties *)calloc(count ? count : 1, sizeof(VkExtensionProperties));
+	bool listed                       = false;
+	if (extensions && vkEnumerateDeviceExtensionProperties(physical, NULL, &count, extensions) == VK_SUCCESS)
+		for (uint32_t i = 0; i < count; ++i)
+			listed = listed || strcmp(extensions[i].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+	free(extensions);
+	printf("crgpu_device_test: adapter %u: %s %s\n", index, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, listed ? "listed" : "not listed");
+	CHECK(has == listed);
+#endif
+	crgpu_device_desc desc = device_desc();
+	crgpu_device device    = NULL;
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+	if (device) {
+		CHECK((crgpu_device_get_features(device) & CRGPU_FEATURE_MEMORY_BUDGET) == 0);
+		budget_refusals(device);
+		crgpu_device_destroy(device);
+	}
+	desc.required_features = CRGPU_FEATURE_MEMORY_BUDGET;
+	device                 = (crgpu_device)(uintptr_t)1;
+	if (!has) {
+		CHECK(crgpu_device_create(adapter, &desc, &device) == CR_RESULT_GPU_FEATURE_NOT_SUPPORTED);
+		CHECK(device == NULL);
+		return;
+	}
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+	if (!device)
+		return;
+	CHECK(crgpu_device_get_features(device) == CRGPU_FEATURE_MEMORY_BUDGET);
+	budget_values(index, device, &properties);
+	budget_two_threads(index, device);
+	crgpu_device_destroy(device);
+}
+
+/* ---- Task shading (card S93) -----------------------------------------------
+ *
+ * Tests 1 to 3 on one adapter: the bit only beside mesh shading, and on
+ * Vulkan exactly where the physical device has taskShader and meshShader;
+ * the limits all 0 without it and at least every API's floor with it; a
+ * device desc asking for it without mesh shading refused; the limits
+ * chained twice refused. */
+static void test_task_shading(uint32_t index, crgpu_adapter adapter) {
+	const CRGPU_ADAPTER_PROPERTIES properties = properties_of(adapter);
+	const bool mesh                           = (properties.supported_features & CRGPU_FEATURE_MESH_SHADING) != 0;
+	const bool task                           = (properties.supported_features & CRGPU_FEATURE_TASK_SHADING) != 0;
+	printf("crgpu_device_test: adapter %u (%s): mesh shading %s, task shading %s\n", index, properties.description, mesh ? "yes" : "no",
+	       task ? "yes" : "no");
+	CHECK(!task || mesh);
+#if CRGPU_COMPILE_D3D12_API || CRGPU_COMPILE_METAL_API
+	CHECK(task == mesh);
+#elif CRGPU_COMPILE_VULKAN_API
+	VkPhysicalDeviceMeshShaderFeaturesEXT mesh_features;
+	memset(&mesh_features, 0, sizeof(mesh_features));
+	mesh_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+	VkPhysicalDeviceFeatures2 features2;
+	memset(&features2, 0, sizeof(features2));
+	features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+	// Chained only where the extension is: the struct is the extension's.
+	if (mesh)
+		features2.pNext = &mesh_features;
+	vkGetPhysicalDeviceFeatures2(crgpu_get_vk_physical_device(adapter), &features2);
+	printf("crgpu_device_test: adapter %u: meshShader %u, taskShader %u\n", index, (unsigned)mesh_features.meshShader,
+	       (unsigned)mesh_features.taskShader);
+	CHECK(task == (mesh_features.meshShader == VK_TRUE && mesh_features.taskShader == VK_TRUE));
+#endif
+
+#if CRGPU_EXT_MESH_SHADING
+	// 1: the limits, 0xA5 first so that every field is seen written.
+	CRGPU_ADAPTER_PROPERTIES chained;
+	memset(&chained, 0, sizeof(chained));
+	chained.base.type = CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES;
+	CRGPU_TASK_SHADING_LIMITS limits, again;
+	memset(&limits, 0xA5, sizeof(limits));
+	limits.base.type = CR_STRUCT_TYPE_GPU_TASK_SHADING_LIMITS;
+	limits.base.next = NULL;
+	chained.base.next = &limits.base;
+	CHECK(crgpu_adapter_get_properties(adapter, &chained) == CR_SUCCESS);
+	CHECK(limits.base.type == CR_STRUCT_TYPE_GPU_TASK_SHADING_LIMITS);
+	CHECK(limits.base.next == NULL);
+	printf("crgpu_device_test: adapter %u: task payload %u bytes, %u invocations a workgroup, %u mesh workgroups a task workgroup\n", index,
+	       (unsigned)limits.max_task_payload_size, (unsigned)limits.max_task_workgroup_invocations,
+	       (unsigned)limits.max_mesh_workgroups_per_task_workgroup);
+	if (task) {
+		CHECK(limits.max_task_payload_size >= 16384);
+		CHECK(limits.max_task_workgroup_invocations >= 128);
+		CHECK(limits.max_mesh_workgroups_per_task_workgroup >= 1024);
+	} else {
+		CHECK(limits.max_task_payload_size == 0);
+		CHECK(limits.max_task_workgroup_invocations == 0);
+		CHECK(limits.max_mesh_workgroups_per_task_workgroup == 0);
+	}
+
+	// 3: chained twice, refused, and nothing written.
+	memset(&limits, 0xA5, sizeof(limits));
+	memset(&again, 0xA5, sizeof(again));
+	limits.base.type = CR_STRUCT_TYPE_GPU_TASK_SHADING_LIMITS;
+	limits.base.next = &again.base;
+	again.base.type  = CR_STRUCT_TYPE_GPU_TASK_SHADING_LIMITS;
+	again.base.next  = NULL;
+	chained.description[0] = '\x7f';
+	CHECK(crgpu_adapter_get_properties(adapter, &chained) == CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN);
+	CHECK(chained.description[0] == '\x7f');
+	CHECK(limits.max_task_payload_size == 0xA5A5A5A5u);
+	CHECK(again.max_task_payload_size == 0xA5A5A5A5u);
+#endif
+
+	// 2: asked for without mesh shading, refused, whether or not the adapter
+	// has either; with it, made where the adapter has both.
+	crgpu_device_desc desc = device_desc();
+	crgpu_device device    = (crgpu_device)(uintptr_t)1;
+	desc.required_features = CRGPU_FEATURE_TASK_SHADING;
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_RESULT_GPU_FEATURE_NOT_SUPPORTED);
+	CHECK(device == NULL);
+	desc.required_features = CRGPU_FEATURE_TASK_SHADING | CRGPU_FEATURE_MESH_SHADING;
+	device                 = (crgpu_device)(uintptr_t)1;
+	if (task) {
+		CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+		CHECK(device && crgpu_device_get_features(device) == (CRGPU_FEATURE_TASK_SHADING | CRGPU_FEATURE_MESH_SHADING));
+		crgpu_device_destroy(device);
+	} else {
+		CHECK(crgpu_device_create(adapter, &desc, &device) == CR_RESULT_GPU_FEATURE_NOT_SUPPORTED);
+		CHECK(device == NULL);
+	}
+	if (mesh) {
+		// Mesh shading alone: the device has no task shading.
+		desc.required_features = CRGPU_FEATURE_MESH_SHADING;
+		device                 = NULL;
+		CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+		CHECK(device && crgpu_device_get_features(device) == CRGPU_FEATURE_MESH_SHADING);
+		crgpu_device_destroy(device);
+	}
 }
 
 /* ---- Format capabilities (card S51) ----------------------------------------
@@ -936,8 +1419,12 @@ int main(void) {
 
 	for (uint32_t i = 0; i < adapter_count; ++i) {
 		test_image_limits(i, adapters[i]);
+		test_buffer_ranges(i, adapters[i]);
 		test_block_format_bits(i, adapters[i]);
 		test_dual_source_bit(i, adapters[i]);
+		test_draw_indirect_count_bit(i, adapters[i]);
+		test_memory_budget(i, adapters[i]);
+		test_task_shading(i, adapters[i]);
 		test_format_capabilities(i, adapters[i]);
 	}
 	test_adapter_properties(adapter);

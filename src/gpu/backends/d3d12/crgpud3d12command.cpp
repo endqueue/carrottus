@@ -46,7 +46,7 @@ CR_RESULT crgpu_command_queue_get(
 
 CR_RESULT crgpu_command_queue_submit_lists(
     crgpu_command_queue queue,
-    crgpu_command_list *cmd_lists,
+    const crgpu_command_list *cmd_lists,
     uint32_t cmd_list_count) {
 	if (!queue)
 		return CR_RESULT_GPU_INVALID_COMMAND_QUEUE;
@@ -74,7 +74,7 @@ CR_RESULT crgpu_command_queue_submit_lists(
 
 CR_RESULT crgpu_command_queue_submit_lists_synced(
     crgpu_command_queue queue,
-    crgpu_command_list *cmd_lists,
+    const crgpu_command_list *cmd_lists,
     uint32_t cmd_list_count,
     crgpu_swap_chain swap_chain) {
 	if (!queue)
@@ -250,6 +250,7 @@ void crgpu_command_list_begin(crgpu_command_list cmd)
 	memset(cmd->_vb_set_strides, 0, sizeof(cmd->_vb_set_strides));
 	cmd->_vb_bound = 0;
 	cmd->_vb_dirty = 0;
+	crgpu___bound_begin(&cmd->_bound);
 }
 void crgpu_command_list_end(crgpu_command_list cmd)
 {
@@ -270,6 +271,7 @@ static const UINT crgpu_d3d12_pix_event_ansi = 1;
 void crgpu_command_list_begin_debug_label(crgpu_command_list cmd, const char *label) {
 	if (!cmd) return;
 	if (CR_STALE(cmd, "crgpu_command_list_begin_debug_label", "cmd")) return;
+	crgpu___bound_compute_break(&cmd->_bound);
 	const char *text = label ? label : "";
 	cmd->_d3d_cmd_list->BeginEvent(crgpu_d3d12_pix_event_ansi, text, (UINT)(strlen(text) + 1));
 }
@@ -277,6 +279,7 @@ void crgpu_command_list_begin_debug_label(crgpu_command_list cmd, const char *la
 void crgpu_command_list_end_debug_label(crgpu_command_list cmd) {
 	if (!cmd) return;
 	if (CR_STALE(cmd, "crgpu_command_list_end_debug_label", "cmd")) return;
+	crgpu___bound_compute_break(&cmd->_bound);
 	cmd->_d3d_cmd_list->EndEvent();
 }
 void crgpu_command_list_set_viewports(
@@ -388,50 +391,69 @@ void crgpu_command_list_set_index_buffer(
 	view.SizeInBytes    = size > UINT32_MAX ? UINT32_MAX : (UINT)size;
 	view.Format         = format == CRGPU_FORMAT_R16_UINT ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
 	cmd->_d3d_cmd_list->IASetIndexBuffer(&view);
+	crgpu___bound_index(&cmd->_bound);
 }
-void crgpu_command_list_draw(
+CR_RESULT crgpu_command_list_draw(
     crgpu_command_list cmd,
     uint32_t vertex_count,
     uint32_t start_vertex_location) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	const CR_RESULT checked = crgpu___internal_check_draw(cmd->_allocator->_type, cmd->_rendering_active, &cmd->_bound, false);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (vertex_count == 0)
+		return CR_SUCCESS;
 	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->DrawInstanced(
 	    vertex_count, 1, start_vertex_location, 0);
+	return CR_SUCCESS;
 }
-void crgpu_command_list_draw_indexed(
+CR_RESULT crgpu_command_list_draw_indexed(
     crgpu_command_list cmd,
     uint32_t index_count,
     uint32_t start_index_location,
     int32_t base_vertex_location) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_indexed", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	const CR_RESULT checked = crgpu___internal_check_draw(cmd->_allocator->_type, cmd->_rendering_active, &cmd->_bound, true);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (index_count == 0)
+		return CR_SUCCESS;
 	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->DrawIndexedInstanced(
 		index_count, 1, start_index_location, base_vertex_location, 0);
+	return CR_SUCCESS;
 }
-void crgpu_command_list_draw_instanced(
+CR_RESULT crgpu_command_list_draw_instanced(
     crgpu_command_list cmd,
     uint32_t vertex_count_per_instance,
     uint32_t instance_count,
     uint32_t start_vertex_location,
     uint32_t start_instance_location) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_instanced", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	const CR_RESULT checked = crgpu___internal_check_draw(cmd->_allocator->_type, cmd->_rendering_active, &cmd->_bound, false);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (vertex_count_per_instance == 0 || instance_count == 0)
+		return CR_SUCCESS;
 	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->DrawInstanced(
 		vertex_count_per_instance,
 		instance_count,
 		start_vertex_location,
 		start_instance_location);
+	return CR_SUCCESS;
 }
-void crgpu_command_list_draw_indexed_instanced(
+CR_RESULT crgpu_command_list_draw_indexed_instanced(
     crgpu_command_list cmd,
     uint32_t index_count_per_instance,
     uint32_t instance_count,
@@ -439,9 +461,14 @@ void crgpu_command_list_draw_indexed_instanced(
     int32_t base_vertex_location,
     uint32_t start_instance_location) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_indexed_instanced", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	const CR_RESULT checked = crgpu___internal_check_draw(cmd->_allocator->_type, cmd->_rendering_active, &cmd->_bound, true);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (index_count_per_instance == 0 || instance_count == 0)
+		return CR_SUCCESS;
 	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->DrawIndexedInstanced(
 		index_count_per_instance,
@@ -449,6 +476,7 @@ void crgpu_command_list_draw_indexed_instanced(
 		start_index_location,
 		base_vertex_location,
 		start_instance_location);
+	return CR_SUCCESS;
 }
 /*
 void crgpu_command_list_bind_graphics_pipeline(
@@ -476,33 +504,49 @@ void crgpu_command_list_push_graphics_constants(
 	    offset / sizeof(uint32_t));
 }*/
 
-void crgpu_command_list_dispatch(
+CR_RESULT crgpu_command_list_dispatch(
     crgpu_command_list cmd,
     uint32_t group_count_x,
     uint32_t group_count_y,
     uint32_t group_count_z) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_dispatch", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	const CR_RESULT checked = crgpu___internal_check_dispatch(
+	    cmd->_allocator->_type, cmd->_rendering_active, &cmd->_bound, group_count_x, group_count_y, group_count_z);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0)
+		return CR_SUCCESS;
 	cmd->_d3d_cmd_list->Dispatch(group_count_x, group_count_y, group_count_z);
+	return CR_SUCCESS;
 }
 
 #if CRGPU_EXT_MESH_SHADING
-void crgpu_command_list_dispatch_mesh(
+CR_RESULT crgpu_command_list_dispatch_mesh(
     crgpu_command_list cmd,
     uint32_t group_count_x,
     uint32_t group_count_y,
     uint32_t group_count_z) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_dispatch_mesh", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (!(cmd->_allocator->_device->_features & CRGPU_FEATURE_MESH_SHADING))
+		return CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED;
+	const CR_RESULT checked = crgpu___internal_check_dispatch_mesh(
+	    cmd->_allocator->_type, cmd->_rendering_active, &cmd->_bound, group_count_x, group_count_y, group_count_z);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0)
+		return CR_SUCCESS;
 	// DispatchMesh is declared on ID3D12GraphicsCommandList6 - _d3d_cmd_list
 	// is stored as the newer ID3D12GraphicsCommandList10 (crgpud3d12.hpp),
 	// which already inherits it, so no QueryInterface is needed here.
 	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->DispatchMesh(group_count_x, group_count_y, group_count_z);
+	return CR_SUCCESS;
 }
 #endif
 
@@ -565,36 +609,49 @@ ID3D12CommandSignature *crgpu_d3d12___create_indirect_signature(
 // any ExecuteIndirect call, and its ByteStride is where the caller's stride
 // goes - ExecuteIndirect takes no stride of its own. The tightly packed pair
 // is made with the device and read with no lock; any other stride is made
-// and kept on the device the first time it is asked for. Null if it can't be
-// made.
-static ID3D12CommandSignature *crgpu_d3d12___get_draw_indirect_signature(
-    crgpu_device_d3d12 *device, bool indexed, uint32_t stride) {
-	if (!indexed && stride == sizeof(crgpu_draw_indirect_args))
-		return device->_tight_draw_signature;
-	if (indexed && stride == sizeof(crgpu_draw_indexed_indirect_args))
-		return device->_tight_draw_indexed_signature;
+// and kept on the device the first time it is asked for:
+// CR_RESULT_OUT_OF_MEMORY where the array can't grow,
+// CR_RESULT_API_SPECIFIC_FAILURE where CreateCommandSignature fails, and
+// [out_signature] null for either.
+static CR_RESULT crgpu_d3d12___get_draw_indirect_signature(
+    crgpu_device_d3d12 *device, bool indexed, uint32_t stride, ID3D12CommandSignature **out_signature) {
+	*out_signature = nullptr;
+	if (!indexed && stride == sizeof(crgpu_draw_indirect_args)) {
+		*out_signature = device->_tight_draw_signature;
+		return CR_SUCCESS;
+	}
+	if (indexed && stride == sizeof(crgpu_draw_indexed_indirect_args)) {
+		*out_signature = device->_tight_draw_indexed_signature;
+		return CR_SUCCESS;
+	}
 	std::lock_guard<std::mutex> lock(device->_indirect_signature_mutex);
 	crgpu_d3d12_indirect_signatures &kept = device->_indirect_signatures;
-	for (size_t i = 0; i < kept.count; ++i)
-		if (kept.data[i].indexed == indexed && kept.data[i].stride == stride)
-			return kept.data[i].signature;
+	for (size_t i = 0; i < kept.count; ++i) {
+		if (kept.data[i].indexed == indexed && kept.data[i].stride == stride) {
+			*out_signature = kept.data[i].signature;
+			return CR_SUCCESS;
+		}
+	}
 
 	// Room first, doubling from 4, so that a signature made is never one the
 	// array can't hold. Out of memory: the array is untouched and still the
 	// device's.
 	if (kept.count == kept.capacity && eq_array_reserve(&kept, kept.capacity ? kept.capacity * 2 : 4) != EQ_SUCCESS)
-		return nullptr;
+		return CR_RESULT_OUT_OF_MEMORY;
+	// CreateCommandSignature's HRESULT goes to the instance's message
+	// callback once card S10 reaches Carrottus GPU; the code says it failed.
 	ID3D12CommandSignature *signature = crgpu_d3d12___create_indirect_signature(
 	    device->_d3d_device.Get(), indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, stride);
 	if (!signature)
-		return nullptr;
+		return CR_RESULT_API_SPECIFIC_FAILURE;
 	const crgpu_d3d12_indirect_signature added = {signature, stride, indexed};
 	// Room was made above, so the push can't fail; it is still checked.
 	if (eq_array_push(&kept, &added) != EQ_SUCCESS) {
 		signature->Release();
-		return nullptr;
+		return CR_RESULT_OUT_OF_MEMORY;
 	}
-	return signature;
+	*out_signature = signature;
+	return CR_SUCCESS;
 }
 
 // D3D12_DISPATCH_ARGUMENTS is the 12 bytes the DISPATCH argument reads.
@@ -616,7 +673,7 @@ CR_RESULT crgpu_command_list_dispatch_indirect(
 	if (CR_STALE(buffer, "crgpu_command_list_dispatch_indirect", "buffer"))
 		return CR_RESULT_GPU_INVALID_BUFFER;
 	const CR_RESULT checked =
-	    crgpu___internal_check_dispatch_indirect(cmd->_allocator->_type, cmd->_rendering_active, &buffer->_desc, offset);
+	    crgpu___internal_check_dispatch_indirect(cmd->_allocator->_type, cmd->_rendering_active, &cmd->_bound, &buffer->_desc, offset);
 	if (checked != CR_SUCCESS)
 		return checked;
 	// The signature is made with the device (crgpu_device_create), so it is
@@ -626,54 +683,142 @@ CR_RESULT crgpu_command_list_dispatch_indirect(
 	return CR_SUCCESS;
 }
 
-void crgpu_command_list_draw_indirect(
+CR_RESULT crgpu_command_list_draw_indirect(
     crgpu_command_list cmd,
     crgpu_buffer buffer,
     uint64_t offset,
     uint32_t draw_count,
     uint32_t stride) {
-	if (!cmd || !buffer || draw_count == 0)
-		return;
+	if (!cmd)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_indirect", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (!buffer)
+		return CR_RESULT_GPU_INVALID_BUFFER;
 	if (CR_STALE(buffer, "crgpu_command_list_draw_indirect", "buffer"))
-		return;
-	if (draw_count > crgpu_d3d12___max_draw_indirect_count(cmd->_allocator->_device))
-		return;
-	if (stride % 4 != 0 || stride < sizeof(crgpu_draw_indirect_args))
-		return;
-	ID3D12CommandSignature *signature =
-	    crgpu_d3d12___get_draw_indirect_signature(cmd->_allocator->_device, false, stride);
-	if (!signature)
-		return;
+		return CR_RESULT_GPU_INVALID_BUFFER;
+	const CR_RESULT checked = crgpu___internal_check_draw_indirect(
+	    cmd->_allocator->_type, cmd->_rendering_active, &cmd->_bound, false, &buffer->_desc, offset, draw_count, stride,
+	    (uint32_t)sizeof(crgpu_draw_indirect_args), crgpu_d3d12___max_draw_indirect_count(cmd->_allocator->_device));
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (draw_count == 0)
+		return CR_SUCCESS;
+	// After every check (crgpu.h): a stride other than the tight one may
+	// make its signature here, and a failure records nothing.
+	ID3D12CommandSignature *signature = nullptr;
+	const CR_RESULT made = crgpu_d3d12___get_draw_indirect_signature(cmd->_allocator->_device, false, stride, &signature);
+	if (made != CR_SUCCESS)
+		return made;
 	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->ExecuteIndirect(
 	    signature, draw_count, buffer->_d3d_resource.Get(), offset, nullptr, 0);
+	return CR_SUCCESS;
 }
 
-void crgpu_command_list_draw_indexed_indirect(
+CR_RESULT crgpu_command_list_draw_indexed_indirect(
     crgpu_command_list cmd,
     crgpu_buffer buffer,
     uint64_t offset,
     uint32_t draw_count,
     uint32_t stride) {
-	if (!cmd || !buffer || draw_count == 0)
-		return;
+	if (!cmd)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_indexed_indirect", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (!buffer)
+		return CR_RESULT_GPU_INVALID_BUFFER;
 	if (CR_STALE(buffer, "crgpu_command_list_draw_indexed_indirect", "buffer"))
-		return;
-	if (draw_count > crgpu_d3d12___max_draw_indirect_count(cmd->_allocator->_device))
-		return;
-	if (stride % 4 != 0 || stride < sizeof(crgpu_draw_indexed_indirect_args))
-		return;
-	ID3D12CommandSignature *signature =
-	    crgpu_d3d12___get_draw_indirect_signature(cmd->_allocator->_device, true, stride);
-	if (!signature)
-		return;
+		return CR_RESULT_GPU_INVALID_BUFFER;
+	const CR_RESULT checked = crgpu___internal_check_draw_indirect(
+	    cmd->_allocator->_type, cmd->_rendering_active, &cmd->_bound, true, &buffer->_desc, offset, draw_count, stride,
+	    (uint32_t)sizeof(crgpu_draw_indexed_indirect_args), crgpu_d3d12___max_draw_indirect_count(cmd->_allocator->_device));
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (draw_count == 0)
+		return CR_SUCCESS;
+	// After every check (crgpu.h): a stride other than the tight one may
+	// make its signature here, and a failure records nothing.
+	ID3D12CommandSignature *signature = nullptr;
+	const CR_RESULT made = crgpu_d3d12___get_draw_indirect_signature(cmd->_allocator->_device, true, stride, &signature);
+	if (made != CR_SUCCESS)
+		return made;
 	crgpu_d3d12___flush_vertex_buffers(cmd);
 	cmd->_d3d_cmd_list->ExecuteIndirect(
 	    signature, draw_count, buffer->_d3d_resource.Get(), offset, nullptr, 0);
+	return CR_SUCCESS;
+}
+
+// The count draws (card S91): ExecuteIndirect with the plain draws'
+// signature for the stride, MaxCommandCount the caller's maximum, and the
+// count buffer, so the GPU draws the smaller of the two. Not verified yet
+// (card X64): written on Fedora, not compiled.
+static CR_RESULT crgpu_d3d12___draw_indirect_count(
+    const char *call,
+    bool indexed,
+    crgpu_command_list cmd,
+    crgpu_buffer buffer,
+    uint64_t offset,
+    crgpu_buffer count_buffer,
+    uint64_t count_offset,
+    uint32_t max_draw_count,
+    uint32_t stride) {
+	if (!cmd)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (CR_STALE(cmd, call, "cmd"))
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (!buffer)
+		return CR_RESULT_GPU_INVALID_BUFFER;
+	if (CR_STALE(buffer, call, "buffer"))
+		return CR_RESULT_GPU_INVALID_BUFFER;
+	if (!count_buffer)
+		return CR_RESULT_GPU_INVALID_BUFFER;
+	if (CR_STALE(count_buffer, call, "count_buffer"))
+		return CR_RESULT_GPU_INVALID_BUFFER;
+	crgpu_device_d3d12 *device = cmd->_allocator->_device;
+	const uint32_t entry_size  = indexed ? (uint32_t)sizeof(crgpu_draw_indexed_indirect_args) : (uint32_t)sizeof(crgpu_draw_indirect_args);
+	const CR_RESULT checked    = crgpu___internal_check_draw_indirect_count(
+	    cmd->_allocator->_type, (device->_features & CRGPU_FEATURE_DRAW_INDIRECT_COUNT) != 0, cmd->_rendering_active, &cmd->_bound, indexed,
+	    &buffer->_desc, offset, &count_buffer->_desc, count_offset, max_draw_count, stride, entry_size,
+	    crgpu_d3d12___max_draw_indirect_count(device));
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (max_draw_count == 0)
+		return CR_SUCCESS;
+	// After every check (crgpu.h): a stride other than the tight one may
+	// make its signature here, and a failure records nothing.
+	ID3D12CommandSignature *signature = nullptr;
+	const CR_RESULT made              = crgpu_d3d12___get_draw_indirect_signature(device, indexed, stride, &signature);
+	if (made != CR_SUCCESS)
+		return made;
+	crgpu_d3d12___flush_vertex_buffers(cmd);
+	cmd->_d3d_cmd_list->ExecuteIndirect(
+	    signature, max_draw_count, buffer->_d3d_resource.Get(), offset, count_buffer->_d3d_resource.Get(), count_offset);
+	return CR_SUCCESS;
+}
+
+CR_RESULT crgpu_command_list_draw_indirect_count(
+    crgpu_command_list cmd,
+    crgpu_buffer buffer,
+    uint64_t offset,
+    crgpu_buffer count_buffer,
+    uint64_t count_offset,
+    uint32_t max_draw_count,
+    uint32_t stride) {
+	return crgpu_d3d12___draw_indirect_count(
+	    "crgpu_command_list_draw_indirect_count", false, cmd, buffer, offset, count_buffer, count_offset, max_draw_count, stride);
+}
+
+CR_RESULT crgpu_command_list_draw_indexed_indirect_count(
+    crgpu_command_list cmd,
+    crgpu_buffer buffer,
+    uint64_t offset,
+    crgpu_buffer count_buffer,
+    uint64_t count_offset,
+    uint32_t max_draw_count,
+    uint32_t stride) {
+	return crgpu_d3d12___draw_indirect_count(
+	    "crgpu_command_list_draw_indexed_indirect_count", true, cmd, buffer, offset, count_buffer, count_offset, max_draw_count, stride);
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,6 +1186,7 @@ void crgpu_command_list_execute_bundle(
 	if (CR_STALE(bundle, "crgpu_command_list_execute_bundle", "bundle"))
 		return;
 	cmd->_d3d_cmd_list->ExecuteBundle(bundle->_d3d_cmd_list.Get());
+	crgpu___bound_bundle_executed(&cmd->_bound);
 	// What the bundle bound stays bound after it on D3D12: the list's own
 	// vertex buffers are set again at its next draw.
 	cmd->_vb_dirty |= cmd->_vb_bound;

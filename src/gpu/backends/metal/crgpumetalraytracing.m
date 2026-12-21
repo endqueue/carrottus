@@ -213,6 +213,8 @@ static void crgpumetal___rq_sizes(
 static id<MTLAccelerationStructureCommandEncoder> crgpumetal___rq_encoder(crgpu_command_list_metal *cmd) {
 	crgpumetal___internal_end_active_compute_encoder(cmd);
 	crgpumetal___internal_end_active_blit_encoder(cmd);
+	// A build, copy or compacted-size write: an event of the record.
+	crgpu___bound_compute_break(&cmd->_bound);
 	return [cmd->_command_buffer_mtl accelerationStructureCommandEncoder];
 }
 

@@ -262,6 +262,9 @@ typedef struct crgpu_command_allocator_t {
 typedef struct crgpu_command_list_t {
     cr_object_head head;
     VkCommandBuffer _command_buffer_vk;
+    // What a draw or dispatch reads (crgpushared.h, cards S55 and S56),
+    // beside the buffer every draw already loads.
+    crgpu___bound_state _bound;
     crgpu_command_allocator_vulkan _allocator;
     // A recording call's arrays (crgpuvulkan___scratch), on _eq_allocator,
     // eqstd's view of head.allocator.
@@ -437,6 +440,9 @@ typedef struct crgpu_shader_module_t {
     cr_object_head head;
     VkShaderModule _shader_module_vk;
     VkShaderStageFlagBits _stage_vk;
+    // The desc's stage, which a pipeline's task_module is checked against
+    // (card S93).
+    CRGPU_SHADER_STAGE _stage;
     // The desc's entry point, copied through head.allocator: what a
     // pipeline names as pName.
     const char *_entry_point;
@@ -473,6 +479,12 @@ typedef struct crgpu_descriptor_set_layout_t {
     crgpu_descriptor_set_layout_desc _desc;
     // Its CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC bindings (card A3).
     crgpu___dynamic_layout _dynamic;
+    // Its bindings with immutable samplers (card S90), and the VkSamplers
+    // it made for them, every listed binding's in turn: NULL and 0 when it
+    // has none. Destroyed after the VkDescriptorSetLayout.
+    crgpu___immutable_bindings _immutable;
+    VkSampler *_immutable_samplers_vk;
+    uint32_t _immutable_sampler_count;
 } crgpu_descriptor_set_layout_vulkan;
 
 typedef struct crgpu_descriptor_pool_t {
@@ -528,6 +540,9 @@ typedef struct crgpu_descriptor_set_t {
     struct crgpu_descriptor_set_t *_next;
     // Its layout's dynamic uniform buffers and their writes (card A3).
     crgpu___dynamic_set _dynamic;
+    // Its layout's bindings with immutable samplers (card S90), copied when
+    // the set is made: what the write check reads.
+    crgpu___immutable_bindings _immutable;
 } crgpu_descriptor_set_vulkan;
 
 VkFormat convert_cr_to_vulkan_format(CRGPU_FORMAT format);
@@ -550,12 +565,23 @@ VkShaderStageFlags crgpuvulkan___shader_stages(CRGPU_SHADER_STAGE stages);
 CR_RESULT crgpuvulkan___check_buffer_desc(
     CRGPU_FEATURES features,
     const crgpu_buffer_desc *desc);
+// The queue families a resource is shared across (card S94): each family
+// a chained crgpu_resource_queue_kinds_desc's kinds come from, once. Fewer
+// than two is a resource of one family, created EXCLUSIVE.
+typedef struct crgpuvulkan___sharing {
+    uint32_t count;
+    uint32_t families[3];
+} crgpuvulkan___sharing;
 // The VkBufferCreateInfo of a buffer of [desc] on a device of [features]:
 // CRGPU_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT is Vulkan's usage
 // bit only with CRGPU_FEATURE_RAY_QUERY, whose extension the bit needs.
+// VK_SHARING_MODE_CONCURRENT over [sharing]'s families where it has two or
+// more (the info points into [sharing], which outlives its use), else
+// EXCLUSIVE; NULL for none.
 void crgpuvulkan___buffer_create_info(
     CRGPU_FEATURES features,
     const crgpu_buffer_desc *desc,
+    const crgpuvulkan___sharing *sharing,
     VkBufferCreateInfo *out_info);
 // The first memory type in [typeFilter] with the properties [kind]
 // documents in crgpu.h, and that type's flags. UINT32_MAX if none.
@@ -573,10 +599,12 @@ CR_RESULT crgpuvulkan___check_image_desc(
     const crgpu___adapter_facts *adapter,
     const crgpu_image_desc *desc,
     uint32_t sample_count);
-// The VkImageCreateInfo of an image of [desc] of [sample_count] samples.
+// The VkImageCreateInfo of an image of [desc] of [sample_count] samples,
+// shared as crgpuvulkan___buffer_create_info() says of [sharing].
 void crgpuvulkan___image_create_info(
     const crgpu_image_desc *desc,
     uint32_t sample_count,
+    const crgpuvulkan___sharing *sharing,
     VkImageCreateInfo *out_info);
 // Whether [physical_device] can make an image of [info]: Vulkan's limits
 // for its format, type, tiling, usage and flags
@@ -656,6 +684,13 @@ CR_RESULT crgpuvulkan___create_bindless_state(crgpu_device device);
 // Defined in crgpuvulkancontext.c: the queue family [type]'s queues and
 // command pools are made from on [adapter] (a bundle's is the direct one).
 uint32_t crgpuvulkan___family_of(const crgpu_adapter_vulkan *adapter, CRGPU_COMMAND_LIST_TYPE type);
+// Defined in crgpuvulkancontext.c: the distinct families [kinds]' queues
+// come from on [adapter], by the rule of crgpuvulkan___family_of() (card
+// S94); a count of 0 for NULL [kinds].
+void crgpuvulkan___sharing_of(
+    const crgpu_adapter_vulkan *adapter,
+    const crgpu_resource_queue_kinds_desc *kinds,
+    crgpuvulkan___sharing *out_sharing);
 void crgpuvulkan___destroy_bindless_state(crgpu_device device);
 
 #if _DEBUG

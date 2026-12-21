@@ -103,7 +103,7 @@ void crgpumetal___testing_fail_next_commit(crgpu_device device) {
 
 CR_RESULT crgpu_command_queue_submit_lists(
     crgpu_command_queue queue,
-    crgpu_command_list *cmd_lists,
+    const crgpu_command_list *cmd_lists,
     uint32_t cmd_list_count) {
 	if (!queue)
 		return CR_RESULT_GPU_INVALID_COMMAND_QUEUE;
@@ -136,7 +136,7 @@ CR_RESULT crgpu_command_queue_submit_lists(
 
 CR_RESULT crgpu_command_queue_submit_lists_synced(
     crgpu_command_queue queue,
-    crgpu_command_list *cmd_lists,
+    const crgpu_command_list *cmd_lists,
     uint32_t cmd_list_count,
     crgpu_swap_chain swap_chain) {
 	if (!queue)
@@ -428,6 +428,10 @@ void crgpu_command_list_begin(crgpu_command_list cmd) {
 	// buffer taken.
 	crgpumetal___internal_drop_recording(cmd_list_metal);
 	crgpumetal___internal_acquire_command_buffer(cmd_list_metal);
+	crgpu___bound_begin(&cmd_list_metal->_bound);
+	cmd_list_metal->_bound_pipeline         = NULL;
+	cmd_list_metal->_bound_compute_pipeline = NULL;
+	cmd_list_metal->_bound_index_buffer     = NULL;
 }
 
 void crgpu_command_list_end(crgpu_command_list cmd) {
@@ -469,6 +473,9 @@ void crgpu_command_list_begin_debug_label(crgpu_command_list cmd, const char *la
 	NSString *text = [[NSString alloc] initWithUTF8String:label ? label : ""];
 	if (!text)
 		text = [[NSString alloc] initWithUTF8String:""];
+	// An event outside a pass (the compute encoder ends below); inside one
+	// no compute pipeline is bound.
+	crgpu___bound_compute_break(&cmd_list_metal->_bound);
 	if (cmd_list_metal->_active_render_encoder) {
 		[cmd_list_metal->_active_render_encoder pushDebugGroup:text];
 	} else {
@@ -485,6 +492,7 @@ void crgpu_command_list_end_debug_label(crgpu_command_list cmd) {
 	if (CR_STALE(cmd, "crgpu_command_list_end_debug_label", "cmd"))
 		return;
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
+	crgpu___bound_compute_break(&cmd_list_metal->_bound);
 	if (cmd_list_metal->_active_render_encoder) {
 		[cmd_list_metal->_active_render_encoder popDebugGroup];
 	} else {
@@ -689,6 +697,7 @@ void crgpu_command_list_set_index_buffer(
 	cmd_list_metal->_bound_index_buffer = (crgpu_buffer_metal *)buffer;
 	cmd_list_metal->_bound_index_offset = (NSUInteger)offset;
 	cmd_list_metal->_bound_index_type   = format == CRGPU_FORMAT_R16_UINT ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+	crgpu___bound_index(&cmd_list_metal->_bound);
 }
 
 // CRGPU_PRIMITIVE_TOPOLOGY_PATCH_LIST has no MTLPrimitiveType: Metal has no
@@ -725,6 +734,8 @@ static void crgpumetal___internal_send_push_constants(crgpu_command_list_metal *
 	if (pipeline) {
 		if (!(pipeline->_non_fragment_set_mask & CRGPU_METAL_PUSH_CONSTANTS_MASK_BIT))
 			stages &= ~(uint32_t)(CRGPU_SHADER_STAGE_VERTEX | CRGPU_SHADER_STAGE_MESH);
+		if (!(pipeline->_object_set_mask & CRGPU_METAL_PUSH_CONSTANTS_MASK_BIT))
+			stages &= ~(uint32_t)CRGPU_SHADER_STAGE_TASK;
 		if (!(pipeline->_fragment_set_mask & CRGPU_METAL_PUSH_CONSTANTS_MASK_BIT))
 			stages &= ~(uint32_t)CRGPU_SHADER_STAGE_FRAGMENT;
 	}
@@ -739,6 +750,11 @@ static void crgpumetal___internal_send_push_constants(crgpu_command_list_metal *
 		                                                  atIndex:CRGPU_METAL_PUSH_CONSTANTS_BUFFER_INDEX];
 	}
 #if CRGPU_EXT_MESH_SHADING
+	if (stages & CRGPU_SHADER_STAGE_TASK) {
+		[cmd_list_metal->_active_render_encoder setObjectBytes:cmd_list_metal->_push_constants_scratch
+		                                                 length:cmd_list_metal->_push_constants_extent
+		                                                atIndex:CRGPU_METAL_PUSH_CONSTANTS_BUFFER_INDEX];
+	}
 	if (stages & CRGPU_SHADER_STAGE_MESH) {
 		[cmd_list_metal->_active_render_encoder setMeshBytes:cmd_list_metal->_push_constants_scratch
 		                                               length:cmd_list_metal->_push_constants_extent
@@ -747,47 +763,57 @@ static void crgpumetal___internal_send_push_constants(crgpu_command_list_metal *
 #endif
 }
 
-void crgpu_command_list_draw(
+CR_RESULT crgpu_command_list_draw(
     crgpu_command_list cmd,
     uint32_t vertex_count,
     uint32_t start_vertex_location) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
-	if (!cmd_list_metal->_active_render_encoder)
-		return;
+	const CR_RESULT checked                  = crgpu___internal_check_draw(
+	    cmd_list_metal->_parent_allocator->_desc.type, cmd_list_metal->_active_render_encoder != nil, &cmd_list_metal->_bound, false);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (vertex_count == 0)
+		return CR_SUCCESS;
+	// What the record guarantees: a pass's encoder and a pipeline bound in it.
+	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
-	if (!pipeline_metal)
-		return;
 
 	[cmd_list_metal->_active_render_encoder
 	    drawPrimitives:crgpumetal___internal_primitive_type(pipeline_metal->_desc.primitive_topology)
 	       vertexStart:start_vertex_location
 	       vertexCount:vertex_count];
+	return CR_SUCCESS;
 }
 
-void crgpu_command_list_draw_indexed(
+CR_RESULT crgpu_command_list_draw_indexed(
     crgpu_command_list cmd,
     uint32_t index_count,
     uint32_t start_index_location,
     int32_t base_vertex_location) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_indexed", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
-	if (!cmd_list_metal->_active_render_encoder)
-		return;
+	const CR_RESULT checked                  = crgpu___internal_check_draw(
+	    cmd_list_metal->_parent_allocator->_desc.type, cmd_list_metal->_active_render_encoder != nil, &cmd_list_metal->_bound, true);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (index_count == 0)
+		return CR_SUCCESS;
+	// What the record guarantees: a pass's encoder and a pipeline bound in it.
+	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
 	crgpu_buffer_metal *index_buffer_metal      = cmd_list_metal->_bound_index_buffer;
-	if (!pipeline_metal || !index_buffer_metal)
-		return;
+	assert(index_buffer_metal);
 
 	MTLIndexType index_type  = cmd_list_metal->_bound_index_type;
 	NSUInteger index_size    = (index_type == MTLIndexTypeUInt32) ? 4 : 2;
@@ -803,26 +829,31 @@ void crgpu_command_list_draw_indexed(
 	            instanceCount:1
 	               baseVertex:base_vertex_location
 	             baseInstance:0];
+	return CR_SUCCESS;
 }
 
-void crgpu_command_list_draw_instanced(
+CR_RESULT crgpu_command_list_draw_instanced(
     crgpu_command_list cmd,
     uint32_t vertex_count_per_instance,
     uint32_t instance_count,
     uint32_t start_vertex_location,
     uint32_t start_instance_location) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_instanced", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
-	if (!cmd_list_metal->_active_render_encoder)
-		return;
+	const CR_RESULT checked                  = crgpu___internal_check_draw(
+	    cmd_list_metal->_parent_allocator->_desc.type, cmd_list_metal->_active_render_encoder != nil, &cmd_list_metal->_bound, false);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (vertex_count_per_instance == 0 || instance_count == 0)
+		return CR_SUCCESS;
+	// What the record guarantees: a pass's encoder and a pipeline bound in it.
+	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
-	if (!pipeline_metal)
-		return;
 
 	[cmd_list_metal->_active_render_encoder
 	    drawPrimitives:crgpumetal___internal_primitive_type(pipeline_metal->_desc.primitive_topology)
@@ -830,9 +861,10 @@ void crgpu_command_list_draw_instanced(
 	       vertexCount:vertex_count_per_instance
 	     instanceCount:instance_count
 	      baseInstance:start_instance_location];
+	return CR_SUCCESS;
 }
 
-void crgpu_command_list_draw_indexed_instanced(
+CR_RESULT crgpu_command_list_draw_indexed_instanced(
     crgpu_command_list cmd,
     uint32_t index_count_per_instance,
     uint32_t instance_count,
@@ -840,18 +872,23 @@ void crgpu_command_list_draw_indexed_instanced(
     int32_t base_vertex_location,
     uint32_t start_instance_location) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_indexed_instanced", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
-	if (!cmd_list_metal->_active_render_encoder)
-		return;
+	const CR_RESULT checked                  = crgpu___internal_check_draw(
+	    cmd_list_metal->_parent_allocator->_desc.type, cmd_list_metal->_active_render_encoder != nil, &cmd_list_metal->_bound, true);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (index_count_per_instance == 0 || instance_count == 0)
+		return CR_SUCCESS;
+	// What the record guarantees: a pass's encoder and a pipeline bound in it.
+	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
 	crgpu_buffer_metal *index_buffer_metal      = cmd_list_metal->_bound_index_buffer;
-	if (!pipeline_metal || !index_buffer_metal)
-		return;
+	assert(index_buffer_metal);
 
 	MTLIndexType index_type  = cmd_list_metal->_bound_index_type;
 	NSUInteger index_size    = (index_type == MTLIndexTypeUInt32) ? 4 : 2;
@@ -867,6 +904,7 @@ void crgpu_command_list_draw_indexed_instanced(
 	            instanceCount:instance_count
 	               baseVertex:base_vertex_location
 	             baseInstance:start_instance_location];
+	return CR_SUCCESS;
 }
 
 static MTLCullMode crgpumetal___internal_cull_mode(CRGPU_CULL_MODE mode) {
@@ -905,7 +943,13 @@ void crgpu_command_list_bind_graphics_pipeline(
 
 	crgpu_command_list_metal *cmd_list_metal    = (crgpu_command_list_metal *)cmd;
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)pipeline;
-	cmd_list_metal->_bound_pipeline                = (struct crgpu_graphics_pipeline_t *)pipeline_metal;
+	// Inside a pass only, on every backend (crgpu.h): Metal has no bundles,
+	// and outside a pass no encoder would ever take it (the next pass's
+	// encoder starts with none).
+	if (!crgpu___bound_graphics_bind_records(cmd_list_metal->_parent_allocator->_desc.type, cmd_list_metal->_active_render_encoder != nil))
+		return;
+	cmd_list_metal->_bound_pipeline = (struct crgpu_graphics_pipeline_t *)pipeline_metal;
+	crgpu___bound_graphics(&cmd_list_metal->_bound, pipeline_metal->_is_mesh_pipeline);
 
 	if (cmd_list_metal->_active_render_encoder) {
 		// Each state is set only if the encoder doesn't have it already;
@@ -973,7 +1017,12 @@ void crgpu_command_list_bind_compute_pipeline(
 
 	crgpu_command_list_metal *cmd_list_metal      = (crgpu_command_list_metal *)cmd;
 	crgpu_compute_pipeline_metal *pipeline_metal  = (crgpu_compute_pipeline_metal *)pipeline;
-	cmd_list_metal->_bound_compute_pipeline          = (struct crgpu_compute_pipeline_t *)pipeline_metal;
+	// Outside a pass only, on every backend (crgpu.h): opening a compute
+	// encoder here would end the pass.
+	if (cmd_list_metal->_active_render_encoder)
+		return;
+	cmd_list_metal->_bound_compute_pipeline = (struct crgpu_compute_pipeline_t *)pipeline_metal;
+	crgpu___bound_compute(&cmd_list_metal->_bound);
 
 	id<MTLComputeCommandEncoder> encoder = crgpumetal___internal_ensure_compute_encoder(cmd_list_metal);
 	// Binding the pipeline already bound is allowed, and leaves the encoder
@@ -984,36 +1033,40 @@ void crgpu_command_list_bind_compute_pipeline(
 	cmd_list_metal->_encoder_compute_pipeline_state = pipeline_metal->_compute_pipeline_state_mtl;
 }
 
-void crgpu_command_list_dispatch(
+CR_RESULT crgpu_command_list_dispatch(
     crgpu_command_list cmd,
     uint32_t group_count_x,
     uint32_t group_count_y,
     uint32_t group_count_z) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_dispatch", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
+	const CR_RESULT checked                  = crgpu___internal_check_dispatch(cmd_list_metal->_parent_allocator->_desc.type,
+	                                                                           cmd_list_metal->_active_render_encoder != nil, &cmd_list_metal->_bound,
+	                                                                           group_count_x, group_count_y, group_count_z);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0)
+		return CR_SUCCESS;
+	// What the record guarantees: the compute encoder its bind opened.
 	crgpu_compute_pipeline_metal *pipeline_metal =
 	    (crgpu_compute_pipeline_metal *)cmd_list_metal->_bound_compute_pipeline;
-	if (!cmd_list_metal->_active_compute_encoder || !pipeline_metal)
-		return;
+	assert(cmd_list_metal->_active_compute_encoder && pipeline_metal);
 
 	// See crgpu_shader_module_metal::_local_size_x/y/z in crgpumetal.h -
 	// Metal has no way to read this back out of the bound pipeline the way
-	// vkCmdDispatch/Dispatch do, so it travels with the pipeline instead.
-	// Clamped to 1 in case reflection ever comes back empty (e.g. a compute
-	// shader that never declared a local_size layout) - 0 in any dimension
-	// is a guaranteed Metal validation failure.
-	MTLSize threads_per_threadgroup = MTLSizeMake(
-	    pipeline_metal->_local_size_x ? pipeline_metal->_local_size_x : 1,
-	    pipeline_metal->_local_size_y ? pipeline_metal->_local_size_y : 1,
-	    pipeline_metal->_local_size_z ? pipeline_metal->_local_size_z : 1);
+	// vkCmdDispatch/Dispatch do, so it travels with the pipeline instead: the
+	// module's workgroup_size, which module creation refuses as 0.
+	MTLSize threads_per_threadgroup =
+	    MTLSizeMake(pipeline_metal->_local_size_x, pipeline_metal->_local_size_y, pipeline_metal->_local_size_z);
 	MTLSize threadgroups_per_grid = MTLSizeMake(group_count_x, group_count_y, group_count_z);
 
 	[cmd_list_metal->_active_compute_encoder dispatchThreadgroups:threadgroups_per_grid
 	                                          threadsPerThreadgroup:threads_per_threadgroup];
+	return CR_SUCCESS;
 }
 
 // MTLDispatchThreadgroupsIndirectArguments is the 12 bytes the call reads.
@@ -1034,18 +1087,17 @@ CR_RESULT crgpu_command_list_dispatch_indirect(
 		return CR_RESULT_GPU_INVALID_BUFFER;
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
 	crgpu_buffer_metal *buffer_metal         = (crgpu_buffer_metal *)buffer;
-	const CR_RESULT checked                  = crgpu___internal_check_dispatch_indirect(
-	    cmd_list_metal->_parent_allocator->_desc.type, cmd_list_metal->_active_render_encoder != nil, &buffer_metal->_desc, offset);
+	const CR_RESULT checked                  = crgpu___internal_check_dispatch_indirect(cmd_list_metal->_parent_allocator->_desc.type,
+	                                                                                    cmd_list_metal->_active_render_encoder != nil,
+	                                                                                    &cmd_list_metal->_bound, &buffer_metal->_desc, offset);
 	if (checked != CR_SUCCESS)
 		return checked;
 
-	// The bound state the dispatch reads is crgpu.h's rule (at
-	// crgpu_command_list_dispatch()); with no encoder or no pipeline it is
-	// broken, and what the dispatch does is undefined: here, nothing.
+	// What the record guarantees (crgpu_command_list_dispatch()'s rule,
+	// checked): the compute encoder its bind opened.
 	crgpu_compute_pipeline_metal *pipeline_metal =
 	    (crgpu_compute_pipeline_metal *)cmd_list_metal->_bound_compute_pipeline;
-	if (!cmd_list_metal->_active_compute_encoder || !pipeline_metal)
-		return CR_SUCCESS;
+	assert(cmd_list_metal->_active_compute_encoder && pipeline_metal);
 	// Metal takes the threadgroup's size at the call: the module's
 	// workgroup_size, which module creation refuses as 0.
 	const MTLSize threads_per_threadgroup =
@@ -1057,39 +1109,52 @@ CR_RESULT crgpu_command_list_dispatch_indirect(
 }
 
 #if CRGPU_EXT_MESH_SHADING
-void crgpu_command_list_dispatch_mesh(
+CR_RESULT crgpu_command_list_dispatch_mesh(
     crgpu_command_list cmd,
     uint32_t group_count_x,
     uint32_t group_count_y,
     uint32_t group_count_z) {
 	if (!cmd)
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_dispatch_mesh", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
+	if (!(cmd_list_metal->_parent_allocator->_parent_device->_features & CRGPU_FEATURE_MESH_SHADING))
+		return CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED;
+	const CR_RESULT checked = crgpu___internal_check_dispatch_mesh(cmd_list_metal->_parent_allocator->_desc.type,
+	                                                               cmd_list_metal->_active_render_encoder != nil, &cmd_list_metal->_bound,
+	                                                               group_count_x, group_count_y, group_count_z);
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0)
+		return CR_SUCCESS;
+	// What the record guarantees: a pass's encoder and a mesh pipeline.
 	crgpu_shader_pipeline_metal *pipeline_metal =
 	    (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
-	if (!cmd_list_metal->_active_render_encoder || !pipeline_metal || !pipeline_metal->_is_mesh_pipeline)
-		return;
+	assert(cmd_list_metal->_active_render_encoder && pipeline_metal && pipeline_metal->_is_mesh_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
 
 	// See crgpu_shader_pipeline_metal::_mesh_local_size_x/y/z in
 	// crgpumetal.h - same "no equivalent of reading this out of the bound
-	// pipeline at dispatch time" reasoning as crgpu_command_list_dispatch above.
+	// pipeline at dispatch time" reasoning as crgpu_command_list_dispatch
+	// above: the mesh module's workgroup_size, which module creation
+	// refuses as 0.
 	MTLSize threads_per_mesh_threadgroup = MTLSizeMake(
-	    pipeline_metal->_mesh_local_size_x ? pipeline_metal->_mesh_local_size_x : 1,
-	    pipeline_metal->_mesh_local_size_y ? pipeline_metal->_mesh_local_size_y : 1,
-	    pipeline_metal->_mesh_local_size_z ? pipeline_metal->_mesh_local_size_z : 1);
+	    pipeline_metal->_mesh_local_size_x, pipeline_metal->_mesh_local_size_y, pipeline_metal->_mesh_local_size_z);
 	MTLSize threadgroups_per_grid = MTLSizeMake(group_count_x, group_count_y, group_count_z);
 
-	// No object/task shader (crgpu_graphics_pipeline_desc::task_module isn't
-	// wired to a real pipeline path yet - see crgpu.h) - Metal's own
-	// threadsPerObjectThreadgroup argument is documented as ignored when the
-	// pipeline has no object function, so {1,1,1} is a safe placeholder.
+	// With a task stage (card S93) the grid counts object threadgroups of
+	// the task module's workgroup size; without one Metal ignores
+	// threadsPerObjectThreadgroup, which is then {1,1,1}.
+	const bool has_object                 = pipeline_metal->_object_local_size_x != 0;
+	MTLSize threads_per_object_threadgroup = has_object ? MTLSizeMake(pipeline_metal->_object_local_size_x, pipeline_metal->_object_local_size_y,
+	                                                                  pipeline_metal->_object_local_size_z)
+	                                                    : MTLSizeMake(1, 1, 1);
 	[cmd_list_metal->_active_render_encoder drawMeshThreadgroups:threadgroups_per_grid
-	                                   threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+	                                   threadsPerObjectThreadgroup:threads_per_object_threadgroup
 	                                     threadsPerMeshThreadgroup:threads_per_mesh_threadgroup];
+	return CR_SUCCESS;
 }
 #endif // CRGPU_EXT_MESH_SHADING
 
@@ -1135,31 +1200,35 @@ void crgpu_command_list_set_depth_bounds(
 }
 #endif // CRGPU_EXT_DEPTH_BOUNDS_TEST
 
-void crgpu_command_list_draw_indirect(
+CR_RESULT crgpu_command_list_draw_indirect(
     crgpu_command_list cmd,
     crgpu_buffer buffer,
     uint64_t offset,
     uint32_t draw_count,
     uint32_t stride) {
-	if (!cmd || !buffer || draw_count == 0)
-		return;
+	if (!cmd)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_indirect", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (!buffer)
+		return CR_RESULT_GPU_INVALID_BUFFER;
 	if (CR_STALE(buffer, "crgpu_command_list_draw_indirect", "buffer"))
-		return;
+		return CR_RESULT_GPU_INVALID_BUFFER;
 
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
-	if (draw_count > crgpumetal___max_draw_indirect_count(cmd_list_metal->_parent_allocator->_parent_device))
-		return;
-	if (stride % 4 != 0 || stride < sizeof(crgpu_draw_indirect_args))
-		return;
-	if (!cmd_list_metal->_active_render_encoder)
-		return;
+	crgpu_buffer_metal *buffer_metal         = (crgpu_buffer_metal *)buffer;
+	const CR_RESULT checked                  = crgpu___internal_check_draw_indirect(
+	    cmd_list_metal->_parent_allocator->_desc.type, cmd_list_metal->_active_render_encoder != nil, &cmd_list_metal->_bound, false,
+	    &buffer_metal->_desc, offset, draw_count, stride, (uint32_t)sizeof(crgpu_draw_indirect_args),
+	    crgpumetal___max_draw_indirect_count(cmd_list_metal->_parent_allocator->_parent_device));
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (draw_count == 0)
+		return CR_SUCCESS;
+	// What the record guarantees: a pass's encoder and a pipeline bound in it.
+	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
-	if (!pipeline_metal)
-		return;
-	crgpu_buffer_metal *buffer_metal = (crgpu_buffer_metal *)buffer;
 
 	MTLPrimitiveType primitive_type =
 	    crgpumetal___internal_primitive_type(pipeline_metal->_desc.primitive_topology);
@@ -1176,35 +1245,41 @@ void crgpu_command_list_draw_indirect(
 		    indirectBuffer:buffer_metal->_buffer_mtl
 		    indirectBufferOffset:offset + (uint64_t)i * stride];
 	}
+	return CR_SUCCESS;
 }
 
-void crgpu_command_list_draw_indexed_indirect(
+CR_RESULT crgpu_command_list_draw_indexed_indirect(
     crgpu_command_list cmd,
     crgpu_buffer buffer,
     uint64_t offset,
     uint32_t draw_count,
     uint32_t stride) {
-	if (!cmd || !buffer || draw_count == 0)
-		return;
+	if (!cmd)
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
 	if (CR_STALE(cmd, "crgpu_command_list_draw_indexed_indirect", "cmd"))
-		return;
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	if (!buffer)
+		return CR_RESULT_GPU_INVALID_BUFFER;
 	if (CR_STALE(buffer, "crgpu_command_list_draw_indexed_indirect", "buffer"))
-		return;
+		return CR_RESULT_GPU_INVALID_BUFFER;
 
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
-	if (draw_count > crgpumetal___max_draw_indirect_count(cmd_list_metal->_parent_allocator->_parent_device))
-		return;
-	if (stride % 4 != 0 || stride < sizeof(crgpu_draw_indexed_indirect_args))
-		return;
-	if (!cmd_list_metal->_active_render_encoder)
-		return;
+	crgpu_buffer_metal *buffer_metal         = (crgpu_buffer_metal *)buffer;
+	const CR_RESULT checked                  = crgpu___internal_check_draw_indirect(
+	    cmd_list_metal->_parent_allocator->_desc.type, cmd_list_metal->_active_render_encoder != nil, &cmd_list_metal->_bound, true,
+	    &buffer_metal->_desc, offset, draw_count, stride, (uint32_t)sizeof(crgpu_draw_indexed_indirect_args),
+	    crgpumetal___max_draw_indirect_count(cmd_list_metal->_parent_allocator->_parent_device));
+	if (checked != CR_SUCCESS)
+		return checked;
+	if (draw_count == 0)
+		return CR_SUCCESS;
+	// What the record guarantees: a pass's encoder and a pipeline bound in it.
+	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
-	crgpu_buffer_metal *index_buffer_metal    = cmd_list_metal->_bound_index_buffer;
-	if (!pipeline_metal || !index_buffer_metal)
-		return;
-	crgpu_buffer_metal *buffer_metal = (crgpu_buffer_metal *)buffer;
-	MTLIndexType index_type          = cmd_list_metal->_bound_index_type;
+	crgpu_buffer_metal *index_buffer_metal      = cmd_list_metal->_bound_index_buffer;
+	assert(index_buffer_metal);
+	MTLIndexType index_type = cmd_list_metal->_bound_index_type;
 
 	MTLPrimitiveType primitive_type =
 	    crgpumetal___internal_primitive_type(pipeline_metal->_desc.primitive_topology);
@@ -1218,6 +1293,7 @@ void crgpu_command_list_draw_indexed_indirect(
 		          indirectBuffer:buffer_metal->_buffer_mtl
 		    indirectBufferOffset:offset + (uint64_t)i * stride];
 	}
+	return CR_SUCCESS;
 }
 
 void crgpu_command_list_push_graphics_constants(
@@ -1257,7 +1333,7 @@ void crgpu_command_list_push_graphics_constants(
 		const crgpu_push_constant_range_desc *r = &pipeline_metal->_desc.push_constant_ranges[i];
 		if (r->offset < offset + size && r->offset + r->size > offset)
 			cmd_list_metal->_push_constants_pending_stages |=
-			    r->stage_flags & (CRGPU_SHADER_STAGE_VERTEX | CRGPU_SHADER_STAGE_FRAGMENT | CRGPU_SHADER_STAGE_MESH);
+			    r->stage_flags & (CRGPU_SHADER_STAGE_VERTEX | CRGPU_SHADER_STAGE_FRAGMENT | CRGPU_SHADER_STAGE_MESH | CRGPU_SHADER_STAGE_TASK);
 	}
 }
 

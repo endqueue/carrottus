@@ -74,3 +74,22 @@ bool crgpu_test_metal_format_facts(
 	[all release];
 	return found;
 }
+
+bool crgpu_test_metal_max_buffer_length(
+    const uint8_t adapter_id[16],
+    uint64_t *out_length) {
+	uint64_t registry_id = 0;
+	memcpy(&registry_id, adapter_id, sizeof(registry_id));
+	bool found                  = false;
+	*out_length                 = 0;
+	NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
+	for (id<MTLDevice> device in all) {
+		if (device.registryID == registry_id) {
+			found       = true;
+			*out_length = (uint64_t)device.maxBufferLength;
+			break;
+		}
+	}
+	[all release];
+	return found;
+}

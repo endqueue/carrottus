@@ -138,6 +138,9 @@ static id<MTLBlitCommandEncoder> crgpumetal___internal_ensure_blit_encoder(
 		cmd_list_metal->_active_render_encoder = nil;
 	}
 	crgpumetal___internal_end_active_compute_encoder(cmd_list_metal);
+	// Every caller is a copy or a blit, an event of the record: the compute
+	// encoder, and with it the compute pipeline, has ended.
+	crgpu___bound_compute_break(&cmd_list_metal->_bound);
 
 	// In a pool of its own, as crgpumetal___internal_ensure_compute_encoder
 	// makes its encoder.
@@ -422,6 +425,10 @@ void crgpu_command_list_begin_rendering(
 	// before opening the render encoder below (crgpumetalcommand.m).
 	crgpumetal___internal_end_active_compute_encoder(cmd_metal);
 	crgpumetal___internal_end_active_blit_encoder(cmd_metal);
+	// A new render encoder starts with no pipeline; the compute one ended.
+	crgpu___bound_pass_begin(&cmd_metal->_bound);
+	cmd_metal->_bound_pipeline         = NULL;
+	cmd_metal->_bound_compute_pipeline = NULL;
 
 	// The list's own descriptor, every field this call sets cleared first:
 	// an attachment a pass doesn't name has no texture, and no sample buffer
@@ -559,6 +566,7 @@ void crgpu_command_list_begin_rendering(
 	cmd_metal->_encoder_scissor_rect_count      = 0;
 	memset(cmd_metal->_encoder_vertex_buffers, 0, sizeof(cmd_metal->_encoder_vertex_buffers));
 	memset(cmd_metal->_encoder_vertex_sets, 0, sizeof(cmd_metal->_encoder_vertex_sets));
+	memset(cmd_metal->_encoder_object_sets, 0, sizeof(cmd_metal->_encoder_object_sets));
 	memset(cmd_metal->_encoder_mesh_sets, 0, sizeof(cmd_metal->_encoder_mesh_sets));
 	memset(cmd_metal->_encoder_fragment_sets, 0, sizeof(cmd_metal->_encoder_fragment_sets));
 }

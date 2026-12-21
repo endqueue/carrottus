@@ -154,12 +154,13 @@ CR_RESULT crgpu_shader_module_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_SHADER_MODULE_DESC);
+	const crgpu_shader_module_task_desc *task = NULL;
+	const CR_RESULT base_sr                   = crgpu___internal_shader_module_chain(desc, &task);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_module)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
-	const CR_RESULT desc_sr = crgpu___internal_check_shader_module_desc(desc, device->_features);
+	const CR_RESULT desc_sr = crgpu___internal_check_shader_module_desc(desc, task, device->_features, &device->_adapter->_facts);
 	if (desc_sr != CR_SUCCESS)
 		return desc_sr;
 	if (desc->code_size > SIZE_MAX)
@@ -175,9 +176,11 @@ CR_RESULT crgpu_shader_module_create(
 	CR_BIRTH_IN(module_metal, &device_metal->_quarantine);
 	module_metal->_parent_device = device_metal;
 	module_metal->_desc          = *desc;
-	// The caller's pointers are borrowed for the call: neither is kept.
+	// The caller's pointers are borrowed for the call: none is kept.
+	module_metal->_desc.base.next   = NULL;
 	module_metal->_desc.code        = NULL;
 	module_metal->_desc.entry_point = NULL;
+	module_metal->_payload_size     = task ? task->payload_size : 0;
 	module_metal->_workgroup_size_x = desc->workgroup_size[0];
 	module_metal->_workgroup_size_y = desc->workgroup_size[1];
 	module_metal->_workgroup_size_z = desc->workgroup_size[2];
@@ -322,16 +325,36 @@ static MTLBlendOperation crgpumetal___internal_blend_operation(CRGPU_BLEND_OP op
 	}
 }
 
-// The pipeline's colour attachments, each with its format and blend state
-// (crgpu_graphics_pipeline_desc::color_attachment_formats and
-// blend_attachments). Every format has been checked.
+// CRGPU_COLOR_WRITE_* (Vulkan's and D3D12's bits) as MTLColorWriteMask,
+// whose bits run the other way: red 0x8 to alpha 0x1 (card S89). [mask] was
+// checked to hold no other bit.
+static MTLColorWriteMask crgpumetal___internal_color_write_mask(CRGPU_COLOR_WRITE_MASK mask) {
+	MTLColorWriteMask out = MTLColorWriteMaskNone;
+	if (mask & CRGPU_COLOR_WRITE_R)
+		out |= MTLColorWriteMaskRed;
+	if (mask & CRGPU_COLOR_WRITE_G)
+		out |= MTLColorWriteMaskGreen;
+	if (mask & CRGPU_COLOR_WRITE_B)
+		out |= MTLColorWriteMaskBlue;
+	if (mask & CRGPU_COLOR_WRITE_A)
+		out |= MTLColorWriteMaskAlpha;
+	return out;
+}
+
+// The pipeline's colour attachments, each with its format, blend state and
+// write mask (crgpu_graphics_pipeline_desc::color_attachment_formats and
+// blend_attachments, and [color_write], NULL for every channel). Every
+// format and mask has been checked.
 static void crgpumetal___internal_set_color_attachments(
     MTLRenderPipelineColorAttachmentDescriptorArray *attachments,
-    const crgpu_graphics_pipeline_desc *desc) {
+    const crgpu_graphics_pipeline_desc *desc,
+    const crgpu_graphics_pipeline_color_write_desc *color_write) {
 	for (uint32_t i = 0; i < desc->color_attachment_count; ++i) {
 		MTLRenderPipelineColorAttachmentDescriptor *attachment = attachments[i];
 		const crgpu_blend_attachment_desc *blend             = &desc->blend_attachments[i];
 		attachment.pixelFormat     = crgpumetal___format_info(desc->color_attachment_formats[i])->pixel;
+		// Set every time, not left to Metal's default (all channels).
+		attachment.writeMask       = crgpumetal___internal_color_write_mask(crgpu___internal_color_write_mask(color_write, i));
 		attachment.blendingEnabled = blend->blend_enable;
 		if (blend->blend_enable) {
 			attachment.sourceRGBBlendFactor        = crgpumetal___internal_blend_factor(blend->src_color_blend_factor);
@@ -356,18 +379,30 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		return CR_RESULT_NULL_DESC;
 	const crgpu_graphics_pipeline_stencil_desc *stencil         = NULL;
 	const crgpu_graphics_pipeline_multisample_desc *multisample = NULL;
-	const CR_RESULT base_sr = crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample);
+	const crgpu_graphics_pipeline_color_write_desc *color_write = NULL;
+	const CR_RESULT base_sr = crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample, &color_write);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_pipeline)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
-	if ((!desc->vertex_module && !desc->mesh_module) || !desc->fragment_module)
-		return CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED;
+	// A fragment module wherever the pipeline has a colour attachment (card
+	// S89): without one, fragmentFunction stays nil, Metal's depth-only
+	// pipeline.
+	const CR_RESULT stages_sr = crgpu___internal_check_pipeline_stages(desc);
+	if (stages_sr != CR_SUCCESS)
+		return stages_sr;
 	if (desc->vertex_module && desc->mesh_module)
 		return CR_RESULT_GPU_INVALID_SHADER_STAGE; // Mutually exclusive - see crgpu.h.
 	if (desc->mesh_module && !(device->_features & CRGPU_FEATURE_MESH_SHADING))
 		return CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED;
-	CR_RESULT outputs = crgpu___internal_check_pipeline_outputs(desc, device->_features, &device->_adapter->_facts);
+	// The task stage (card S93): the object function below, with a mesh
+	// stage.
+	const CRGPU_SHADER_STAGE task_stage =
+	    desc->task_module ? ((const crgpu_shader_module_metal *)desc->task_module)->_desc.stage : CRGPU_SHADER_STAGE_NONE;
+	const CR_RESULT task_sr = crgpu___internal_check_pipeline_task(desc, task_stage, device->_features);
+	if (task_sr != CR_SUCCESS)
+		return task_sr;
+	CR_RESULT outputs = crgpu___internal_check_pipeline_outputs(desc, color_write, device->_features, &device->_adapter->_facts);
 	if (outputs != CR_SUCCESS)
 		return outputs;
 	// The stencil state (card A5), after every other check of the desc and
@@ -398,13 +433,18 @@ CR_RESULT crgpu_graphics_pipeline_create(
 
 	crgpu_shader_module_metal *vertex_module_metal   = (crgpu_shader_module_metal *)desc->vertex_module;
 	crgpu_shader_module_metal *mesh_module_metal      = (crgpu_shader_module_metal *)desc->mesh_module;
+	crgpu_shader_module_metal *task_module_metal      = (crgpu_shader_module_metal *)desc->task_module;
 	crgpu_shader_module_metal *fragment_module_metal = (crgpu_shader_module_metal *)desc->fragment_module;
 	if (vertex_module_metal && !vertex_module_metal->_function_mtl)
 		return CR_RESULT_GPU_INVALID_SHADER_MODULE;
 	if (mesh_module_metal && !mesh_module_metal->_function_mtl)
 		return CR_RESULT_GPU_INVALID_SHADER_MODULE;
-	if (!fragment_module_metal->_function_mtl)
+	if (task_module_metal && !task_module_metal->_function_mtl)
 		return CR_RESULT_GPU_INVALID_SHADER_MODULE;
+	if (fragment_module_metal && !fragment_module_metal->_function_mtl)
+		return CR_RESULT_GPU_INVALID_SHADER_MODULE;
+	// nil with no fragment stage (card S89).
+	id<MTLFunction> fragment_function = fragment_module_metal ? fragment_module_metal->_function_mtl : nil;
 
 	// Attachment formats from the format table, as the images rendered to
 	// were made: a pipeline and the textures of its pass always agree.
@@ -445,8 +485,17 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		// crgpu_graphics_pipeline_desc::mesh_module in crgpu.h.
 		MTLMeshRenderPipelineDescriptor *pipeline_desc = [[MTLMeshRenderPipelineDescriptor alloc] init];
 		pipeline_desc.meshFunction                     = mesh_module_metal->_function_mtl;
-		pipeline_desc.fragmentFunction                 = fragment_module_metal->_function_mtl;
-		crgpumetal___internal_set_color_attachments(pipeline_desc.colorAttachments, desc);
+		pipeline_desc.fragmentFunction                 = fragment_function;
+		// The task stage as an object function (card S93): its payload's
+		// bytes as the module stated them, and the mesh grid's limit, the
+		// hardware's 1024 threadgroups (CRGPU_TASK_SHADING_LIMITS), a fact
+		// and not a choice: a grid past it is undefined on every backend.
+		if (task_module_metal) {
+			pipeline_desc.objectFunction                  = task_module_metal->_function_mtl;
+			pipeline_desc.payloadMemoryLength             = task_module_metal->_payload_size;
+			pipeline_desc.maxTotalThreadgroupsPerMeshGrid = device_metal->_adapter->_facts.task_max_mesh_workgroups;
+		}
+		crgpumetal___internal_set_color_attachments(pipeline_desc.colorAttachments, desc, color_write);
 		// One sample without a chained crgpu_graphics_pipeline_multisample_desc
 		// (card A4); its count was checked.
 		pipeline_desc.rasterSampleCount      = multisample ? multisample->sample_count : 1;
@@ -467,10 +516,15 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		                                   reflection:&reflection
 		                                        error:&pipeline_error];
 		// Autoreleased: read now, before anything can release it.
-		pipeline_metal->_non_fragment_set_mask =
-		    reflection ? (crgpumetal___internal_set_mask(reflection.meshBindings) | crgpumetal___internal_set_mask(reflection.objectBindings))
-		               : 0xffffffffu;
-		pipeline_metal->_fragment_set_mask = reflection ? crgpumetal___internal_set_mask(reflection.fragmentBindings) : 0xffffffffu;
+		pipeline_metal->_non_fragment_set_mask = reflection ? crgpumetal___internal_set_mask(reflection.meshBindings) : 0xffffffffu;
+		// The object stage's apart (card S93): a set or the push constants
+		// the mesh function reads and the object function doesn't are never
+		// bound to the object stage. No object function reads none.
+		pipeline_metal->_object_set_mask =
+		    !task_module_metal ? 0 : reflection ? crgpumetal___internal_set_mask(reflection.objectBindings) : 0xffffffffu;
+		// No fragment stage reads no set (card S89).
+		pipeline_metal->_fragment_set_mask =
+		    !fragment_function ? 0 : reflection ? crgpumetal___internal_set_mask(reflection.fragmentBindings) : 0xffffffffu;
 		[pipeline_desc release];
 		if (!pipeline_metal->_render_pipeline_state_mtl) {
 			printf(
@@ -485,7 +539,8 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		}
 		if (!crgpumetal___internal_sets_match(reflection.objectBindings, desc->descriptor_set_layouts, desc->descriptor_set_layout_count) ||
 		    !crgpumetal___internal_sets_match(reflection.meshBindings, desc->descriptor_set_layouts, desc->descriptor_set_layout_count) ||
-		    !crgpumetal___internal_sets_match(reflection.fragmentBindings, desc->descriptor_set_layouts, desc->descriptor_set_layout_count)) {
+		    (fragment_function &&
+		     !crgpumetal___internal_sets_match(reflection.fragmentBindings, desc->descriptor_set_layouts, desc->descriptor_set_layout_count))) {
 			sr = CR_RESULT_GPU_SHADER_LAYOUT_MISMATCH;
 			goto failedattempt;
 		}
@@ -494,6 +549,11 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		pipeline_metal->_mesh_local_size_x   = mesh_module_metal->_workgroup_size_x;
 		pipeline_metal->_mesh_local_size_y   = mesh_module_metal->_workgroup_size_y;
 		pipeline_metal->_mesh_local_size_z   = mesh_module_metal->_workgroup_size_z;
+		if (task_module_metal) {
+			pipeline_metal->_object_local_size_x = task_module_metal->_workgroup_size_x;
+			pipeline_metal->_object_local_size_y = task_module_metal->_workgroup_size_y;
+			pipeline_metal->_object_local_size_z = task_module_metal->_workgroup_size_z;
+		}
 	} else {
 		// Unlike Vulkan's VkPipelineLayout or D3D12's ID3D12RootSignature,
 		// an MTLRenderPipelineState needs no resource-layout object: each
@@ -518,13 +578,13 @@ CR_RESULT crgpu_graphics_pipeline_create(
 
 		MTLRenderPipelineDescriptor *pipeline_desc = [[MTLRenderPipelineDescriptor alloc] init];
 		pipeline_desc.vertexFunction               = vertex_module_metal->_function_mtl;
-		pipeline_desc.fragmentFunction              = fragment_module_metal->_function_mtl;
+		pipeline_desc.fragmentFunction              = fragment_function;
 		pipeline_desc.vertexDescriptor              = vertex_desc;
 		// Metal refuses a pipeline in a layered pass
 		// (crgpu_rendering_begin_desc::layer_count) unless this is given,
 		// and a pipeline isn't created against a pass, so it is always given.
 		pipeline_desc.inputPrimitiveTopology = crgpumetal___internal_topology_class(desc->primitive_topology);
-		crgpumetal___internal_set_color_attachments(pipeline_desc.colorAttachments, desc);
+		crgpumetal___internal_set_color_attachments(pipeline_desc.colorAttachments, desc, color_write);
 		// One sample without a chained crgpu_graphics_pipeline_multisample_desc
 		// (card A4); its count was checked.
 		pipeline_desc.rasterSampleCount      = multisample ? multisample->sample_count : 1;
@@ -547,7 +607,8 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		                              reflection:&reflection
 		                                    error:&pipeline_error];
 		pipeline_metal->_non_fragment_set_mask = reflection ? crgpumetal___internal_set_mask(reflection.vertexBindings) : 0xffffffffu;
-		pipeline_metal->_fragment_set_mask     = reflection ? crgpumetal___internal_set_mask(reflection.fragmentBindings) : 0xffffffffu;
+		pipeline_metal->_fragment_set_mask =
+		    !fragment_function ? 0 : reflection ? crgpumetal___internal_set_mask(reflection.fragmentBindings) : 0xffffffffu;
 		[pipeline_desc release];
 		if (!pipeline_metal->_render_pipeline_state_mtl) {
 			printf(
@@ -561,7 +622,8 @@ CR_RESULT crgpu_graphics_pipeline_create(
 			goto failedattempt;
 		}
 		if (!crgpumetal___internal_sets_match(reflection.vertexBindings, desc->descriptor_set_layouts, desc->descriptor_set_layout_count) ||
-		    !crgpumetal___internal_sets_match(reflection.fragmentBindings, desc->descriptor_set_layouts, desc->descriptor_set_layout_count)) {
+		    (fragment_function &&
+		     !crgpumetal___internal_sets_match(reflection.fragmentBindings, desc->descriptor_set_layouts, desc->descriptor_set_layout_count))) {
 			sr = CR_RESULT_GPU_SHADER_LAYOUT_MISMATCH;
 			goto failedattempt;
 		}

@@ -223,12 +223,13 @@ CR_RESULT crgpu_shader_module_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_SHADER_MODULE_DESC);
+	const crgpu_shader_module_task_desc *task = NULL;
+	const CR_RESULT base_sr                   = crgpu___internal_shader_module_chain(desc, &task);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_module)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
-	const CR_RESULT desc_sr = crgpu___internal_check_shader_module_desc(desc, device->_features);
+	const CR_RESULT desc_sr = crgpu___internal_check_shader_module_desc(desc, task, device->_features, &device->_adapter->_facts);
 	if (desc_sr != CR_SUCCESS)
 		return desc_sr;
 	const CR_RESULT entry_sr = crgpuvulkan___find_entry_point(
@@ -241,6 +242,7 @@ CR_RESULT crgpu_shader_module_create(
 	CR_BIRTH_IN(&result, &device->_shared->quarantine);
 	result._device                      = *((crgpu_device_vulkan *)device);
 	result._stage_vk = crgpuvulkan___shader_stage_flag_internal(desc->stage);
+	result._stage    = desc->stage;
 	result._entry_point = cr_string_copy(&result.head.allocator, desc->entry_point);
 	if (!result._entry_point)
 		return CR_RESULT_OUT_OF_MEMORY;
@@ -300,25 +302,34 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const crgpu_graphics_pipeline_stencil_desc *stencil         = NULL;
-	const crgpu_graphics_pipeline_multisample_desc *multisample = NULL;
-	const CR_RESULT base_sr = crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample);
+	const crgpu_graphics_pipeline_stencil_desc *stencil          = NULL;
+	const crgpu_graphics_pipeline_multisample_desc *multisample  = NULL;
+	const crgpu_graphics_pipeline_color_write_desc *color_write  = NULL;
+	const CR_RESULT base_sr = crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample, &color_write);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_pipeline)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 
-	// Validate: at minimum a fragment shader plus either a vertex module
-	// (classic pipeline) or a mesh module (CRGPU_EXT_MESH_SHADING - mesh
-	// pipelines have no vertex-fetch/input-assembly stage at all, see
-	// crgpu.h) is required. The two are mutually exclusive.
-	if ((!desc->vertex_module && !desc->mesh_module) || !desc->fragment_module)
-		return CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED;
+	// Either a vertex module (classic pipeline) or a mesh module
+	// (CRGPU_EXT_MESH_SHADING - mesh pipelines have no vertex-fetch/input-
+	// assembly stage at all, see crgpu.h), never both; a fragment module
+	// wherever the pipeline has a colour attachment (card S89).
+	const CR_RESULT stages_sr = crgpu___internal_check_pipeline_stages(desc);
+	if (stages_sr != CR_SUCCESS)
+		return stages_sr;
 	if (desc->vertex_module && desc->mesh_module)
 		return CR_RESULT_GPU_INVALID_SHADER_STAGE;
 	if (desc->mesh_module && !(device->_features & CRGPU_FEATURE_MESH_SHADING))
 		return CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED;
-	CR_RESULT outputs = crgpu___internal_check_pipeline_outputs(desc, device->_features, &device->_adapter->_facts);
+	// The task stage (card S93): needs a mesh stage, a task module and the
+	// feature, which enables taskShader on the device.
+	const CRGPU_SHADER_STAGE task_stage =
+	    desc->task_module ? ((const crgpu_shader_module_vulkan *)desc->task_module)->_stage : CRGPU_SHADER_STAGE_NONE;
+	const CR_RESULT task_sr = crgpu___internal_check_pipeline_task(desc, task_stage, device->_features);
+	if (task_sr != CR_SUCCESS)
+		return task_sr;
+	CR_RESULT outputs = crgpu___internal_check_pipeline_outputs(desc, color_write, device->_features, &device->_adapter->_facts);
 	if (outputs != CR_SUCCESS)
 		return outputs;
 	if (stencil) {
@@ -370,7 +381,7 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		stage_count++;
 	}
 
-	// Optional task (amplification) stage - mesh pipeline only
+	// The task stage, before the mesh stage it launches (card S93).
 	if (desc->task_module) {
 		crgpu_shader_module_vulkan *task =
 		    (crgpu_shader_module_vulkan *)desc->task_module;
@@ -396,8 +407,9 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		stage_count++;
 	}
 
-	// Fragment stage (required for graphics pipelines)
-	{
+	// Fragment stage, left out of pStages for a pipeline with none (card
+	// S89): depth and stencil still tested and written.
+	if (desc->fragment_module) {
 		crgpu_shader_module_vulkan *frag =
 		    (crgpu_shader_module_vulkan *)desc->fragment_module;
 		shader_stages[stage_count].sType =
@@ -581,8 +593,8 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	for (uint32_t i = 0; i < desc->color_attachment_count; ++i) {
 		const crgpu_blend_attachment_desc *ba = &desc->blend_attachments[i];
 		VkPipelineColorBlendAttachmentState *out = &colorBlendAttachments[i];
-		out->colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-		                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+		// CRGPU_COLOR_WRITE_* is VkColorComponentFlags' bits (card S89).
+		out->colorWriteMask = (VkColorComponentFlags)crgpu___internal_color_write_mask(color_write, i);
 		out->blendEnable = ba->blend_enable ? VK_TRUE : VK_FALSE;
 		if (ba->blend_enable) {
 			out->srcColorBlendFactor = crgpuvulkan___blend_factor(ba->src_color_blend_factor);

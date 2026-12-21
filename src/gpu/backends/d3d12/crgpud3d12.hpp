@@ -370,6 +370,9 @@ typedef struct crgpu_command_list_t {
 	cr_object_head head;
 	crgpu_command_allocator_d3d12 *_allocator;
 	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList10> _d3d_cmd_list;
+	// What a draw or dispatch reads (crgpushared.h, cards S55 and S56),
+	// beside the list every draw already loads.
+	crgpu___bound_state _bound;
 
 	// Persistent RTV/DSV heaps reused across crgpu_command_list_begin_rendering
 	// calls instead of allocating a new descriptor heap every render pass.
@@ -415,6 +418,9 @@ typedef struct crgpu_command_list_t {
 		D3D12_BARRIER_LAYOUT src_layout;
 		D3D12_BARRIER_LAYOUT dst_layout;
 		bool depth;
+		// The destination is a simultaneous-access image (card S94): its
+		// barriers keep COMMON.
+		bool dst_simultaneous;
 		DXGI_FORMAT format;
 		D3D12_RESOLVE_MODE mode;
 	} _resolves[CRGPU_MAX_COLOR_ATTACHMENTS + 1];
@@ -547,6 +553,11 @@ typedef struct crgpu_image_t {
 	// Samples a pixel (crgpu_image_multisample_desc, card A4; 1 without one,
 	// and for a swap chain's back buffer).
 	uint32_t _sample_count = 1;
+	// Created with D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, for a
+	// crgpu_resource_queue_kinds_desc (card S94): its layout is COMMON for
+	// its whole life (the enhanced barriers' rule), so its barriers name
+	// COMMON on both sides (crgpud3d12renderpass.cpp).
+	bool _simultaneous = false;
 	Microsoft::WRL::ComPtr<ID3D12Resource2> _d3d_resource;
 	D3D12_RESOURCE_DESC _d3d_resource_desc;
 	// No layout of its own (card S108): every barrier takes the caller's
@@ -608,10 +619,14 @@ CR_RESULT crgpu_d3d12_check_image_desc(
     const crgpu___adapter_facts *adapter,
     const crgpu_image_desc *desc,
     uint32_t sample_count);
-// The D3D12_RESOURCE_DESC of an image of [desc] of [sample_count] samples.
+// The D3D12_RESOURCE_DESC of an image of [desc] of [sample_count] samples,
+// with D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS where [simultaneous]
+// (a crgpu_resource_queue_kinds_desc chained, card S94; never a depth or
+// multisampled image, which the shared checks refuse first).
 CR_RESULT crgpu_d3d12_create_resource_desc_from_image(
     const crgpu_image_desc *desc,
     uint32_t sample_count,
+    bool simultaneous,
     D3D12_RESOURCE_DESC *out_d3d_resource_desc);
 // [desc] as the D3D12_RESOURCE_DESC1 that CreateCommittedResource3,
 // CreatePlacedResource2 and GetResourceAllocationInfo3 take (card S108: an
@@ -751,6 +766,14 @@ typedef struct crgpu_descriptor_set_layout_t {
 	// Its CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC bindings (card A3):
 	// root constant buffer views, no slot in a heap.
 	crgpu___dynamic_layout _dynamic;
+	// Its bindings with immutable samplers (card S90), which take no
+	// sampler slot in a heap, and their static samplers, every listed
+	// binding's elements in turn, RegisterSpace 0 here: the root signature
+	// builder sets each to its set's index. nullptr and 0 when it has none;
+	// freed with the layout.
+	crgpu___immutable_bindings _immutable;
+	D3D12_STATIC_SAMPLER_DESC *_static_samplers;
+	uint32_t _static_sampler_count;
 } crgpu_descriptor_set_layout_d3d12;
 
 typedef struct crgpu_descriptor_pool_t {

@@ -45,7 +45,12 @@ static D3D12_HEAP_FLAGS crgpu_d3d12_heap_class_flags(CRGPU_HEAP_RESOURCE_CLASS r
 // crgpu_buffer_create_placed make after their argument checks.
 static CR_RESULT crgpu_d3d12_check_buffer_placement(
     crgpu_heap heap,
-    const crgpu_buffer_desc *desc) {
+    const crgpu_buffer_desc *desc,
+    const crgpu_resource_queue_kinds_desc *kinds) {
+	const CR_RESULT kinds_sr = crgpu___internal_check_queue_kinds(kinds, heap->_device->_cmd_queue_count_direct,
+	                                                              heap->_device->_cmd_queue_count_compute, heap->_device->_cmd_queue_count_copy);
+	if (kinds_sr != CR_SUCCESS)
+		return kinds_sr;
 	const CR_RESULT sr = crgpu_d3d12_check_buffer_desc(heap->_device->_features, desc);
 	if (sr != CR_SUCCESS)
 		return sr;
@@ -60,7 +65,14 @@ static CR_RESULT crgpu_d3d12_check_buffer_placement(
 static CR_RESULT crgpu_d3d12_check_image_placement(
     crgpu_heap heap,
     const crgpu_image_desc *desc,
-    uint32_t sample_count) {
+    uint32_t sample_count,
+    const crgpu_resource_queue_kinds_desc *kinds) {
+	CR_RESULT kinds_sr = crgpu___internal_check_queue_kinds(kinds, heap->_device->_cmd_queue_count_direct,
+	                                                        heap->_device->_cmd_queue_count_compute, heap->_device->_cmd_queue_count_copy);
+	if (kinds_sr == CR_SUCCESS)
+		kinds_sr = crgpu___internal_check_image_queue_kinds(kinds, desc, sample_count);
+	if (kinds_sr != CR_SUCCESS)
+		return kinds_sr;
 	const CR_RESULT sr = crgpu_d3d12_check_image_desc(heap->_device->_features, &heap->_device->_adapter->_facts, desc, sample_count);
 	if (sr != CR_SUCCESS)
 		return sr;
@@ -229,7 +241,8 @@ CR_RESULT crgpu_heap_get_buffer_placement_requirements(
 		return CR_RESULT_GPU_INVALID_HEAP;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT desc_base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUFFER_DESC);
+	const crgpu_resource_queue_kinds_desc *kinds = nullptr;
+	const CR_RESULT desc_base_sr                 = crgpu___internal_buffer_chain(desc, &kinds);
 	if (desc_base_sr != CR_SUCCESS)
 		return desc_base_sr;
 	if (!out_requirements)
@@ -237,7 +250,7 @@ CR_RESULT crgpu_heap_get_buffer_placement_requirements(
 	const CR_RESULT out_requirements_base_sr = cr_struct_out_check(&out_requirements->base, CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS);
 	if (out_requirements_base_sr != CR_SUCCESS)
 		return out_requirements_base_sr;
-	const CR_RESULT sr = crgpu_d3d12_check_buffer_placement(heap, desc);
+	const CR_RESULT sr = crgpu_d3d12_check_buffer_placement(heap, desc, kinds);
 	if (sr != CR_SUCCESS)
 		return sr;
 	const D3D12_RESOURCE_DESC d3dDesc = crgpu_d3d12_create_resource_desc_from_buffer(desc);
@@ -254,8 +267,9 @@ CR_RESULT crgpu_heap_get_image_placement_requirements(
 		return CR_RESULT_GPU_INVALID_HEAP;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	uint32_t sample_count        = 1;
-	const CR_RESULT desc_base_sr = crgpu___internal_image_chain(desc, &sample_count);
+	uint32_t sample_count                        = 1;
+	const crgpu_resource_queue_kinds_desc *kinds = nullptr;
+	const CR_RESULT desc_base_sr                 = crgpu___internal_image_chain(desc, &sample_count, &kinds);
 	if (desc_base_sr != CR_SUCCESS)
 		return desc_base_sr;
 	if (!out_requirements)
@@ -263,11 +277,11 @@ CR_RESULT crgpu_heap_get_image_placement_requirements(
 	const CR_RESULT out_requirements_base_sr = cr_struct_out_check(&out_requirements->base, CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS);
 	if (out_requirements_base_sr != CR_SUCCESS)
 		return out_requirements_base_sr;
-	CR_RESULT sr = crgpu_d3d12_check_image_placement(heap, desc, sample_count);
+	CR_RESULT sr = crgpu_d3d12_check_image_placement(heap, desc, sample_count, kinds);
 	if (sr != CR_SUCCESS)
 		return sr;
 	D3D12_RESOURCE_DESC d3dDesc = {};
-	sr = crgpu_d3d12_create_resource_desc_from_image(desc, sample_count, &d3dDesc);
+	sr = crgpu_d3d12_create_resource_desc_from_image(desc, sample_count, kinds != nullptr, &d3dDesc);
 	if (sr != CR_SUCCESS)
 		return sr;
 	return crgpu_d3d12_image_placement_requirements(heap, &d3dDesc, out_requirements);
@@ -284,12 +298,13 @@ CR_RESULT crgpu_buffer_create_placed(
 		return CR_RESULT_GPU_INVALID_HEAP;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUFFER_DESC);
+	const crgpu_resource_queue_kinds_desc *kinds = nullptr;
+	const CR_RESULT base_sr                      = crgpu___internal_buffer_chain(desc, &kinds);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_buffer)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
-	CR_RESULT sr = crgpu_d3d12_check_buffer_placement(heap, desc);
+	CR_RESULT sr = crgpu_d3d12_check_buffer_placement(heap, desc, kinds);
 	if (sr != CR_SUCCESS)
 		return sr;
 
@@ -310,6 +325,7 @@ CR_RESULT crgpu_buffer_create_placed(
 	CR_BIRTH_IN(buffer, &heap->_device->_quarantine);
 	buffer->_device            = heap->_device;
 	buffer->_desc              = *desc;
+	buffer->_desc.base         = cr_struct_base(CR_STRUCT_TYPE_GPU_BUFFER_DESC);
 	buffer->_d3d_resource_desc = d3dDesc;
 	// In layout UNDEFINED, as a committed buffer (crgpu_buffer_create, card
 	// S109).
@@ -351,13 +367,14 @@ CR_RESULT crgpu_image_create_placed(
 		return CR_RESULT_GPU_INVALID_HEAP;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	uint32_t sample_count   = 1;
-	const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count);
+	uint32_t sample_count                        = 1;
+	const crgpu_resource_queue_kinds_desc *kinds = nullptr;
+	const CR_RESULT base_sr                      = crgpu___internal_image_chain(desc, &sample_count, &kinds);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_image)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
-	CR_RESULT sr = crgpu_d3d12_check_image_placement(heap, desc, sample_count);
+	CR_RESULT sr = crgpu_d3d12_check_image_placement(heap, desc, sample_count, kinds);
 	if (sr != CR_SUCCESS)
 		return sr;
 	sr = crgpu___internal_check_image_size(&heap->_device->_adapter->_facts.properties, desc);
@@ -365,7 +382,7 @@ CR_RESULT crgpu_image_create_placed(
 		return sr;
 
 	D3D12_RESOURCE_DESC d3dDesc = {};
-	sr = crgpu_d3d12_create_resource_desc_from_image(desc, sample_count, &d3dDesc);
+	sr = crgpu_d3d12_create_resource_desc_from_image(desc, sample_count, kinds != nullptr, &d3dDesc);
 	if (sr != CR_SUCCESS)
 		return sr;
 	crgpu_placement_requirements placement;
@@ -386,6 +403,7 @@ CR_RESULT crgpu_image_create_placed(
 	image->_desc              = *desc;
 	image->_desc.base         = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_DESC);
 	image->_sample_count      = sample_count;
+	image->_simultaneous      = kinds != nullptr;
 	image->_d3d_resource_desc = d3dDesc;
 
 	// The initial layout (COMMON: see crgpu_image_create) and optimized

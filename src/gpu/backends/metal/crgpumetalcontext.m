@@ -88,6 +88,10 @@ static void crgpumetal___internal_read_adapter_facts(crgpu_adapter_metal *adapte
 	// The offsets go in one buffer of 4 bytes each; Vulkan's guaranteed
 	// least, for one answer across Apple GPUs (card A3).
 	properties->max_dynamic_uniform_buffers = 8;
+	// One binding's most bytes (card S96): Metal binds a buffer and an
+	// offset, with no smaller limit on a constant buffer than the buffer's.
+	properties->max_uniform_buffer_range = (uint64_t)mtl.maxBufferLength;
+	properties->max_storage_buffer_range = (uint64_t)mtl.maxBufferLength;
 	// Every Metal 3 GPU has the three depth resolve filters (card A4).
 	properties->depth_resolve_modes = CRGPU_RESOLVE_MODE_SAMPLE_ZERO | CRGPU_RESOLVE_MODE_MIN | CRGPU_RESOLVE_MODE_MAX;
 
@@ -119,6 +123,9 @@ static void crgpumetal___internal_read_adapter_facts(crgpu_adapter_metal *adapte
 	// The Source1 blend factors (macOS 10.12, iOS 11): on every GPU this
 	// backend lists, with nothing to read (card S50).
 	features |= CRGPU_FEATURE_DUAL_SOURCE_BLEND;
+	// recommendedMaxWorkingSetSize and currentAllocatedSize, on every GPU
+	// this backend lists (card S92).
+	features |= CRGPU_FEATURE_MEMORY_BUDGET;
 	// A pass's timestamps are samples of the timestamp counter set at its
 	// stage boundaries.
 	id<MTLCounterSet> timestamp_counter_set = crgpumetal___internal_timestamp_counter_set(mtl);
@@ -134,8 +141,11 @@ static void crgpumetal___internal_read_adapter_facts(crgpu_adapter_metal *adapte
 	// family includes the ones before it, so Apple1 is every Apple GPU.
 	if ([mtl supportsFamily:MTLGPUFamilyApple1])
 		features |= CRGPU_FEATURE_MAPPABLE_HEAPS;
-	// Metal 3 mesh shading, on every GPU this backend lists.
+	// Metal 3 mesh shading, on every GPU this backend lists, and its object
+	// functions with it (card S93: both shader routes make one from a task
+	// entry point).
 	features |= CRGPU_FEATURE_MESH_SHADING;
+	features |= CRGPU_FEATURE_TASK_SHADING;
 	// setDepthTestMinBound:maxBound: is MTLGPUFamilyApple10 only.
 	if ([mtl supportsFamily:MTLGPUFamilyApple10])
 		features |= CRGPU_FEATURE_DEPTH_BOUNDS_TEST;
@@ -190,6 +200,12 @@ static void crgpumetal___internal_read_adapter_facts(crgpu_adapter_metal *adapte
 	facts->mesh_max_output_vertices       = 256;
 	facts->mesh_max_output_primitives     = 256;
 	facts->mesh_max_workgroup_invocations = 1024;
+	// Object functions (card S93), Apple's "Metal Feature Set Tables": a
+	// payload of at most 16384 bytes, an object threadgroup of at most 1024
+	// threads, a mesh grid of at most 1024 threadgroups.
+	facts->task_max_payload_size          = 16384;
+	facts->task_max_workgroup_invocations = 1024;
+	facts->task_max_mesh_workgroups       = 1024;
 }
 
 static void crgpumetal___internal_destroy_adapters(crgpu_instance_metal *instance) {
@@ -524,6 +540,24 @@ CRGPU_FEATURES crgpu_device_get_features(crgpu_device device) {
 	if (!device) return 0;
 	if (CR_STALE(device, "crgpu_device_get_features", "device")) return 0;
 	return device->_features;
+}
+
+CR_RESULT crgpu_device_get_memory_budget(
+    crgpu_device device,
+    CRGPU_MEMORY_BUDGET *out_budget) {
+	if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_device_get_memory_budget", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT check = crgpu___internal_check_memory_budget(device->_features, out_budget);
+	if (check != CR_SUCCESS) return check;
+	// Two properties, safe from any thread (the header's Thread: line), and
+	// nothing autoreleased. All of Metal's memory is one number each, read
+	// into local; nothing describes the system memory a GPU with its own
+	// reaches, so non-local stays 0.
+	CRGPU_MEMORY_BUDGET read = {0};
+	read.local_budget        = device->_device_mtl.recommendedMaxWorkingSetSize;
+	read.local_usage         = device->_device_mtl.currentAllocatedSize;
+	crgpu___internal_put_memory_budget(out_budget, &read);
+	return CR_SUCCESS;
 }
 
 CRGPU_NATIVE_API crgpu_instance_get_native_gpu_api(crgpu_instance instance) {

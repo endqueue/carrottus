@@ -581,9 +581,10 @@ typedef uint64_t CRGPU_FEATURES;
  * tier 3. Metal: never (CRGPU_EXT_BINDLESS is 0). */
 #define CRGPU_FEATURE_BINDLESS (UINT64_C(1) << 8)
 /** Mesh-shader pipelines and crgpu_command_list_dispatch_mesh()
- * (CRGPU_EXT_MESH_SHADING); a pipeline, and a mesh or task shader module,
- * is refused with CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED (on Vulkan the
- * module's SPIR-V is itself outside the rules without the extension).
+ * (CRGPU_EXT_MESH_SHADING); a pipeline, and a mesh shader module, is
+ * refused with CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED (on Vulkan the
+ * module's SPIR-V is itself outside the rules without the extension). The
+ * task stage is CRGPU_FEATURE_TASK_SHADING's.
  * Vulkan: `VK_EXT_mesh_shader` with `meshShader`. D3D12:
  * `D3D12_FEATURE_DATA_D3D12_OPTIONS7::MeshShaderTier`.
  * Metal: every adapter. */
@@ -664,6 +665,35 @@ typedef uint64_t CRGPU_FEATURES;
  * `VkPhysicalDeviceLimits::maxFragmentDualSrcAttachments` 1 or more, enabled
  * with it. D3D12 and Metal: every adapter. Since 0.4.0. */
 #define CRGPU_FEATURE_DUAL_SOURCE_BLEND (UINT64_C(1) << 19)
+/** The two indirect draws whose number of draws the GPU reads from a count
+ * buffer (CRGPU_EXT_DRAW_INDIRECT_COUNT):
+ * crgpu_command_list_draw_indirect_count() and
+ * crgpu_command_list_draw_indexed_indirect_count(), each refused with
+ * CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED on a device created
+ * without it. Vulkan: `VkPhysicalDeviceVulkan12Features::drawIndirectCount`,
+ * enabled with it. D3D12: every adapter. Metal: never (the EXT is 0).
+ * Since 0.7.0. */
+#define CRGPU_FEATURE_DRAW_INDIRECT_COUNT (UINT64_C(1) << 20)
+/** crgpu_device_get_memory_budget(); refused with
+ * CR_RESULT_GPU_FEATURE_NOT_SUPPORTED on a device created without it.
+ * Vulkan: the physical device lists `VK_EXT_memory_budget`, which is enabled
+ * with it. D3D12: every adapter (`IDXGIAdapter3::QueryVideoMemoryInfo`).
+ * Metal: every adapter (`MTLDevice.recommendedMaxWorkingSetSize` and
+ * `currentAllocatedSize`). Since 0.7.0. */
+#define CRGPU_FEATURE_MEMORY_BUDGET (UINT64_C(1) << 21)
+/** Task shaders (D3D12's amplification shaders, Metal's object shaders):
+ * crgpu_graphics_pipeline_desc::task_module and a module of
+ * CRGPU_SHADER_STAGE_TASK, each refused with CR_RESULT_GPU_FEATURE_NOT_SUPPORTED
+ * on a device created without it. Reported only beside
+ * CRGPU_FEATURE_MESH_SHADING, and a device desc asking for it without
+ * CRGPU_FEATURE_MESH_SHADING is refused with
+ * CR_RESULT_GPU_FEATURE_NOT_SUPPORTED. Its limits are
+ * CRGPU_TASK_SHADING_LIMITS. Since 0.7.0.
+ * Vulkan: `VK_EXT_mesh_shader` with `taskShader` (enabled with
+ * `meshShader`). D3D12: every adapter with CRGPU_FEATURE_MESH_SHADING
+ * (mesh shader tier 1 includes amplification shaders). Metal: every
+ * adapter with CRGPU_FEATURE_MESH_SHADING (an object function). */
+#define CRGPU_FEATURE_TASK_SHADING (UINT64_C(1) << 22)
 
 /** @brief The kinds of queue, as bits, for CRGPU_QUEUE_POOL. */
 typedef uint32_t CRGPU_QUEUE_KINDS;
@@ -694,6 +724,10 @@ enum {
 
 /**
  * @brief One pool of queues, as CRGPU_ADAPTER_PROPERTIES lists them.
+ *
+ * A resource is used on queues of one kind unless it was created with a
+ * crgpu_resource_queue_kinds_desc; kinds in one pool share a Vulkan family,
+ * and sharing among them costs nothing (card S94).
  */
 /* Frozen: an array element, an element of the adapter's array CRGPU_ADAPTER_PROPERTIES points to. It never changes; a new need gets a new type. */
 typedef struct CRGPU_QUEUE_POOL {
@@ -774,14 +808,15 @@ enum {
  *
  * Facts only: nothing here is chosen. Limits that only matter with a feature
  * are in structs chained onto `base.next` (CRGPU_MESH_SHADING_LIMITS,
- * CRGPU_BINDLESS_LIMITS), each declared only where its CRGPU_EXT_* macro
+ * CRGPU_TASK_SHADING_LIMITS, CRGPU_BINDLESS_LIMITS), each declared only where its CRGPU_EXT_* macro
  * is 1, and all 0 when the adapter lacks the feature. A limit counts only on
  * a device created with its feature.
  */
 typedef struct CRGPU_ADAPTER_PROPERTIES {
 	/** `type` is CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES; `next` may chain
-	 * CRGPU_MESH_SHADING_LIMITS, CRGPU_BINDLESS_LIMITS and
-	 * CRGPU_RAY_QUERY_LIMITS, each at most once, in any order. The caller builds the chain and sets each type;
+	 * CRGPU_MESH_SHADING_LIMITS, CRGPU_TASK_SHADING_LIMITS (since 0.7.0),
+	 * CRGPU_BINDLESS_LIMITS and CRGPU_RAY_QUERY_LIMITS, each at most once,
+	 * in any order. The caller builds the chain and sets each type;
 	 * Carrottus GPU fills in the rest. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE_OUT base;
 	/** The adapter's name, null-terminated. */
@@ -828,6 +863,9 @@ typedef struct CRGPU_ADAPTER_PROPERTIES {
 	 * the heaps flagged `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`, which is nonzero
 	 * on an integrated GPU too. Metal: `recommendedMaxWorkingSetSize` on a
 	 * GPU without unified memory, 0 on one with it.
+	 *
+	 * A size, read once when the instance was created: not what the process
+	 * may use now, which crgpu_device_get_memory_budget() reports.
 	 */
 	uint64_t dedicated_video_memory;
 	/**
@@ -844,6 +882,9 @@ typedef struct CRGPU_ADAPTER_PROPERTIES {
 	 * heaps not flagged `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`. Metal:
 	 * `recommendedMaxWorkingSetSize` on a GPU with unified memory, 0 on one
 	 * without.
+	 *
+	 * A size, read once when the instance was created: not what the process
+	 * may use now, which crgpu_device_get_memory_budget() reports.
 	 */
 	uint64_t shared_system_memory;
 	/**
@@ -884,10 +925,13 @@ typedef struct CRGPU_ADAPTER_PROPERTIES {
 	uint32_t storage_buffer_offset_alignment;
 	/**
 	 * The largest `draw_count` crgpu_command_list_draw_indirect() and
-	 * crgpu_command_list_draw_indexed_indirect() take in one call, on a device
+	 * crgpu_command_list_draw_indexed_indirect() take in one call, and the
+	 * largest `max_draw_count` crgpu_command_list_draw_indirect_count() and
+	 * crgpu_command_list_draw_indexed_indirect_count() take, on a device
 	 * created with CRGPU_FEATURE_MULTI_DRAW_INDIRECT; 1 on one without,
 	 * whatever this says. A call with a larger count records nothing; split
-	 * it into calls at advancing offsets.
+	 * it into calls at advancing offsets. A count draw's maximum held to it
+	 * keeps the count the GPU reads within Vulkan's limit too.
 	 *
 	 * Vulkan: `VkPhysicalDeviceLimits::maxDrawIndirectCount`. D3D12 and
 	 * Metal: UINT32_MAX.
@@ -1016,6 +1060,36 @@ typedef struct CRGPU_ADAPTER_PROPERTIES {
 	 * GPU has the three depth resolve filters).
 	 */
 	CRGPU_RESOLVE_MODES depth_resolve_modes;
+	/**
+	 * The most bytes one uniform buffer binding may cover: the effective
+	 * range of a CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER or
+	 * _UNIFORM_BUFFER_DYNAMIC write (crgpu_descriptor_buffer_info::range,
+	 * or, for a range of 0, the buffer's size less the offset).
+	 * crgpu_device_update_descriptor_sets() refuses a larger one. At least
+	 * 16384 on every adapter Carrottus GPU lists.
+	 *
+	 * The one limit on a uniform binding that differs by an order of
+	 * magnitude between drivers (64 KiB on D3D12 and many Vulkan drivers,
+	 * 4 GiB on others), which a caller sizing one buffer for many objects
+	 * reads.
+	 *
+	 * Vulkan: `VkPhysicalDeviceLimits::maxUniformBufferRange`. D3D12: 65536
+	 * (`D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT` x 16). Metal:
+	 * `MTLDevice.maxBufferLength` (no smaller limit on a `constant`
+	 * buffer). Card S96. Since 0.7.0.
+	 */
+	uint64_t max_uniform_buffer_range;
+	/**
+	 * The most bytes one storage buffer binding may cover: the effective
+	 * range of a CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER write (its `range`,
+	 * or, for a range of 0, the buffer's size less the offset).
+	 * crgpu_device_update_descriptor_sets() refuses a larger one.
+	 *
+	 * Vulkan: `VkPhysicalDeviceLimits::maxStorageBufferRange`. D3D12: a raw
+	 * view's element limit, 2^27 elements of 4 bytes (512 MiB). Metal:
+	 * `MTLDevice.maxBufferLength`. Card S96. Since 0.7.0.
+	 */
+	uint64_t max_storage_buffer_range;
 } CRGPU_ADAPTER_PROPERTIES;
 
 /**
@@ -1405,7 +1479,8 @@ typedef struct crgpu_device_desc {
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_device` is NULL.
  * @retval CR_RESULT_GPU_FEATURE_NOT_SUPPORTED A bit of
  *         `desc->required_features` is not in the adapter's
- *         `supported_features`.
+ *         `supported_features`; or CRGPU_FEATURE_TASK_SHADING is asked for
+ *         without CRGPU_FEATURE_MESH_SHADING (since 0.7.0).
  * @retval CR_RESULT_ZERO_SIZE The three queue counts are all 0.
  * @retval CR_RESULT_GPU_TOO_MANY_QUEUES The counts of the kinds one of the
  *         adapter's pools serves add up to more than its `max_queues`.
@@ -1469,6 +1544,116 @@ crgpu_adapter crgpu_device_get_adapter(crgpu_device device);
 CRGPU_FEATURES crgpu_device_get_features(crgpu_device device);
 
 /**
+ * @brief How much memory the graphics API offers the process on a device's
+ * GPU, and how much the process uses, for each of the two segments.
+ *
+ * Filled in by crgpu_device_get_memory_budget(). Facts only, read from the
+ * graphics API at the call: Carrottus GPU computes nothing but the sums
+ * named below, keeps nothing between calls, and acts on none of it. An
+ * allocation over the budget is not refused by Carrottus GPU; what the
+ * graphics API then does (demote, page, fail) is the graphics API's.
+ *
+ * **Local** is the GPU's own memory: what a CRGPU_MEMORY_KIND_DEVICE buffer
+ * or image is allocated from. **Non-local** is system memory the GPU reaches
+ * across the bus: where CRGPU_MEMORY_KIND_UPLOAD and _READBACK live on an
+ * adapter with memory of its own.
+ *
+ * On an adapter with CRGPU_ADAPTER_PROPERTIES::unified_memory both segments
+ * are system memory, and how the two are split is the graphics API's: D3D12
+ * and Metal report all of it as local, with non-local 0; Vulkan reports its
+ * heaps as the driver flags them, which may put part in each. A caller on
+ * such an adapter budgets against the sum.
+ *
+ * A usage may be above its budget: the budget moves as other processes use
+ * the GPU, and the process may already be over it when it shrinks.
+ *
+ * Every value is in bytes. A segment the graphics API reports nothing for
+ * is 0 in both its fields, never estimated: non-local on D3D12 and Metal
+ * over unified memory, and non-local on Metal over a GPU with memory of its
+ * own (Metal has no query for it).
+ */
+typedef struct CRGPU_MEMORY_BUDGET {
+	/** `type` is CR_STRUCT_TYPE_GPU_MEMORY_BUDGET; `next` is NULL (no
+	 * struct is chained onto it yet; anything there is refused). The caller
+	 * sets the type; Carrottus GPU fills in the rest. See CR_STRUCT_BASE. */
+	CR_STRUCT_BASE_OUT base;
+	/** Bytes of local memory the process may use before the graphics API
+	 * starts demoting or failing its allocations, as the API estimates it
+	 * now. Vulkan: the sum of `heapBudget` over the heaps flagged
+	 * `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`. D3D12: `Budget` of
+	 * `DXGI_MEMORY_SEGMENT_GROUP_LOCAL`. Metal:
+	 * `recommendedMaxWorkingSetSize`. */
+	uint64_t local_budget;
+	/** Bytes of local memory the process uses now. Vulkan: the sum of
+	 * `heapUsage` over the same heaps (the process's, every device on the
+	 * GPU included). D3D12: `CurrentUsage` of the local group (the
+	 * process's). Metal: `currentAllocatedSize` (this device's MTLDevice
+	 * object's, in the process). */
+	uint64_t local_usage;
+	/** Bytes of non-local memory the process may use. Vulkan: the sum of
+	 * `heapBudget` over the heaps not flagged
+	 * `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`. D3D12: `Budget` of
+	 * `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`. Metal: 0 (not reported). */
+	uint64_t non_local_budget;
+	/** Bytes of non-local memory the process uses now. Vulkan: the sum of
+	 * `heapUsage` over those heaps. D3D12: `CurrentUsage` of the non-local
+	 * group. Metal: 0 (not reported). */
+	uint64_t non_local_usage;
+} CRGPU_MEMORY_BUDGET;
+
+/**
+ * @brief Reads how much memory the graphics API offers the process on the
+ * device's GPU, and how much it uses (CRGPU_MEMORY_BUDGET).
+ *
+ * Asks the graphics API at each call; nothing is cached, so two calls may
+ * differ with nothing done between them (another process allocated, the OS
+ * moved the budget). Cheap enough to call once a frame: no allocation, no
+ * GPU work, no wait. Nothing tells the caller when the budget changes; the
+ * caller reads it as often as it needs to.
+ *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it, except crgpu_device_destroy(). It only reads, and each graphics
+ * API's query needs no lock of the caller's (Vulkan's physical-device query
+ * is not externally synchronized; DXGI's and Metal's properties are safe
+ * from any thread).
+ *
+ * Maps to: `vkGetPhysicalDeviceMemoryProperties2` with
+ * `VkPhysicalDeviceMemoryBudgetPropertiesEXT` chained, its heaps summed by
+ * their `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT` (Vulkan); two calls of
+ * `IDXGIAdapter3::QueryVideoMemoryInfo` on node 0, local then non-local
+ * (D3D12); `recommendedMaxWorkingSetSize` and `currentAllocatedSize`
+ * (Metal).
+ *
+ * @param[in]  device     Device whose GPU to ask about. Must have been
+ *                        created with CRGPU_FEATURE_MEMORY_BUDGET.
+ * @param[out] out_budget Receives the four values. `base.type` must be
+ *                        CR_STRUCT_TYPE_GPU_MEMORY_BUDGET and `base.next`
+ *                        NULL. Left unchanged on any refusal.
+ *
+ * @retval CR_SUCCESS `out_budget` was filled in.
+ * @retval CR_RESULT_GPU_INVALID_DEVICE `device` is NULL.
+ * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_budget` is NULL.
+ * @retval CR_RESULT_STRUCT_WRONG_TYPE `out_budget->base.type` is not
+ *         CR_STRUCT_TYPE_GPU_MEMORY_BUDGET.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `out_budget->base.next` is not
+ *         NULL: no struct may be chained onto it in this version.
+ * @retval CR_RESULT_GPU_FEATURE_NOT_SUPPORTED The device was created
+ *         without CRGPU_FEATURE_MEMORY_BUDGET (whether or not the adapter
+ *         has it).
+ * @retval CR_RESULT_GPU_DEVICE_LOST D3D12 only: `QueryVideoMemoryInfo`
+ *         returned `DXGI_ERROR_DEVICE_REMOVED` (the GPU was removed or
+ *         reset). `out_budget` is unchanged.
+ * @retval CR_RESULT_API_SPECIFIC_FAILURE D3D12 only: `QueryVideoMemoryInfo`
+ *         failed otherwise (no such failure is documented for valid
+ *         arguments). `out_budget` is unchanged.
+ *
+ * Since 0.7.0.
+ */
+CR_RESULT crgpu_device_get_memory_budget(
+    crgpu_device device,
+    CRGPU_MEMORY_BUDGET *out_budget);
+
+/**
  * @brief The kind of work a command list, allocator or queue carries.
  */
 typedef uint32_t CRGPU_COMMAND_LIST_TYPE;
@@ -1491,6 +1676,10 @@ enum {
  *
  * The device owns the queue; it is not destroyed by the caller. The same kind
  * and index always give the same queue.
+ *
+ * A resource is used on queues of one kind unless it was created with a
+ * crgpu_resource_queue_kinds_desc; kinds in one pool (CRGPU_QUEUE_POOL)
+ * share a Vulkan family, and sharing among them costs nothing (card S94).
  *
  * @param[in]  device    Device to get the queue from.
  * @param[in]  type      Kind of queue: DIRECT, COMPUTE or COPY.
@@ -1547,7 +1736,7 @@ CR_RESULT crgpu_command_queue_get(
  */
 CR_RESULT crgpu_command_queue_submit_lists(
     crgpu_command_queue queue,
-    crgpu_command_list *cmd_lists,
+    const crgpu_command_list *cmd_lists,
     uint32_t cmd_list_count);
 
 /**
@@ -1577,7 +1766,7 @@ CR_RESULT crgpu_command_queue_submit_lists(
  */
 CR_RESULT crgpu_command_queue_submit_lists_synced(
     crgpu_command_queue queue,
-    crgpu_command_list *cmd_lists,
+    const crgpu_command_list *cmd_lists,
     uint32_t cmd_list_count,
     crgpu_swap_chain swap_chain);
 
@@ -1588,8 +1777,9 @@ typedef struct crgpu_submit_desc {
 	/** `type` is CR_STRUCT_TYPE_GPU_SUBMIT_DESC; `next` is NULL (nothing is chained onto
 	 * this struct yet). Set by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
-	/** Array of closed command lists to submit. */
-	crgpu_command_list *cmd_lists;
+	/** Array of closed command lists to submit, read during the call
+	 * only. */
+	const crgpu_command_list *cmd_lists;
 	/** Number of elements in cmd_lists. */
 	uint32_t cmd_list_count;
 
@@ -1608,7 +1798,7 @@ typedef struct crgpu_submit_desc {
 	 * committed ahead of the lists' buffers on the same queue. Borrowed for
 	 * the call. Since 0.7.0 (card S11 f, in place of the semaphores).
 	 */
-	crgpu_fence *wait_fences;
+	const crgpu_fence *wait_fences;
 	/** One value per entry of #wait_fences. Borrowed for the call. */
 	const uint64_t *wait_fence_values;
 	/** Number of entries of #wait_fences and #wait_fence_values. */
@@ -1971,7 +2161,7 @@ CR_RESULT crgpu_fence_signal(
  */
 CR_RESULT crgpu_fence_wait(
     crgpu_device device,
-    crgpu_fence *fences,
+    const crgpu_fence *fences,
     const uint64_t *values,
     uint32_t fence_count,
     bool wait_all,
@@ -2190,8 +2380,10 @@ enum {
 	 * @brief Buffer holds crgpu_draw_indirect_args,
 	 * crgpu_draw_indexed_indirect_args or crgpu_dispatch_indirect_args read by
 	 * crgpu_command_list_draw_indirect(), _draw_indexed_indirect() and
-	 * _dispatch_indirect(). The dispatch refuses a buffer without it
-	 * (CR_RESULT_GPU_INVALID_BUFFER_USAGE).
+	 * _dispatch_indirect(), or the uint32_t draw count read by
+	 * crgpu_command_list_draw_indirect_count() and
+	 * _draw_indexed_indirect_count(). Each of them refuses a buffer without
+	 * it (CR_RESULT_GPU_INVALID_BUFFER_USAGE).
 	 *
 	 * Vulkan-specific creation-time fact (maps to
 	 * VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) — D3D12/Metal have no equivalent
@@ -2208,8 +2400,9 @@ enum {
  * @brief Descriptor used for a physical GPU buffer.
  */
 typedef struct crgpu_buffer_desc {
-	/** `type` is CR_STRUCT_TYPE_GPU_BUFFER_DESC; `next` is NULL (nothing is chained onto
-	 * this struct yet). Set by the caller. See CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_GPU_BUFFER_DESC; `next` is NULL or a
+	 * crgpu_resource_queue_kinds_desc (since 0.7.0). Set by the caller. See
+	 * CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/**
 	 * Every way the buffer will be bound or copied, as a bitmask. Which
@@ -2249,8 +2442,19 @@ typedef struct crgpu_buffer_desc {
  * @retval CR_RESULT_NULL_DESC `desc` is NULL.
  * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
  *         CR_STRUCT_TYPE_GPU_BUFFER_DESC.
- * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct in `desc->base.next`'s
+ *         chain is not a crgpu_resource_queue_kinds_desc (any struct at all
+ *         before 0.7.0).
+ * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN The chain holds two
+ *         crgpu_resource_queue_kinds_desc. Since 0.7.0.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_buffer` is NULL.
+ * @retval CR_RESULT_GPU_INVALID_QUEUE_KINDS A chained
+ *         crgpu_resource_queue_kinds_desc's `kinds` has fewer than two
+ *         CRGPU_QUEUE_KIND_* bits, or a bit that is no kind. Since 0.7.0
+ *         (card S94).
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE A kind in its `kinds` is
+ *         one the device has no queue of (crgpu_device_desc's counts).
+ *         Since 0.7.0 (card S94).
  * @retval CR_RESULT_GPU_ZERO_BUFFER_SIZE `desc->size` is 0.
  * @retval CR_RESULT_GPU_INVALID_BUFFER_USAGE `desc->usage` is
  *         CRGPU_BUFFER_USAGE_NONE, or is one `desc->memory_kind` does not
@@ -2264,7 +2468,10 @@ typedef struct crgpu_buffer_desc {
  *         CR_RESULT_OUT_OF_MEMORY or CR_RESULT_API_SPECIFIC_FAILURE.
  *
  * The checks run in the order listed: CRGPU_BUFFER_USAGE_NONE, then the
- * memory kind, then the usage against the kind, then the device.
+ * memory kind, then the usage against the kind, then the device. A chained
+ * crgpu_resource_queue_kinds_desc's two checks come before all of them,
+ * right after `out_buffer`'s: the struct's own field, then what it means
+ * against the device.
  *
  * @see crgpu_buffer_destroy()
  */
@@ -2655,9 +2862,10 @@ typedef struct CRGPU_CLEAR_VALUE {
  * memory and is never mapped (see CRGPU_MEMORY_KIND).
  */
 typedef struct crgpu_image_desc {
-	/** `type` is CR_STRUCT_TYPE_GPU_IMAGE_DESC; `next` is NULL or a
-	 * crgpu_image_multisample_desc (since 0.7.0). Set by the caller. See
-	 * CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_GPU_IMAGE_DESC; `next` is NULL, a
+	 * crgpu_image_multisample_desc (since 0.7.0), a
+	 * crgpu_resource_queue_kinds_desc (since 0.7.0, card S94), or both, in
+	 * either order. Set by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/**
 	 * Every way the image will be used, as a bitmask.
@@ -2790,6 +2998,74 @@ typedef struct crgpu_image_multisample_desc {
 } crgpu_image_multisample_desc;
 
 /**
+ * @brief Chained onto crgpu_buffer_desc or crgpu_image_desc: the kinds of
+ * queue that will use the resource, when more than one will (card S94).
+ * Since 0.7.0.
+ *
+ * Without it, a buffer or image is used on queues of one kind only: every
+ * command that reads or writes it is in command lists submitted to queues of
+ * the kind of the first queue that uses it. Using it on a queue of another
+ * kind is undefined: on Vulkan its contents there are undefined when the two
+ * kinds come from different queue families (CRGPU_ADAPTER_PROPERTIES::
+ * queue_pools: different pools), and nothing reports it.
+ *
+ * With it, the resource may be used on queues of any kind in `kinds`, one
+ * queue at a time, under these rules on every backend:
+ *
+ * - **Order.** Work on a queue that uses the resource after another queue
+ *   used it waits for that work, by a fence value the earlier submission
+ *   signals and the later one waits on (crgpu_submit_desc::wait_fences,
+ *   which hold back every command of the submission). Two queues never use
+ *   it at once, read or write, unless both only read it.
+ * - **Buffers.** The later submission's first barrier for the buffer is
+ *   from CRGPU_RESOURCE_STATE_COMMON, as for every submission
+ *   (crgpu_buffer_barrier): nothing more is needed.
+ * - **Images.** An image keeps the layout the earlier queue left it in. The
+ *   later queue's first barrier for it is from that layout, and is recorded
+ *   on the later queue, in a layout the later queue's kind can use (a COPY
+ *   queue: TRANSFER_SRC and TRANSFER_DST only; a COMPUTE queue: no
+ *   attachment layout). To discard its contents instead, the barrier is
+ *   from CRGPU_IMAGE_LAYOUT_UNDEFINED.
+ * - **Not for images that are attachments of depth or stencil, or
+ *   multisampled** (Q3): crgpu_image_create() refuses `kinds` on an image
+ *   whose usage has CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT or that has a
+ *   crgpu_image_multisample_desc with a count above 1.
+ *
+ * A kind in `kinds` that the device has no queue of is refused, so the
+ * struct says only what the device can do.
+ *
+ * Taken by crgpu_buffer_create(), crgpu_buffer_create_placed(),
+ * crgpu_image_create(), crgpu_image_create_placed() and the heap's
+ * placement-requirement queries alike (sharing may change a resource's
+ * memory requirements on Vulkan). crgpu_buffer_get_desc() and
+ * crgpu_image_get_desc() return the desc without its chain, as for
+ * crgpu_image_multisample_desc (Q4).
+ *
+ * The swap chain's images never take it: they are used on
+ * crgpu_swap_chain_desc::queue only, rendered to and presented there (see
+ * crgpu_swap_chain_desc::queue).
+ *
+ * Maps to: Vulkan's VkBufferCreateInfo / VkImageCreateInfo `sharingMode`
+ * VK_SHARING_MODE_CONCURRENT with `pQueueFamilyIndices` the distinct
+ * families `kinds`' queues come from (crgpu_device_desc's rule), or
+ * VK_SHARING_MODE_EXCLUSIVE when they are one family, so an adapter whose
+ * kinds share a family pays nothing; D3D12's
+ * D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS on an image (a buffer
+ * already decays and is promoted on every queue: nothing set); Metal:
+ * nothing (a resource belongs to no queue; the fence is the order).
+ */
+typedef struct crgpu_resource_queue_kinds_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_RESOURCE_QUEUE_KINDS_DESC; `next` is the
+	 * rest of the chain it is in. Set by the caller. See CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** The kinds of queue that will use the resource: two or more
+	 * CRGPU_QUEUE_KIND_* bits, each a kind the device has at least one
+	 * queue of. A kind added later (a decode or encode queue) is a new bit
+	 * here, nothing else. */
+	CRGPU_QUEUE_KINDS kinds;
+} crgpu_resource_queue_kinds_desc;
+
+/**
  * @brief Allocates a GPU image (texture).
  *
  * The image's contents are undefined until written or cleared, on every
@@ -2818,11 +3094,19 @@ typedef struct crgpu_image_multisample_desc {
  * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
  *         CR_STRUCT_TYPE_GPU_IMAGE_DESC.
  * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct in `desc->base.next`'s
- *         chain is not a crgpu_image_multisample_desc (any struct at all
- *         before 0.7.0).
+ *         chain is neither a crgpu_image_multisample_desc nor a
+ *         crgpu_resource_queue_kinds_desc (any struct at all before 0.7.0).
  * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN The chain holds two
- *         crgpu_image_multisample_desc. Since 0.7.0.
+ *         crgpu_image_multisample_desc, or two
+ *         crgpu_resource_queue_kinds_desc. Since 0.7.0.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_image` is NULL.
+ * @retval CR_RESULT_GPU_INVALID_QUEUE_KINDS A chained
+ *         crgpu_resource_queue_kinds_desc's `kinds` has fewer than two
+ *         CRGPU_QUEUE_KIND_* bits, or a bit that is no kind. Since 0.7.0
+ *         (card S94).
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE A kind in its `kinds` is
+ *         one the device has no queue of (crgpu_device_desc's counts).
+ *         Since 0.7.0 (card S94).
  * @retval CR_RESULT_DESC_INVALID_PARAMETERS `desc->width`, `height`, `depth`,
  *         `array_layers` or `mip_levels` is 0; or, checked after the usage
  *         and type checks below, `desc->cube_capable` is set and
@@ -2838,7 +3122,12 @@ typedef struct crgpu_image_multisample_desc {
  *         allow; or, for a block-compressed format (since 0.4.0), has
  *         anything but CRGPU_IMAGE_USAGE_SAMPLED, _TRANSFER_SRC and
  *         _TRANSFER_DST: a block format is never rendered to or written by a
- *         shader, on any API.
+ *         shader, on any API. Or, checked right after the
+ *         crgpu_resource_queue_kinds_desc's two checks above and before
+ *         every other check of the desc (since 0.7.0, card S94): it is
+ *         chained on an image whose usage has
+ *         CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, or with a
+ *         crgpu_image_multisample_desc whose count is above 1 (Q3).
  * @retval CR_RESULT_GPU_INVALID_IMAGE_TYPE `desc->cube_capable` is set and
  *         `desc->type` is not CRGPU_IMAGE_TYPE_2D; or `desc->type` isn't
  *         CRGPU_IMAGE_TYPE_2D for a block-compressed format (arrays and
@@ -3342,12 +3631,17 @@ typedef struct crgpu_placement_requirements {
  *         `out_requirements` is found not NULL, `out_requirements->base.type`
  *         is not CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS.
  * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct in `desc->base.next`'s
- *         chain is not a crgpu_image_multisample_desc (any struct at all
+ *         chain is not a crgpu_resource_queue_kinds_desc (any struct at all
  *         before 0.7.0), or it holds two
  *         (CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN); or, checked after
  *         `out_requirements->base.type`,
  *         `out_requirements->base.next` is not NULL.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_requirements` is NULL.
+ * @retval CR_RESULT_GPU_INVALID_QUEUE_KINDS As for crgpu_buffer_create(),
+ *         checked after `out_requirements->base`. Since 0.7.0 (card S94).
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE As for
+ *         crgpu_buffer_create(): a kind the heap's device has no queue of.
+ *         Since 0.7.0 (card S94).
  * @retval CR_RESULT_GPU_ZERO_BUFFER_SIZE `desc->size` is 0.
  * @retval CR_RESULT_GPU_INVALID_BUFFER_USAGE `desc->usage` is
  *         CRGPU_BUFFER_USAGE_NONE, or is one `desc->memory_kind` does not
@@ -3387,12 +3681,17 @@ CR_RESULT crgpu_heap_get_buffer_placement_requirements(
  *         CR_STRUCT_TYPE_GPU_IMAGE_DESC; or, checked after
  *         `out_requirements` is found not NULL, `out_requirements->base.type`
  *         is not CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS.
- * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL;
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct in `desc->base.next`'s
+ *         chain is neither a crgpu_image_multisample_desc nor a
+ *         crgpu_resource_queue_kinds_desc, or it holds two of either
+ *         (CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN), as for crgpu_image_create();
  *         or, checked after `out_requirements->base.type`,
  *         `out_requirements->base.next` is not NULL.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_requirements` is NULL.
  * @retval (each result of crgpu_image_create()'s desc checks, in its
- *         order.)
+ *         order, the crgpu_resource_queue_kinds_desc's first, after
+ *         `out_requirements->base`; a kind is checked against the heap's
+ *         device's queues.)
  * @retval CR_RESULT_GPU_INVALID_IMAGE_USAGE `desc->usage` has
  *         CRGPU_IMAGE_USAGE_TRANSIENT_ATTACHMENT or
  *         CRGPU_IMAGE_USAGE_PRESENTABLE. A transient attachment's memory
@@ -3625,6 +3924,10 @@ enum {
  *   levels and array layers the call moves.
  *   A barrier between any other two equal layouts does nothing.
  *
+ * An image created with a crgpu_resource_queue_kinds_desc keeps its layout
+ * from one queue to the next; the first barrier on the next queue is
+ * recorded there, from that layout (crgpu_resource_queue_kinds_desc).
+ *
  * @param[in] cmd        Command list being recorded.
  * @param[in] image      Image whose layout is changed.
  * @param[in] old_layout Layout the image is in when the barrier executes,
@@ -3666,6 +3969,10 @@ void crgpu_command_list_image_barrier_view(
  * CRGPU_IMAGE_LAYOUT_TRANSFER_DST. crgpu_command_list_image_barrier() transitions
  * the whole image and cannot express this.
  *
+ * An image created with a crgpu_resource_queue_kinds_desc keeps its layout
+ * from one queue to the next; the first barrier on the next queue is
+ * recorded there, from that layout (crgpu_resource_queue_kinds_desc).
+ *
  * @param[in] cmd        Command list being recorded.
  * @param[in] image      Image whose subresource range is changed.
  * @param[in] range      Mip levels and array layers to transition.
@@ -3695,7 +4002,7 @@ enum {
 	CRGPU_RESOURCE_STATE_SHADER_RESOURCE,  /**< Read-only in shader */
 	CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, /**< Read/Write (SSBO/UAV) */
 	CRGPU_RESOURCE_STATE_PRESENT,          /**< Ready to present */
-	CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT, /**< Read by an indirect draw or dispatch (crgpu_command_list_draw_indirect(), _draw_indexed_indirect(), _dispatch_indirect()) */
+	CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT, /**< Read by an indirect draw or dispatch (crgpu_command_list_draw_indirect(), _draw_indexed_indirect(), _dispatch_indirect()), or as the count of crgpu_command_list_draw_indirect_count() and _draw_indexed_indirect_count() */
 	CRGPU_RESOURCE_STATE_COPY_SOURCE,       /**< Read by a copy command */
 	CRGPU_RESOURCE_STATE_COPY_DEST,         /**< Written by a copy or blit; an entry from it to itself orders those writes (crgpu_command_list_pipeline_barrier()) */
 	/** Read by an acceleration structure build: its vertices, indices,
@@ -3771,7 +4078,10 @@ enum {
  * on the queue did with the buffer: their writes are complete and visible,
  * and their reads are finished, before the barrier's `state_after` use
  * begins. Nothing more is needed to overwrite a buffer the last submission
- * read or wrote.
+ * read or wrote. That holds across queues too, for a buffer created with a
+ * crgpu_resource_queue_kinds_desc naming both queues' kinds, once the later
+ * submission waits on a fence value the earlier one signals. A buffer
+ * created without one is used on queues of one kind only.
  *
  * The rule is buffers only. An image stays in the state or layout it was
  * last moved to, across submissions, until the caller moves it again.
@@ -3819,6 +4129,10 @@ typedef struct crgpu_buffer_barrier {
  * UNDEFINED (the image's contents need not be kept); neither is ever a
  * `state_after`, and an entry from one to itself is not the equal states'
  * "does nothing" but outside the contract.
+ *
+ * An image created with a crgpu_resource_queue_kinds_desc keeps its layout
+ * from one queue to the next; the first barrier on the next queue is
+ * recorded there, from that layout (crgpu_resource_queue_kinds_desc).
  */
 typedef struct crgpu_image_barrier {
 	/** `type` is CR_STRUCT_TYPE_GPU_IMAGE_BARRIER; `next` is NULL (nothing is chained onto
@@ -4257,6 +4571,12 @@ typedef struct crgpu_swap_chain_desc {
 	 * destined for this swap chain's images on this same queue before
 	 * calling crgpu_swap_chain_present - presentation is ordered relative
 	 * to it, not to whichever queue you happen to submit on.
+	 *
+	 * The swap chain's images are used on this queue only: rendered to,
+	 * copied and presented here. Vulkan creates them
+	 * VK_SHARING_MODE_EXCLUSIVE on this queue's family, which
+	 * crgpu_adapter_supports_surface() has said can present (card S94;
+	 * they never take a crgpu_resource_queue_kinds_desc).
 	 */
 	crgpu_command_queue queue;
 
@@ -4796,9 +5116,9 @@ enum {
 	/** Mesh shader. @see CRGPU_EXT_MESH_SHADING */
 	CRGPU_SHADER_STAGE_MESH                    = 1 << 6,
 	/**
-	 * Amplification/task shader, upstream of a mesh shader. Not used by any
-	 * sample yet — declared alongside MESH for completeness.
-	 * @see CRGPU_EXT_MESH_SHADING
+	 * Task shader (D3D12's amplification shader, Metal's object shader),
+	 * upstream of a mesh shader: it launches the mesh workgroups and hands
+	 * them a payload. Needs CRGPU_FEATURE_TASK_SHADING.
 	 */
 	CRGPU_SHADER_STAGE_TASK                    = 1 << 7
 };
@@ -4848,8 +5168,10 @@ typedef struct crgpu_descriptor_binding_desc {
  * handle into crgpu_graphics_pipeline_desc::descriptor_set_layouts[].
  */
 typedef struct crgpu_descriptor_set_layout_desc {
-	/** `type` is CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC; `next` is NULL (nothing is chained onto
-	 * this struct yet). Set by the caller. See CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC; `next` is
+	 * NULL or a crgpu_descriptor_set_layout_immutable_samplers_desc (since
+	 * 0.7.0, card S90), at most once. Set by the caller. See
+	 * CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/** @brief A name for diagnostics, or NULL. Copied, in every build; see
 	 * cr_debug_name_set(). */
@@ -4875,13 +5197,20 @@ typedef struct crgpu_descriptor_set_layout_desc {
  * - D3D12: creates no native object; records each binding's offset into the
  *   set's CBV/SRV/UAV and sampler heap ranges.
  *
- * @note Immutable samplers are not supported. On Metal every texture binding
- * is declared as a 2D texture.
+ * A crgpu_descriptor_set_layout_immutable_samplers_desc chained on
+ * `desc->base.next` gives some SAMPLER and COMBINED_IMAGE_SAMPLER bindings
+ * samplers fixed for the layout's life (immutable samplers, card S90). The
+ * layout makes those samplers from their descs and destroys them in
+ * crgpu_descriptor_set_layout_destroy(), whose rule (every set and pipeline
+ * made with the layout destroyed first) keeps them valid while used.
+ *
+ * @note On Metal every texture binding is declared as a 2D texture.
  *
  * @param[in]  device     Device the layout is created on.
- * @param[in]  desc       Binding slots to declare. The struct and its
- *                        `debug_name` string are copied; neither needs to
- *                        outlive the call.
+ * @param[in]  desc       Binding slots to declare. The struct, its chain,
+ *                        its `debug_name` string and every sampler desc an
+ *                        immutable samplers desc points to are read during
+ *                        the call only; none needs to outlive it.
  * @param[out] out_layout Receives the new layout on success. Not written on
  *                        failure.
  *
@@ -4889,8 +5218,15 @@ typedef struct crgpu_descriptor_set_layout_desc {
  * @retval CR_RESULT_GPU_INVALID_DEVICE `device` is NULL.
  * @retval CR_RESULT_NULL_DESC `desc` is NULL.
  * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
- *         CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC.
- * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL.
+ *         CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC; or, checked with
+ *         the immutable samplers' own (below), a sampler desc's type is not
+ *         CR_STRUCT_TYPE_GPU_SAMPLER_DESC.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` holds a
+ *         struct other than crgpu_descriptor_set_layout_immutable_samplers_desc
+ *         (since 0.7.0); or, checked with the immutable samplers' own, a
+ *         sampler desc's `base.next` is not NULL.
+ * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN The immutable samplers desc
+ *         appears twice in the chain. Since 0.7.0.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_layout` is NULL.
  * @retval CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_BINDINGS `desc->binding_count`
  *         exceeds CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET.
@@ -4907,8 +5243,25 @@ typedef struct crgpu_descriptor_set_layout_desc {
  * @retval CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS More bindings are
  *         CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC than the adapter's
  *         CRGPU_ADAPTER_PROPERTIES::max_dynamic_uniform_buffers. Since 0.7.0.
+ * @retval CR_RESULT_DESC_INVALID_PARAMETERS The immutable samplers desc's
+ *         `entry_count` is 0 or more than `desc->binding_count`, or its
+ *         `entries` is NULL. Since 0.7.0.
+ * @retval CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING An entry names a
+ *         binding the layout doesn't declare, a binding whose type is
+ *         neither SAMPLER nor COMBINED_IMAGE_SAMPLER, or a binding an
+ *         earlier entry named, or has a NULL `samplers`. Every entry is
+ *         checked for this, in order, before any sampler desc is read.
+ *         Since 0.7.0.
+ * @retval CR_RESULT_GPU_INVALID_BORDER_COLOR A sampler desc's, as
+ *         crgpu_sampler_create() refuses it. Each sampler desc is checked
+ *         as crgpu_sampler_create() checks its desc (its base, then its
+ *         fields), entry by entry and element by element, before anything
+ *         native is made. Since 0.7.0.
  * @retval CR_RESULT_API_SPECIFIC_FAILURE The native API failed to create the
- *         object (Vulkan and Metal only).
+ *         layout or one of its samplers (Vulkan and Metal only); nothing is
+ *         kept.
+ * @return Another CR_RESULT if the backend fails, such as
+ *         CR_RESULT_OUT_OF_MEMORY.
  *
  * @see crgpu_descriptor_set_layout_destroy()
  */
@@ -5124,8 +5477,37 @@ enum {
 	CRGPU_ADDRESS_MODE_MIRRORED_REPEAT = 1,
 	/** The edge texel extends outwards. */
 	CRGPU_ADDRESS_MODE_CLAMP_TO_EDGE   = 2,
-	/** A border color is read outside the texture. */
+	/** The sampler's border colour (crgpu_sampler_desc::border_color) is
+	 * read outside the texture. */
 	CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER = 3,
+};
+
+/**
+ * @brief The colour a sampler reads outside its texture, where an address
+ * mode is CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER (card S90).
+ *
+ * The three colours every backend has, for a sampler made alone and for an
+ * immutable one (a D3D12 static sampler takes no other). Read by float,
+ * normalized and depth formats: each component is 0 or 1 in the format's
+ * own channels (a depth comparison reads 0 or 1 as the depth). What an
+ * integer format reads at the border is undefined. Starts at 1: 0 is not a
+ * colour, so a zeroed desc that asks for the border is refused.
+ *
+ * Maps to: VK_BORDER_COLOR_FLOAT_* (Vulkan); D3D12_SAMPLER_DESC::BorderColor
+ * {0,0,0,0}, {0,0,0,1} or {1,1,1,1}, or D3D12_STATIC_BORDER_COLOR_* (D3D12);
+ * MTLSamplerBorderColor* (Metal).
+ *
+ * Why: the address mode existed and its colour was a hidden default.
+ * Values are appended with explicit numbers, never inserted. Since 0.7.0.
+ */
+typedef uint32_t CRGPU_BORDER_COLOR;
+enum {
+	/** (0, 0, 0, 0). */
+	CRGPU_BORDER_COLOR_TRANSPARENT_BLACK = 1,
+	/** (0, 0, 0, 1). */
+	CRGPU_BORDER_COLOR_OPAQUE_BLACK      = 2,
+	/** (1, 1, 1, 1). */
+	CRGPU_BORDER_COLOR_OPAQUE_WHITE      = 3
 };
 
 /**
@@ -5150,6 +5532,10 @@ enum {
 
 /**
  * @brief Configuration descriptor for a texture sampler.
+ *
+ * The same desc describes an immutable sampler
+ * (crgpu_immutable_sampler_binding::samplers), so its fields' rules are an
+ * immutable sampler's too.
  */
 typedef struct crgpu_sampler_desc {
 	/** `type` is CR_STRUCT_TYPE_GPU_SAMPLER_DESC; `next` is NULL (nothing is chained onto
@@ -5191,8 +5577,18 @@ typedef struct crgpu_sampler_desc {
 	/** What the reference is compared with the texel by, the reference first: CRGPU_COMPARE_OP_LESS_OR_EQUAL passes where reference <= texel. */
 	CRGPU_COMPARE_OP compare_op;
 	/** @brief A name for diagnostics, or NULL. Copied, in every build; see
-	 * cr_debug_name_set(). */
+	 * cr_debug_name_set(). Not read for an immutable sampler. */
 	const char *debug_name;
+
+	/**
+	 * The colour read outside the texture, a CRGPU_BORDER_COLOR. Read only
+	 * when one of #address_mode_u, #address_mode_v or #address_mode_w is
+	 * CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER, and then required: 0 or any other
+	 * value is refused (CR_RESULT_GPU_INVALID_BORDER_COLOR). Not read
+	 * otherwise, as #compare_op isn't without #compare_enable. Since 0.7.0
+	 * (card S90).
+	 */
+	CRGPU_BORDER_COLOR border_color;
 } crgpu_sampler_desc;
 
 /**
@@ -5209,8 +5605,15 @@ typedef struct crgpu_sampler_desc {
  *         CR_STRUCT_TYPE_GPU_SAMPLER_DESC.
  * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` is not NULL.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_sampler` is NULL.
+ * @retval CR_RESULT_GPU_INVALID_BORDER_COLOR An address mode is
+ *         CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER and `desc->border_color` is not
+ *         a CRGPU_BORDER_COLOR. Since 0.7.0 (card S90).
  * @return Another CR_RESULT if the backend fails, such as
  *         CR_RESULT_OUT_OF_MEMORY or CR_RESULT_API_SPECIFIC_FAILURE.
+ *
+ * Maps to: VkSamplerCreateInfo::borderColor, VK_BORDER_COLOR_FLOAT_<colour>
+ * (Vulkan); D3D12_SAMPLER_DESC::BorderColor as four floats (D3D12);
+ * MTLSamplerDescriptor::borderColor (Metal).
  *
  * @see crgpu_sampler_destroy()
  */
@@ -5225,6 +5628,72 @@ CR_RESULT crgpu_sampler_create(
  * @param[in] sampler Sampler to destroy.
  */
 void crgpu_sampler_destroy(crgpu_sampler sampler);
+
+/**
+ * @brief One binding's immutable samplers: an array element of
+ * crgpu_descriptor_set_layout_immutable_samplers_desc::entries (card S90).
+ */
+/* Frozen: an array element of crgpu_descriptor_set_layout_immutable_samplers_desc. It never changes; a new need gets a new type. */
+typedef struct crgpu_immutable_sampler_binding {
+	/**
+	 * The binding the samplers belong to: one of the layout's
+	 * crgpu_descriptor_binding_desc::binding values, whose descriptor_type
+	 * is CRGPU_DESCRIPTOR_TYPE_SAMPLER or
+	 * CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER.
+	 */
+	uint32_t binding;
+
+	/**
+	 * The binding's samplers, one desc for each of its
+	 * crgpu_descriptor_binding_desc::count elements, in array order. Each
+	 * is a crgpu_sampler_desc with the rules crgpu_sampler_create() checks,
+	 * its own chain included (where a YCbCr conversion would chain, card
+	 * S7). Read during the call only: the layout makes and owns its
+	 * samplers. Not NULL.
+	 */
+	const crgpu_sampler_desc *samplers;
+} crgpu_immutable_sampler_binding;
+
+/**
+ * @brief Gives some of a set layout's sampler bindings samplers fixed for
+ * the layout's life (immutable samplers, card S90).
+ *
+ * Chained onto crgpu_descriptor_set_layout_desc::base: the binding desc is
+ * frozen, so the samplers can't go in it, and a chained struct leaves every
+ * other layout as it is. Left out, no binding has immutable samplers. Since
+ * 0.7.0.
+ *
+ * A binding listed here:
+ *  - is never written: crgpu_device_update_descriptor_sets() writes nothing
+ *    for a SAMPLER binding listed here, and writes only the image of a
+ *    COMBINED_IMAGE_SAMPLER binding listed here, its `sampler` not read;
+ *  - is already filled in every set made from the layout
+ *    (crgpu_descriptor_set_create());
+ *  - takes no sampler from a pool or heap on D3D12, and still counts
+ *    against the pool's sampler count on Vulkan (its descriptors exist
+ *    there), so a pool is sized the same either way.
+ *
+ * Maps to: VkDescriptorSetLayoutBinding::pImmutableSamplers, the layout
+ * creating one VkSampler per desc and destroying them with itself
+ * (Vulkan); a D3D12_STATIC_SAMPLER_DESC per element in the root signature
+ * of every pipeline made with the layout, ShaderRegister the binding plus
+ * the element, RegisterSpace the layout's set index, ShaderVisibility from
+ * the binding's stage_flags (ALL for more than one stage), the binding
+ * taken out of its set's sampler table (D3D12); one MTLSamplerState per
+ * desc, made with the layout, encoded into each set's argument buffer at
+ * crgpu_descriptor_set_create() (Metal).
+ */
+typedef struct crgpu_descriptor_set_layout_immutable_samplers_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_IMMUTABLE_SAMPLERS_DESC;
+	 * `next` is NULL (nothing is chained onto this struct yet). Set by the
+	 * caller. See CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** Number of elements in #entries: 1 to the layout's binding_count. */
+	uint32_t entry_count;
+	/** The bindings with immutable samplers, each named once, in any order.
+	 * Read during the call only. */
+	const crgpu_immutable_sampler_binding *entries;
+} crgpu_descriptor_set_layout_immutable_samplers_desc;
 
 // ============================================================================
 //  Descriptor Writes
@@ -5242,7 +5711,15 @@ typedef struct crgpu_descriptor_buffer_info {
 	/** Byte offset from the start of the buffer to begin the binding window. */
 	uint64_t offset;
 
-	/** Byte size of the binding window. Pass 0 to bind the entire buffer. */
+	/** Byte size of the binding window, or 0 for the rest of the buffer
+	 * from `offset`. Either way at most the adapter's
+	 * CRGPU_ADAPTER_PROPERTIES::max_uniform_buffer_range for a uniform
+	 * buffer and CRGPU_ADAPTER_PROPERTIES::max_storage_buffer_range for a
+	 * storage buffer, and for a uniform buffer `offset` plus the range,
+	 * rounded up to a multiple of
+	 * CRGPU_ADAPTER_PROPERTIES::uniform_buffer_offset_alignment, within the
+	 * buffer: crgpu_device_update_descriptor_sets() refuses anything else
+	 * (card S96). */
 	uint64_t range;
 } crgpu_descriptor_buffer_info;
 
@@ -5307,7 +5784,9 @@ typedef struct crgpu_write_descriptor_set {
 	 */
 	const crgpu_descriptor_image_info *image_info;
 
-	/** Set when writing SAMPLER or COMBINED_IMAGE_SAMPLER descriptors. */
+	/** Set when writing SAMPLER or COMBINED_IMAGE_SAMPLER descriptors. Not
+	 * read, and may be NULL, for a COMBINED_IMAGE_SAMPLER binding with
+	 * immutable samplers (crgpu_descriptor_set_layout_immutable_samplers_desc). */
 	crgpu_sampler sampler;
 
 	/** Set when writing CRGPU_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE
@@ -5343,10 +5822,34 @@ typedef struct crgpu_write_descriptor_set {
  * since 0.7.0) has a `descriptor_count` other than 1, a NULL `buffer_info`
  * or buffer, a `range` of 0, an `offset` not a multiple of
  * CRGPU_ADAPTER_PROPERTIES::uniform_buffer_offset_alignment, or an `offset`
- * plus `range` past the buffer's end. The range is the caller's to keep
- * within what the API reads of one uniform buffer (Vulkan's
- * `maxUniformBufferRange`; D3D12's and HLSL's 64 KiB a constant buffer),
- * which no property reports yet: unchecked, as for UNIFORM_BUFFER.
+ * plus `range` past the buffer's end.
+ *
+ * Nor if a CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER, _UNIFORM_BUFFER_DYNAMIC or
+ * _STORAGE_BUFFER write's `offset` is not inside its buffer, or its
+ * `offset` plus `range` is past the buffer's end; nor if a uniform or
+ * dynamic uniform write's effective range (its `range`, or for 0 the
+ * buffer's size less `offset`) is more than
+ * CRGPU_ADAPTER_PROPERTIES::max_uniform_buffer_range, or its `offset` plus
+ * that range, rounded up to a multiple of
+ * CRGPU_ADAPTER_PROPERTIES::uniform_buffer_offset_alignment, is past the
+ * buffer's end (D3D12 reads a constant buffer view in 256-byte units); nor
+ * if a storage write's effective range is more than
+ * CRGPU_ADAPTER_PROPERTIES::max_storage_buffer_range. Each element of
+ * `buffer_info` is checked. Card S96. Since 0.7.0.
+ * Maps to: the limits checked on the CPU, every backend alike, before the
+ * backend's write (vkUpdateDescriptorSets on Vulkan;
+ * CreateConstantBufferView, whose SizeInBytes is then the checked range
+ * rounded up to 256 and never more than 65536, and
+ * CreateShaderResourceView / CreateUnorderedAccessView on D3D12; the
+ * argument buffer's entries on Metal).
+ *
+ * Nor if a CRGPU_DESCRIPTOR_TYPE_SAMPLER write is made to a binding with
+ * immutable samplers (crgpu_descriptor_set_layout_immutable_samplers_desc,
+ * card S90, since 0.7.0). A COMBINED_IMAGE_SAMPLER write to such a binding
+ * is made, its image only: its `sampler` is not read and may be NULL.
+ * Maps to: Vulkan's write of such a combined binding, which ignores its
+ * sampler; D3D12 writes the SRV and no sampler slot; Metal encodes the
+ * texture and leaves the sampler the set was made with.
  *
  * @param[in] device      Device that owns the sets.
  * @param[in] writes      Array of write operations.
@@ -6002,8 +6505,9 @@ typedef struct crgpu_blend_attachment_desc {
  * already states).
  */
 typedef struct crgpu_shader_module_desc {
-	/** `type` is CR_STRUCT_TYPE_GPU_SHADER_MODULE_DESC; `next` is NULL.
-	 * Set by the caller. See CR_STRUCT_BASE. */
+	/** `type` is CR_STRUCT_TYPE_GPU_SHADER_MODULE_DESC; `next` is NULL, or
+	 * a crgpu_shader_module_task_desc for CRGPU_SHADER_STAGE_TASK (since
+	 * 0.7.0). Set by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 	/** The stage the entry point is for. */
 	CRGPU_SHADER_STAGE stage;
@@ -6020,13 +6524,36 @@ typedef struct crgpu_shader_module_desc {
 	const char *entry_point;
 	/** The entry point's workgroup size (x, y, z), as the shader declares
 	 * it: each 1 or more for CRGPU_SHADER_STAGE_COMPUTE, _MESH
-	 * and _TASK, all 0 for every other stage. A size other than the
-	 * shader's is undefined (Metal can't check it, so no backend does). */
+	 * and _TASK, all 0 for every other stage; for _TASK, their product at
+	 * most CRGPU_TASK_SHADING_LIMITS::max_task_workgroup_invocations. A size
+	 * other than the shader's is undefined (Metal can't check it, so no
+	 * backend does). */
 	uint32_t workgroup_size[3];
 	/** @brief A name for diagnostics, or NULL. Copied, in every build; see
 	 * cr_debug_name_set(). */
 	const char *debug_name;
 } crgpu_shader_module_desc;
+
+/**
+ * @brief A task module's payload, chained onto crgpu_shader_module_desc.
+ * Required when the module's stage is CRGPU_SHADER_STAGE_TASK, refused
+ * otherwise. Since 0.7.0.
+ *
+ * Maps to: MTLMeshRenderPipelineDescriptor::payloadMemoryLength (Metal), set
+ * from it when a pipeline is made with the module. Vulkan and D3D12 read the
+ * payload's size from the shader and use this only for the check below.
+ */
+typedef struct crgpu_shader_module_task_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_SHADER_MODULE_TASK_DESC; `next` is NULL.
+	 * Set by the caller. See CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** The bytes of the payload the task shader writes for its mesh
+	 * workgroups, as the shader declares it: 0 (no payload) to
+	 * CRGPU_TASK_SHADING_LIMITS::max_task_payload_size, a multiple of 4. A
+	 * size other than the shader's is undefined (Metal can't check it, so
+	 * no backend does, as for workgroup_size). */
+	uint32_t payload_size;
+} crgpu_shader_module_task_desc;
 
 /**
  * @brief Creates a shader module from code in the device's own shader
@@ -6041,9 +6568,15 @@ typedef struct crgpu_shader_module_desc {
  * @retval CR_SUCCESS The module was created.
  * @retval CR_RESULT_GPU_INVALID_DEVICE `device` is NULL (or, in Debug,
  *         destroyed).
- * @retval CR_RESULT_NULL_DESC `desc` is NULL.
- * @retval CR_RESULT_STRUCT_WRONG_TYPE / CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN
- *         `desc->base` is wrong.
+ * @retval CR_RESULT_NULL_DESC `desc` is NULL. Or, checked after
+ *         CR_RESULT_GPU_FEATURE_NOT_SUPPORTED below (since 0.7.0), a task
+ *         stage with no crgpu_shader_module_task_desc chained.
+ * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
+ *         CR_STRUCT_TYPE_GPU_SHADER_MODULE_DESC.
+ * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN `desc->base.next` holds a
+ *         struct other than a crgpu_shader_module_task_desc, or one with a
+ *         stage other than CRGPU_SHADER_STAGE_TASK (since 0.7.0).
+ * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN two of it. Since 0.7.0.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_module` is NULL.
  * @retval CR_RESULT_GPU_INVALID_SHADER_STAGE `desc->stage` is not one
  *         known stage.
@@ -6061,7 +6594,15 @@ typedef struct crgpu_shader_module_desc {
  *         task stage with a 0 in `desc->workgroup_size`, or another stage
  *         with anything but 0.
  * @retval CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED a mesh or task
- *         stage on a device created without CRGPU_FEATURE_MESH_SHADING.
+ *         stage on a device created without CRGPU_FEATURE_MESH_SHADING (a
+ *         task stage needs mesh shading first).
+ * @retval CR_RESULT_GPU_FEATURE_NOT_SUPPORTED a task stage on a device
+ *         created without CRGPU_FEATURE_TASK_SHADING. Since 0.7.0.
+ * @retval CR_RESULT_DESC_INVALID_PARAMETERS its payload_size above
+ *         CRGPU_TASK_SHADING_LIMITS::max_task_payload_size, or not a
+ *         multiple of 4; or a task stage's workgroup_size whose product is
+ *         above max_task_workgroup_invocations (worked out in 64 bits).
+ *         Since 0.7.0.
  * @retval CR_RESULT_GPU_EXT_GEOMETRY_SHADER_NOT_SUPPORTED a geometry stage
  *         on a device created without CRGPU_FEATURE_GEOMETRY_SHADER.
  * @retval CR_RESULT_GPU_EXT_TESSELLATION_NOT_SUPPORTED a tessellation
@@ -6099,8 +6640,9 @@ void crgpu_shader_module_destroy(crgpu_shader_module shader_module);
  */
 typedef struct crgpu_graphics_pipeline_desc {
 	/** `type` is CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC; `next` is NULL
-	 * or a chain of a crgpu_graphics_pipeline_stencil_desc and a
-	 * crgpu_graphics_pipeline_multisample_desc, each at most once (since
+	 * or a chain of a crgpu_graphics_pipeline_stencil_desc, a
+	 * crgpu_graphics_pipeline_multisample_desc and a
+	 * crgpu_graphics_pipeline_color_write_desc, each at most once (since
 	 * 0.7.0). Set by the caller. See CR_STRUCT_BASE. */
 	CR_STRUCT_BASE base;
 
@@ -6130,14 +6672,41 @@ typedef struct crgpu_graphics_pipeline_desc {
 	crgpu_shader_module mesh_module;
 
 	/**
-	 * Compiled amplification/task shader module, upstream of mesh_module.
-	 * Optional — leave NULL to dispatch mesh shader workgroups directly
-	 * with no task stage (this is what crgpu_command_list_dispatch_mesh does).
-	 * Ignored unless mesh_module is also set. @see CRGPU_EXT_MESH_SHADING
+	 * Compiled task shader module (CRGPU_SHADER_STAGE_TASK), upstream of
+	 * mesh_module, or NULL for a mesh pipeline with no task stage. With it,
+	 * crgpu_command_list_dispatch_mesh() counts task workgroups, and each
+	 * launches the mesh workgroups it chooses on the GPU. Needs
+	 * mesh_module set and CRGPU_FEATURE_TASK_SHADING on the device.
+	 * Maps to: VkPipelineShaderStageCreateInfo with VK_SHADER_STAGE_TASK_BIT_EXT
+	 * (Vulkan), the AS subobject (D3D12), objectFunction and
+	 * payloadMemoryLength from its crgpu_shader_module_task_desc (Metal).
 	 */
 	crgpu_shader_module task_module;
 
-	/** Compiled fragment shader module. Required. */
+	/**
+	 * Compiled fragment shader module, or NULL for a pipeline with no
+	 * fragment stage, which writes depth and stencil only (a shadow map, a
+	 * depth pre-pass). With NULL, on every backend:
+	 * - #color_attachment_count is 0 (refused otherwise,
+	 *   CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED), and the pass it
+	 *   draws in has no colour attachments either (a pass's count and
+	 *   formats are the pipeline's);
+	 * - no chained crgpu_graphics_pipeline_multisample_desc has
+	 *   alpha_to_coverage (refused, the same code);
+	 * - the depth and stencil tests and writes run as with a fragment
+	 *   stage, the depth being the rasterized position's (no shader can
+	 *   change it);
+	 * - #depth_format may be CRGPU_FORMAT_UNKNOWN: such a pipeline writes
+	 *   nothing a pass keeps (its only effect is a vertex or mesh stage's
+	 *   own storage writes, where the device allows them).
+	 *
+	 * Maps to: VkGraphicsPipelineCreateInfo::pStages without a
+	 * VK_SHADER_STAGE_FRAGMENT_BIT stage (Vulkan);
+	 * D3D12_GRAPHICS_PIPELINE_STATE_DESC::PS, or the mesh stream's PS
+	 * subobject, left empty (D3D12); MTLRenderPipelineDescriptor's or
+	 * MTLMeshRenderPipelineDescriptor's fragmentFunction nil (Metal). NULL
+	 * since 0.7.0 (card S89); required before.
+	 */
 	crgpu_shader_module fragment_module;
 
 	/** Compiled geometry shader module. Optional — leave NULL to skip. A
@@ -6314,8 +6883,8 @@ typedef struct crgpu_graphics_pipeline_desc {
 	CRGPU_FORMAT color_attachment_formats[CRGPU_MAX_COLOR_ATTACHMENTS];
 	/**
 	 * Number of valid entries in #color_attachment_formats and
-	 * #blend_attachments. 0 for a pipeline that writes depth only. At most
-	 * CRGPU_MAX_COLOR_ATTACHMENTS.
+	 * #blend_attachments. 0 for a pipeline that writes depth only, and 0
+	 * when #fragment_module is NULL. At most CRGPU_MAX_COLOR_ATTACHMENTS.
 	 */
 	uint32_t color_attachment_count;
 
@@ -6489,6 +7058,64 @@ typedef struct crgpu_graphics_pipeline_multisample_desc {
 } crgpu_graphics_pipeline_multisample_desc;
 
 /**
+ * @brief Which channels of a colour attachment a pipeline writes. Since
+ * 0.7.0 (card S89).
+ *
+ * A combination of CRGPU_COLOR_WRITE_* bits; 0 writes none. A bit for a
+ * channel the attachment's format doesn't have is ignored, on every
+ * backend. Bits other than the four below are refused
+ * (CR_RESULT_GPU_INVALID_COLOR_WRITE_MASK).
+ *
+ * Maps to: VkColorComponentFlags (Vulkan, the same bits);
+ * D3D12_COLOR_WRITE_ENABLE (D3D12, the same bits); MTLColorWriteMask
+ * (Metal, the bits reversed: the backend translates each).
+ */
+typedef uint32_t CRGPU_COLOR_WRITE_MASK;
+
+enum {
+	CRGPU_COLOR_WRITE_R   = 0x1, /**< Red. */
+	CRGPU_COLOR_WRITE_G   = 0x2, /**< Green. */
+	CRGPU_COLOR_WRITE_B   = 0x4, /**< Blue. */
+	CRGPU_COLOR_WRITE_A   = 0x8, /**< Alpha. */
+	CRGPU_COLOR_WRITE_ALL = 0xF  /**< All four; what a pipeline without a
+	                              *   chained
+	                              *   crgpu_graphics_pipeline_color_write_desc
+	                              *   writes, as before 0.7.0. */
+};
+
+/**
+ * @brief Chained onto crgpu_graphics_pipeline_desc: the channels each colour
+ * attachment is written in. Since 0.7.0 (card S89).
+ *
+ * Without it every channel of every colour attachment is written, as before
+ * 0.7.0. These rules hold on every backend:
+ * - Entry i is for crgpu_graphics_pipeline_desc::color_attachment_formats[i];
+ *   only the first color_attachment_count are read.
+ * - Each is a combination of CRGPU_COLOR_WRITE_* bits, or refused.
+ * - Two of the first color_attachment_count that differ need a device
+ *   created with CRGPU_FEATURE_INDEPENDENT_BLEND, as differing blend
+ *   attachments do.
+ * - The mask applies whether blending is enabled or not: with blending, the
+ *   blended value is written in the masked channels only.
+ * - Chained onto a pipeline with no fragment stage (and so no colour
+ *   attachments) it is accepted and nothing of it is read.
+ *
+ * Maps to: VkPipelineColorBlendAttachmentState::colorWriteMask (Vulkan);
+ * D3D12_RENDER_TARGET_BLEND_DESC::RenderTargetWriteMask (D3D12);
+ * MTLRenderPipelineColorAttachmentDescriptor::writeMask, bits reversed
+ * (Metal).
+ */
+typedef struct crgpu_graphics_pipeline_color_write_desc {
+	/** `type` is CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_COLOR_WRITE_DESC;
+	 * `next` is the rest of crgpu_graphics_pipeline_desc's chain. Set by
+	 * the caller. See CR_STRUCT_BASE. */
+	CR_STRUCT_BASE base;
+	/** The channels written in each colour attachment, entry i for
+	 * attachment i. Each 0 to CRGPU_COLOR_WRITE_ALL. */
+	CRGPU_COLOR_WRITE_MASK write_masks[CRGPU_MAX_COLOR_ATTACHMENTS];
+} crgpu_graphics_pipeline_color_write_desc;
+
+/**
  * @brief Creates a graphics pipeline.
  *
  * One rule links the stages on every backend, whatever the graphics API
@@ -6511,17 +7138,25 @@ typedef struct crgpu_graphics_pipeline_multisample_desc {
  * @retval CR_RESULT_STRUCT_WRONG_TYPE `desc->base.type` is not
  *         CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC.
  * @retval CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN A struct in `desc->base.next`'s
- *         chain is neither a crgpu_graphics_pipeline_stencil_desc nor a
- *         crgpu_graphics_pipeline_multisample_desc (any struct at all
+ *         chain is none of crgpu_graphics_pipeline_stencil_desc,
+ *         crgpu_graphics_pipeline_multisample_desc and
+ *         crgpu_graphics_pipeline_color_write_desc (any struct at all
  *         before 0.7.0).
- * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN The chain holds two of
- *         either. Since 0.7.0.
+ * @retval CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN The chain holds two of any.
+ *         Since 0.7.0.
  * @retval CR_RESULT_NULL_OUTPUT_PARAMETER `out_pipeline` is NULL.
  * @retval CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED
- *         `desc->fragment_module` is NULL, or both `desc->vertex_module` and
- *         `desc->mesh_module` are.
+ *         Both `desc->vertex_module` and `desc->mesh_module` are NULL; or
+ *         `desc->fragment_module` is NULL and `desc->color_attachment_count`
+ *         is above 0. Or, checked after CR_RESULT_GPU_INVALID_SAMPLE_COUNT
+ *         below, `desc->fragment_module` is NULL and a chained
+ *         crgpu_graphics_pipeline_multisample_desc has alpha_to_coverage.
+ *         Before 0.7.0 (card S89), any NULL `desc->fragment_module`.
  * @retval CR_RESULT_GPU_INVALID_SHADER_STAGE `desc->vertex_module` and
- *         `desc->mesh_module` are both set.
+ *         `desc->mesh_module` are both set. Or, checked after
+ *         CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED below (since 0.7.0),
+ *         `desc->task_module` is set and `desc->mesh_module` isn't, or
+ *         `desc->task_module`'s stage is not CRGPU_SHADER_STAGE_TASK.
  * @retval CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED `desc->mesh_module`
  *         is set and the device wasn't created with
  *         CRGPU_FEATURE_MESH_SHADING.
@@ -6556,12 +7191,24 @@ typedef struct crgpu_graphics_pipeline_multisample_desc {
  *         each one's fields in declaration order with its ops. Since 0.4.0.
  * @retval CR_RESULT_GPU_INVALID_BLEND_OP An op of such an attachment is no
  *         CRGPU_BLEND_OP. Since 0.4.0.
+ * @retval CR_RESULT_GPU_INVALID_COLOR_WRITE_MASK A
+ *         crgpu_graphics_pipeline_color_write_desc is chained and one of its
+ *         first `desc->color_attachment_count` masks, in index order, holds
+ *         a bit outside CRGPU_COLOR_WRITE_ALL. Since 0.7.0 (card S89).
  * @retval CR_RESULT_GPU_INDEPENDENT_BLEND_NOT_SUPPORTED Two of the first
- *         `desc->color_attachment_count` blend attachments differ and the
- *         device wasn't created with CRGPU_FEATURE_INDEPENDENT_BLEND.
+ *         `desc->color_attachment_count` blend attachments differ, or two of
+ *         a chained crgpu_graphics_pipeline_color_write_desc's first
+ *         `desc->color_attachment_count` masks differ (since 0.7.0, card
+ *         S89), and the device wasn't created with
+ *         CRGPU_FEATURE_INDEPENDENT_BLEND.
  * @retval CR_RESULT_GPU_FEATURE_NOT_SUPPORTED Such an attachment names an
  *         SRC1 factor and the device wasn't created with
- *         CRGPU_FEATURE_DUAL_SOURCE_BLEND. Since 0.4.0.
+ *         CRGPU_FEATURE_DUAL_SOURCE_BLEND. Since 0.4.0. Or, checked right
+ *         after `desc->task_module`'s stage (CR_RESULT_GPU_INVALID_SHADER_STAGE
+ *         above), `desc->task_module` is set and the device wasn't created
+ *         with CRGPU_FEATURE_TASK_SHADING (unreachable through a module made
+ *         on the same device, which was refused; kept for a module of
+ *         another device, which is already undefined). Since 0.7.0.
  * @retval CR_RESULT_GPU_INVALID_STENCIL_OP An operation of the stencil
  *         state is no CRGPU_STENCIL_OP: the front face's then the back's,
  *         each in fail_op, pass_op, depth_fail_op order, its compare_op
@@ -6571,7 +7218,9 @@ typedef struct crgpu_graphics_pipeline_multisample_desc {
  * @retval CR_RESULT_GPU_INVALID_SAMPLE_COUNT A
  *         crgpu_graphics_pipeline_multisample_desc is chained and its
  *         `sample_count` is not 1, 2, 4 or 8. Checked after the stencil
- *         state. Since 0.7.0 (card A4).
+ *         state, and before its alpha_to_coverage with no fragment stage
+ *         (CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED, above). Since
+ *         0.7.0 (card A4).
  * @retval CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED Its `sample_count` is
  *         above 1 and one of the first `desc->color_attachment_count`
  *         colour attachment formats, in index order, then
@@ -6611,7 +7260,11 @@ void crgpu_graphics_pipeline_destroy(crgpu_graphics_pipeline pipeline);
 /**
  * @brief Binds a graphics pipeline for subsequent draws.
  *
- * Call inside a rendering pass, after crgpu_command_list_begin_rendering().
+ * Call inside a rendering pass, after crgpu_command_list_begin_rendering(),
+ * or on a bundle. Outside a pass on any other list it records nothing, on
+ * every backend. What a draw reads is stated once, on
+ * crgpu_command_list_draw(); this bind ends any compute pipeline's binding
+ * (graphics and compute share one pipeline slot on some backends).
  *
  * @param[in] cmd      Command list being recorded.
  * @param[in] pipeline Graphics pipeline to bind.
@@ -6821,8 +7474,12 @@ void crgpu_command_list_set_vertex_buffers(
  * @brief Binds the index buffer indexed draws read: a range of a buffer and
  * the indices' width.
  *
- * Stays bound for later indexed draws in the list until replaced. Indexed
- * draws (direct and indirect) read their first index relative to `offset`.
+ * Stays bound for later indexed draws in the list, across passes, until
+ * replaced, or until crgpu_command_list_begin(), _begin_bundle() or
+ * _execute_bundle(); an indexed draw with none bound by that rule is
+ * refused (crgpu_command_list_draw()). Indexed draws (direct and indirect)
+ * read their first index relative to `offset`. A call that records nothing
+ * leaves what was bound before it.
  *
  * Nothing is recorded when: `cmd` or `buffer` is NULL; `buffer` wasn't
  * created with CRGPU_BUFFER_USAGE_INDEX; `format` is not
@@ -6846,15 +7503,50 @@ void crgpu_command_list_set_index_buffer(
 /**
  * @brief Records a non-indexed, non-instanced draw.
  *
- * Reads the viewport and scissor rectangle set at index 0 since its pass
- * began; a draw with either not set since then is undefined.
- * @see crgpu_command_list_set_viewports()
+ * What every draw reads, on every backend, whatever the graphics API
+ * underneath keeps:
+ * - the graphics pipeline bound since the pass began (or since the
+ *   bundle's begin), not ended by crgpu_command_list_execute_bundle() or a
+ *   compute bind;
+ * - for an indexed draw, the index buffer bound since
+ *   crgpu_command_list_begin() (or the bundle's begin, or the last
+ *   crgpu_command_list_execute_bundle());
+ * - the viewport and scissor rectangle set at index 0 since its pass began
+ *   (crgpu_command_list_set_viewports());
+ * - the descriptor sets, push constants and vertex buffers bound since
+ *   the pipeline.
+ * The first two are checked; a draw without them records nothing and
+ * returns its code. Without the others what the draw does is undefined.
+ * A count of 0 records nothing and returns CR_SUCCESS, after every check.
  *
- * @param[in] cmd                   Command list being recorded.
+ * "A draw" here is each of crgpu_command_list_draw(), _draw_indexed(),
+ * _draw_instanced(), _draw_indexed_instanced(), _draw_indirect() and
+ * _draw_indexed_indirect(); crgpu_command_list_dispatch_mesh() reads the
+ * graphics pipeline by the same rule.
+ *
+ * Maps to: vkCmdDraw (Vulkan); DrawInstanced with one instance (D3D12);
+ * drawPrimitives:vertexStart:vertexCount: (Metal).
+ *
+ * @param[in] cmd                   Command list being recorded: of a DIRECT
+ *                                  allocator inside a rendering pass, or a
+ *                                  BUNDLE allocator.
  * @param[in] vertex_count          Number of vertices to draw.
  * @param[in] start_vertex_location Index of the first vertex.
+ *
+ * Checked in this order, on every backend; a refused call records nothing:
+ * @retval CR_SUCCESS The draw was recorded, or a count is 0.
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST `cmd` is NULL (or, in Debug,
+ *         destroyed).
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE `cmd` is of a COPY or
+ *         COMPUTE allocator.
+ * @retval CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING `cmd` is of a DIRECT
+ *         allocator and no rendering pass is open on it.
+ * @retval CR_RESULT_GPU_NO_GRAPHICS_PIPELINE No graphics pipeline is bound
+ *         by the rule above.
+ * @retval CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND The bound pipeline is a mesh
+ *         pipeline (crgpu_graphics_pipeline_desc::mesh_module).
  */
-void crgpu_command_list_draw(
+CR_RESULT crgpu_command_list_draw(
     crgpu_command_list cmd,
     uint32_t vertex_count,
     uint32_t start_vertex_location);
@@ -6862,18 +7554,24 @@ void crgpu_command_list_draw(
 /**
  * @brief Records an indexed, non-instanced draw.
  *
- * Reads the viewport and scissor rectangle set at index 0 since its pass
- * began; a draw with either not set since then is undefined.
- * @see crgpu_command_list_set_viewports()
+ * The rule of crgpu_command_list_draw() holds. Maps to: vkCmdDrawIndexed
+ * (Vulkan); DrawIndexedInstanced with one instance (D3D12);
+ * drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:
+ * instanceCount:baseVertex:baseInstance: (Metal).
  *
- * @param[in] cmd                  Command list being recorded.
+ * @param[in] cmd                  Command list being recorded, as for
+ *                                 crgpu_command_list_draw().
  * @param[in] index_count          Number of indices to read from the bound
  *                                 index buffer.
  * @param[in] start_index_location Index of the first index to read.
  * @param[in] base_vertex_location Value added to each index before it selects
  *                                 a vertex.
+ *
+ * @return As crgpu_command_list_draw(), then:
+ * @retval CR_RESULT_GPU_NO_INDEX_BUFFER No index buffer is bound by the
+ *         rule.
  */
-void crgpu_command_list_draw_indexed(
+CR_RESULT crgpu_command_list_draw_indexed(
     crgpu_command_list cmd,
     uint32_t index_count,
     uint32_t start_index_location,
@@ -6882,19 +7580,21 @@ void crgpu_command_list_draw_indexed(
 /**
  * @brief Records a non-indexed, instanced draw.
  *
- * Reads the viewport and scissor rectangle set at index 0 since its pass
- * began; a draw with either not set since then is undefined.
- * @see crgpu_command_list_set_viewports()
+ * The rule and results of crgpu_command_list_draw(); a 0 `instance_count`
+ * records nothing too.
  *
- * @param[in] cmd                       Command list being recorded.
+ * @param[in] cmd                       Command list being recorded, as for
+ *                                      crgpu_command_list_draw().
  * @param[in] vertex_count_per_instance Number of vertices to draw per
  *                                      instance.
  * @param[in] instance_count            Number of instances to draw.
  * @param[in] start_vertex_location     Index of the first vertex.
  * @param[in] start_instance_location   Value added to each instance index
  *                                      before per-instance data is read.
+ *
+ * @return As crgpu_command_list_draw().
  */
-void crgpu_command_list_draw_instanced(
+CR_RESULT crgpu_command_list_draw_instanced(
     crgpu_command_list cmd,
     uint32_t vertex_count_per_instance,
     uint32_t instance_count,
@@ -6904,11 +7604,11 @@ void crgpu_command_list_draw_instanced(
 /**
  * @brief Records an indexed, instanced draw.
  *
- * Reads the viewport and scissor rectangle set at index 0 since its pass
- * began; a draw with either not set since then is undefined.
- * @see crgpu_command_list_set_viewports()
+ * The rule and results of crgpu_command_list_draw_indexed(); a 0
+ * `instance_count` records nothing too.
  *
- * @param[in] cmd                      Command list being recorded.
+ * @param[in] cmd                      Command list being recorded, as for
+ *                                     crgpu_command_list_draw().
  * @param[in] index_count_per_instance Number of indices to read per instance.
  * @param[in] instance_count           Number of instances to draw.
  * @param[in] start_index_location     Index of the first index to read.
@@ -6916,8 +7616,10 @@ void crgpu_command_list_draw_instanced(
  *                                     selects a vertex.
  * @param[in] start_instance_location  Value added to each instance index
  *                                     before per-instance data is read.
+ *
+ * @return As crgpu_command_list_draw_indexed().
  */
-void crgpu_command_list_draw_indexed_instanced(
+CR_RESULT crgpu_command_list_draw_indexed_instanced(
     crgpu_command_list cmd,
     uint32_t index_count_per_instance,
     uint32_t instance_count,
@@ -6972,36 +7674,65 @@ typedef struct crgpu_draw_indexed_indirect_args {
  * @brief Records `draw_count` non-indexed draws, each reading its arguments
  * from a consecutive crgpu_draw_indirect_args entry in a buffer.
  *
- * Reads the viewport and scissor rectangle set at index 0 since its pass
- * began; a draw with either not set since then is undefined.
- * @see crgpu_command_list_set_viewports()
+ * The rule of crgpu_command_list_draw() holds for what is bound. The
+ * caller writes the entries before the draws run and moves the buffer to
+ * CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT (crgpu_command_list_pipeline_barrier())
+ * after a GPU write (a buffer of CRGPU_MEMORY_KIND_UPLOAD is readable so
+ * from creation). The counts the GPU reads are the caller's to keep;
+ * Carrottus GPU never reads, clamps or rewrites them. A `draw_count` of 0
+ * records nothing and returns CR_SUCCESS, after every check.
  *
- * The buffer must be in CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT (see
- * crgpu_command_list_pipeline_barrier()) and have been created with
- * CRGPU_BUFFER_USAGE_INDIRECT.
+ * Maps to: vkCmdDrawIndirect (Vulkan); ExecuteIndirect with a draw
+ * signature of `stride` (made with the device for the tight stride, on
+ * first use for any other) (D3D12); drawPrimitives:indirectBuffer:
+ * indirectBufferOffset: once per entry (Metal, which has no native
+ * multi-draw from a buffer).
  *
- * Maps to: vkCmdDrawIndirect (Vulkan), ID3D12GraphicsCommandList::ExecuteIndirect
- * against an internal draw-only command signature (D3D12),
- * drawPrimitives:indirectBuffer:indirectBufferOffset: looped `draw_count` times
- * (Metal, which has no native multi-draw-from-buffer primitive).
+ * @param[in] cmd        Command list being recorded: of a DIRECT allocator
+ *                       inside a rendering pass, or a BUNDLE allocator.
+ * @param[in] buffer     Buffer holding the entries, created with
+ *                       CRGPU_BUFFER_USAGE_INDIRECT. Borrowed until the
+ *                       list's submission has finished.
+ * @param[in] offset     Byte offset of the first entry: a multiple of 4.
+ * @param[in] draw_count Number of draws: at most 1 on a device created
+ *                       without CRGPU_FEATURE_MULTI_DRAW_INDIRECT, else at
+ *                       most CRGPU_ADAPTER_PROPERTIES::max_draw_indirect_count.
+ * @param[in] stride     Byte stride between entries: a multiple of 4 and at
+ *                       least sizeof(crgpu_draw_indirect_args), whatever
+ *                       `draw_count` is. Pass that size for a tightly packed
+ *                       buffer; a larger stride skips the caller's own data
+ *                       between entries, on every backend.
  *
- * @param[in] cmd        Command list being recorded.
- * @param[in] buffer     Buffer holding `draw_count` consecutive
- *                       crgpu_draw_indirect_args entries.
- * @param[in] offset     Byte offset of the first entry.
- * @param[in] draw_count Number of draws to issue, at most
- *                       CRGPU_ADAPTER_PROPERTIES::max_draw_indirect_count
- *                       on a device created with
- *                       CRGPU_FEATURE_MULTI_DRAW_INDIRECT, else 1; with
- *                       more, nothing is recorded.
- * @param[in] stride     Byte stride between consecutive entries: a multiple
- *                       of 4, and at least
- *                       sizeof(crgpu_draw_indirect_args); otherwise
- *                       nothing is recorded. Pass that size for a tightly
- *                       packed buffer; a larger stride skips the caller's
- *                       own data between entries, on every backend.
+ * Checked in this order, on every backend; a refused call records nothing:
+ * @retval CR_SUCCESS The draws were recorded, or `draw_count` is 0.
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST `cmd` is NULL (or, in Debug,
+ *         destroyed).
+ * @retval CR_RESULT_GPU_INVALID_BUFFER `buffer` is NULL (or, in Debug,
+ *         destroyed).
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE `cmd` is of a COPY or
+ *         COMPUTE allocator.
+ * @retval CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING `cmd` is of a DIRECT
+ *         allocator and no rendering pass is open on it.
+ * @retval CR_RESULT_GPU_NO_GRAPHICS_PIPELINE As crgpu_command_list_draw().
+ * @retval CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND As crgpu_command_list_draw().
+ * @retval CR_RESULT_GPU_INVALID_BUFFER_USAGE `buffer` wasn't created with
+ *         CRGPU_BUFFER_USAGE_INDIRECT.
+ * @retval CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT `offset` is not a multiple
+ *         of 4.
+ * @retval CR_RESULT_GPU_INDIRECT_STRIDE `stride` is not a multiple of 4, or
+ *         is less than sizeof(crgpu_draw_indirect_args).
+ * @retval CR_RESULT_GPU_INDIRECT_DRAW_COUNT `draw_count` is above 1 on a
+ *         device created without CRGPU_FEATURE_MULTI_DRAW_INDIRECT, or above
+ *         max_draw_indirect_count.
+ * @retval CR_RESULT_GPU_INDIRECT_RANGE `draw_count` is 1 or more and
+ *         `offset` + `stride` x (`draw_count` - 1) +
+ *         sizeof(crgpu_draw_indirect_args) is past the buffer's size
+ *         (worked out with no wrap).
+ * @return CR_RESULT_API_SPECIFIC_FAILURE or CR_RESULT_OUT_OF_MEMORY where
+ *         D3D12 makes the signature for a stride other than the tight one
+ *         and fails, after every check; nothing is recorded.
  */
-void crgpu_command_list_draw_indirect(
+CR_RESULT crgpu_command_list_draw_indirect(
     crgpu_command_list cmd,
     crgpu_buffer buffer,
     uint64_t offset,
@@ -7011,35 +7742,207 @@ void crgpu_command_list_draw_indirect(
 /**
  * @brief Indexed variant of crgpu_command_list_draw_indirect().
  *
- * Reads the viewport and scissor rectangle set at index 0 since its pass
- * began; a draw with either not set since then is undefined.
- * @see crgpu_command_list_set_viewports()
- *
  * Reads crgpu_draw_indexed_indirect_args entries and draws with the index
- * buffer bound by crgpu_command_list_set_index_buffer().
+ * buffer bound by crgpu_command_list_set_index_buffer(), by
+ * crgpu_command_list_draw()'s rule.
  *
- * @param[in] cmd        Command list being recorded.
- * @param[in] buffer     Buffer holding `draw_count` consecutive
- *                       crgpu_draw_indexed_indirect_args entries.
- * @param[in] offset     Byte offset of the first entry.
- * @param[in] draw_count Number of draws to issue, at most
- *                       CRGPU_ADAPTER_PROPERTIES::max_draw_indirect_count
- *                       on a device created with
- *                       CRGPU_FEATURE_MULTI_DRAW_INDIRECT, else 1; with
- *                       more, nothing is recorded.
- * @param[in] stride     Byte stride between consecutive entries: a multiple
- *                       of 4, and at least
- *                       sizeof(crgpu_draw_indexed_indirect_args);
- *                       otherwise nothing is recorded. Pass that size for a
- *                       tightly packed buffer; a larger stride skips the
- *                       caller's own data between entries, on every backend.
+ * @param[in] cmd        As crgpu_command_list_draw_indirect().
+ * @param[in] buffer     Buffer holding the crgpu_draw_indexed_indirect_args
+ *                       entries, as crgpu_command_list_draw_indirect().
+ * @param[in] offset     As crgpu_command_list_draw_indirect().
+ * @param[in] draw_count As crgpu_command_list_draw_indirect().
+ * @param[in] stride     Byte stride between entries: a multiple of 4 and at
+ *                       least sizeof(crgpu_draw_indexed_indirect_args)
+ *                       (20 bytes), whatever `draw_count` is.
+ *
+ * @return As crgpu_command_list_draw_indirect(), with
+ *         CR_RESULT_GPU_NO_INDEX_BUFFER after
+ *         CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND, and the stride and range
+ *         against sizeof(crgpu_draw_indexed_indirect_args).
  */
-void crgpu_command_list_draw_indexed_indirect(
+CR_RESULT crgpu_command_list_draw_indexed_indirect(
     crgpu_command_list cmd,
     crgpu_buffer buffer,
     uint64_t offset,
     uint32_t draw_count,
     uint32_t stride);
+
+/**
+ * @brief Indirect draws whose number the GPU reads from a count buffer: 1
+ * where the backend in this build implements them, Vulkan and D3D12. 0 on
+ * Metal, which has no draw taking a count from a buffer. Says nothing about
+ * a GPU: it pairs with CRGPU_FEATURE_DRAW_INDIRECT_COUNT, which a GPU of a
+ * backend where the macro is 0 never has. Where it is 0 the calls below
+ * aren't declared.
+ */
+#if CRGPU_COMPILE_VULKAN_API || CRGPU_COMPILE_D3D12_API
+#define CRGPU_EXT_DRAW_INDIRECT_COUNT 1
+#else
+#define CRGPU_EXT_DRAW_INDIRECT_COUNT 0
+#endif
+
+#if CRGPU_EXT_DRAW_INDIRECT_COUNT
+
+/**
+ * @brief Records up to `max_draw_count` non-indexed draws, each reading its
+ * arguments from a consecutive crgpu_draw_indirect_args entry in `buffer`;
+ * how many is the 32-bit unsigned count at `count_offset` in
+ * `count_buffer`, read by the GPU when the draws run.
+ *
+ * The draws issued are the smaller of the count read and `max_draw_count`,
+ * clamped by the GPU on every backend that has the call; a count of 0 draws
+ * nothing. Carrottus GPU never reads, clamps or rewrites the count or the
+ * entries: they are the caller's to write before the draws run. Everything
+ * else is crgpu_command_list_draw_indirect()'s: the rule of
+ * crgpu_command_list_draw() for what is bound, the entries' layout,
+ * CRGPU_FEATURE_DRAW_INDIRECT_FIRST_INSTANCE for a first_instance other
+ * than 0.
+ *
+ * Both buffers are in CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT when the draws
+ * run: the caller moves them there after a GPU write
+ * (crgpu_command_list_pipeline_barrier()); a buffer of
+ * CRGPU_MEMORY_KIND_UPLOAD is readable so from creation. They may be the
+ * same buffer, the count's 4 bytes beside the entries; the call doesn't
+ * check that the count overlaps no entry (the caller's layout).
+ *
+ * A `max_draw_count` of 0 records nothing and returns CR_SUCCESS, after
+ * every check.
+ *
+ * Maps to: vkCmdDrawIndirectCount (Vulkan); ExecuteIndirect with the draw
+ * signature of `stride` (the one crgpu_command_list_draw_indirect() uses),
+ * MaxCommandCount `max_draw_count`, and the count buffer and offset
+ * (D3D12). Metal: not declared (CRGPU_EXT_DRAW_INDIRECT_COUNT is 0).
+ *
+ * Thread: the library's rule (a list is used by one caller at a time).
+ *
+ * @param[in] cmd            Command list being recorded: of a DIRECT
+ *                           allocator inside a rendering pass, or a BUNDLE
+ *                           allocator.
+ * @param[in] buffer         Buffer holding the entries, created with
+ *                           CRGPU_BUFFER_USAGE_INDIRECT. Borrowed until the
+ *                           list's submission has finished.
+ * @param[in] offset         Byte offset of the first entry: a multiple of 4.
+ * @param[in] count_buffer   Buffer holding the count, a uint32_t, created
+ *                           with CRGPU_BUFFER_USAGE_INDIRECT; may be
+ *                           `buffer`. Borrowed until the list's submission
+ *                           has finished.
+ * @param[in] count_offset   Byte offset of the count: a multiple of 4, with
+ *                           its 4 bytes within `count_buffer`'s size.
+ * @param[in] max_draw_count The most draws issued, whatever the count:
+ *                           0 to 1 on a device created without
+ *                           CRGPU_FEATURE_MULTI_DRAW_INDIRECT, else 0 to
+ *                           CRGPU_ADAPTER_PROPERTIES::max_draw_indirect_count.
+ *                           The entries for all of them must be within
+ *                           `buffer`, whatever the count turns out to be.
+ * @param[in] stride         Byte stride between entries: a multiple of 4 and
+ *                           at least sizeof(crgpu_draw_indirect_args),
+ *                           whatever `max_draw_count` is.
+ *
+ * Checked in this order, on every backend; a refused call records nothing:
+ * @retval CR_SUCCESS The draws were recorded, or `max_draw_count` is 0.
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST `cmd` is NULL (or, in Debug,
+ *         destroyed).
+ * @retval CR_RESULT_GPU_INVALID_BUFFER `buffer` or `count_buffer` is NULL
+ *         (or, in Debug, destroyed).
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE `cmd` is of a COPY or
+ *         COMPUTE allocator.
+ * @retval CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED The device
+ *         was created without CRGPU_FEATURE_DRAW_INDIRECT_COUNT.
+ * @retval CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING `cmd` is of a DIRECT
+ *         allocator and no rendering pass is open on it.
+ * @retval CR_RESULT_GPU_NO_GRAPHICS_PIPELINE As crgpu_command_list_draw().
+ * @retval CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND As crgpu_command_list_draw().
+ * @retval CR_RESULT_GPU_INVALID_BUFFER_USAGE `buffer` or `count_buffer`
+ *         wasn't created with CRGPU_BUFFER_USAGE_INDIRECT.
+ * @retval CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT `offset` or
+ *         `count_offset` is not a multiple of 4.
+ * @retval CR_RESULT_GPU_INDIRECT_STRIDE `stride` is not a multiple of 4, or
+ *         is less than sizeof(crgpu_draw_indirect_args).
+ * @retval CR_RESULT_GPU_INDIRECT_DRAW_COUNT `max_draw_count` is above 1 on
+ *         a device created without CRGPU_FEATURE_MULTI_DRAW_INDIRECT, or
+ *         above max_draw_indirect_count.
+ * @retval CR_RESULT_GPU_INDIRECT_RANGE `max_draw_count` is 1 or more and
+ *         `offset` + `stride` x (`max_draw_count` - 1) +
+ *         sizeof(crgpu_draw_indirect_args) is past `buffer`'s size, or
+ *         `count_offset` is past `count_buffer`'s size or fewer than 4 bytes
+ *         of it follow (each worked out with no wrap).
+ * @return CR_RESULT_API_SPECIFIC_FAILURE or CR_RESULT_OUT_OF_MEMORY where
+ *         D3D12 makes the signature for a stride other than the tight one
+ *         and fails, after every check; nothing is recorded.
+ */
+CR_RESULT crgpu_command_list_draw_indirect_count(
+    crgpu_command_list cmd,
+    crgpu_buffer buffer,
+    uint64_t offset,
+    crgpu_buffer count_buffer,
+    uint64_t count_offset,
+    uint32_t max_draw_count,
+    uint32_t stride);
+
+/**
+ * @brief Indexed variant of crgpu_command_list_draw_indirect_count(): reads
+ * crgpu_draw_indexed_indirect_args entries and draws with the index buffer
+ * bound by crgpu_command_list_set_index_buffer().
+ *
+ * Every rule of crgpu_command_list_draw_indirect_count() holds, the
+ * entries' size being sizeof(crgpu_draw_indexed_indirect_args).
+ *
+ * Maps to: vkCmdDrawIndexedIndirectCount (Vulkan); ExecuteIndirect with the
+ * indexed draw signature of `stride`, MaxCommandCount `max_draw_count` and
+ * the count buffer (D3D12). Metal: not declared.
+ *
+ * Thread: the library's rule (a list is used by one caller at a time).
+ *
+ * @param[in] cmd            As crgpu_command_list_draw_indirect_count().
+ * @param[in] buffer         Buffer holding crgpu_draw_indexed_indirect_args
+ *                           entries, created with CRGPU_BUFFER_USAGE_INDIRECT.
+ * @param[in] offset         Byte offset of the first entry: a multiple of 4.
+ * @param[in] count_buffer   As crgpu_command_list_draw_indirect_count().
+ * @param[in] count_offset   As crgpu_command_list_draw_indirect_count().
+ * @param[in] max_draw_count As crgpu_command_list_draw_indirect_count().
+ * @param[in] stride         Byte stride between entries: a multiple of 4 and
+ *                           at least sizeof(crgpu_draw_indexed_indirect_args).
+ *
+ * Checked in this order, on every backend; a refused call records nothing:
+ * @retval CR_SUCCESS The draws were recorded, or `max_draw_count` is 0.
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST `cmd` is NULL (or, in Debug,
+ *         destroyed).
+ * @retval CR_RESULT_GPU_INVALID_BUFFER `buffer` or `count_buffer` is NULL
+ *         (or, in Debug, destroyed).
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE `cmd` is of a COPY or
+ *         COMPUTE allocator.
+ * @retval CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED The device
+ *         was created without CRGPU_FEATURE_DRAW_INDIRECT_COUNT.
+ * @retval CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING `cmd` is of a DIRECT
+ *         allocator and no rendering pass is open on it.
+ * @retval CR_RESULT_GPU_NO_GRAPHICS_PIPELINE As crgpu_command_list_draw().
+ * @retval CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND As crgpu_command_list_draw().
+ * @retval CR_RESULT_GPU_NO_INDEX_BUFFER As
+ *         crgpu_command_list_draw_indexed().
+ * @retval CR_RESULT_GPU_INVALID_BUFFER_USAGE `buffer` or `count_buffer`
+ *         wasn't created with CRGPU_BUFFER_USAGE_INDIRECT.
+ * @retval CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT `offset` or
+ *         `count_offset` is not a multiple of 4.
+ * @retval CR_RESULT_GPU_INDIRECT_STRIDE `stride` is not a multiple of 4, or
+ *         is less than sizeof(crgpu_draw_indexed_indirect_args).
+ * @retval CR_RESULT_GPU_INDIRECT_DRAW_COUNT As
+ *         crgpu_command_list_draw_indirect_count().
+ * @retval CR_RESULT_GPU_INDIRECT_RANGE As
+ *         crgpu_command_list_draw_indirect_count(), with
+ *         sizeof(crgpu_draw_indexed_indirect_args).
+ * @return CR_RESULT_API_SPECIFIC_FAILURE or CR_RESULT_OUT_OF_MEMORY As
+ *         crgpu_command_list_draw_indirect_count().
+ */
+CR_RESULT crgpu_command_list_draw_indexed_indirect_count(
+    crgpu_command_list cmd,
+    crgpu_buffer buffer,
+    uint64_t offset,
+    crgpu_buffer count_buffer,
+    uint64_t count_offset,
+    uint32_t max_draw_count,
+    uint32_t stride);
+
+#endif /* CRGPU_EXT_DRAW_INDIRECT_COUNT */
 
 // ============================================================================
 //  Mesh Shading
@@ -7119,23 +8022,59 @@ typedef struct CRGPU_MESH_SHADING_LIMITS {
 } CRGPU_MESH_SHADING_LIMITS;
 
 /**
+ * @brief Task shading's limits, chained onto CRGPU_ADAPTER_PROPERTIES. All 0
+ * when the adapter lacks CRGPU_FEATURE_TASK_SHADING. Since 0.7.0.
+ *
+ * Vulkan: VkPhysicalDeviceMeshShaderPropertiesEXT. D3D12: the limits Shader
+ * Model 6.5 fixes for amplification shaders (it has no query). Metal: the
+ * limits of Metal 3's object shaders on every Apple GPU (Apple's "Metal
+ * Feature Set Tables").
+ */
+typedef struct CRGPU_TASK_SHADING_LIMITS {
+	/** `type` is CR_STRUCT_TYPE_GPU_TASK_SHADING_LIMITS; `next` is the rest
+	 * of the adapter properties' chain. The caller sets the type; Carrottus
+	 * GPU fills in the rest. See CR_STRUCT_BASE. */
+	CR_STRUCT_BASE_OUT base;
+	/** Most bytes in one task workgroup's payload: the most a task module's
+	 * crgpu_shader_module_task_desc::payload_size may be. Vulkan:
+	 * maxTaskPayloadSize. D3D12: 16384. Metal: 16384. */
+	uint32_t max_task_payload_size;
+	/** Most invocations in one task workgroup. Vulkan:
+	 * maxTaskWorkGroupInvocations. D3D12: 128. Metal: 1024, an object
+	 * threadgroup's threads. */
+	uint32_t max_task_workgroup_invocations;
+	/** Most mesh workgroups one task workgroup may launch, all three
+	 * counts multiplied. Vulkan: maxMeshWorkGroupTotalCount. D3D12: 2^22.
+	 * Metal: 1024 (a mesh grid's threadgroups). A task workgroup that
+	 * launches more is undefined: the count is the GPU's, so nothing on
+	 * the CPU can check it. */
+	uint32_t max_mesh_workgroups_per_task_workgroup;
+} CRGPU_TASK_SHADING_LIMITS;
+
+/**
  * @brief Records a mesh-shader dispatch against the bound mesh-shader
  * pipeline.
  *
  * Callable only inside a rendering pass (between crgpu_command_list_begin_rendering()
  * and crgpu_command_list_end_rendering()), unlike crgpu_command_list_dispatch(), which
- * targets a compute pipeline outside one. Does nothing if the bound pipeline
- * is not a mesh-shader pipeline, or if the device was created without
- * CRGPU_FEATURE_MESH_SHADING.
+ * targets a compute pipeline outside one.
  *
- * Maps to: vkCmdDrawMeshTasksEXT (Vulkan), ID3D12GraphicsCommandList6::
- * DispatchMesh (D3D12), drawMeshThreadgroups:threadsPerObjectThreadgroup:
- * threadsPerMeshThreadgroup: with a nil object function (Metal, since
- * crgpu_graphics_pipeline_desc has no task_module-driven path yet).
+ * Maps to: vkCmdDrawMeshTasksEXT (Vulkan); ID3D12GraphicsCommandList6::
+ * DispatchMesh (D3D12); drawMeshThreadgroups:threadsPerObjectThreadgroup:
+ * threadsPerMeshThreadgroup: (Metal), threadsPerObjectThreadgroup from the
+ * task module's workgroup_size when the pipeline has one, {1,1,1} (which
+ * Metal ignores) when it hasn't.
  *
  * The group counts are in workgroups, not threads: they match the
  * [numthreads]/local_size the pipeline's mesh module declares, the same
  * convention crgpu_command_list_dispatch() uses for compute.
+ *
+ * With a task stage in the bound pipeline, the group counts are task
+ * workgroups (the task module's workgroup_size), and each task workgroup
+ * launches the mesh workgroups it chooses, at most
+ * CRGPU_TASK_SHADING_LIMITS::max_mesh_workgroups_per_task_workgroup in all
+ * (undefined past it). Without one, as before, they are mesh workgroups.
+ * The counts' rule below is the same either way.
  *
  * Two rules hold on every backend, whatever the graphics API underneath
  * keeps:
@@ -7143,18 +8082,36 @@ typedef struct CRGPU_MESH_SHADING_LIMITS {
  * - Each group count is at most 65535, and their product at most 1024.
  *   Vulkan and D3D12 guarantee 2^22 in all; a mesh grid holds 1024
  *   threadgroups on every Metal 3 GPU (Apple's "Metal Feature Set Tables",
- *   the Apple7 column), the smaller. What a dispatch past that does is
- *   undefined. A 0 in any dispatches nothing.
+ *   the Apple7 column), the smaller. Checked; a 0 in any records nothing
+ *   and returns CR_SUCCESS, after every check.
  * - A mesh dispatch reads the graphics pipeline and state bound in the
- *   pass, as a draw does, the viewport and scissor rectangle set at index 0
- *   since its pass began included (crgpu_command_list_set_viewports()).
+ *   pass by crgpu_command_list_draw()'s rule, the viewport and scissor
+ *   rectangle set at index 0 since its pass began included
+ *   (crgpu_command_list_set_viewports()). The pipeline is checked.
  *
- * @param[in] cmd           Command list being recorded.
- * @param[in] group_count_x Number of mesh shader workgroups in X.
- * @param[in] group_count_y Number of mesh shader workgroups in Y.
- * @param[in] group_count_z Number of mesh shader workgroups in Z.
+ * @param[in] cmd           Command list being recorded: of a DIRECT
+ *                          allocator, inside a rendering pass.
+ * @param[in] group_count_x Workgroups in X, mesh or task (above).
+ * @param[in] group_count_y Workgroups in Y, mesh or task (above).
+ * @param[in] group_count_z Workgroups in Z, mesh or task (above).
+ *
+ * Checked in this order, on every backend; a refused call records nothing:
+ * @retval CR_SUCCESS Recorded, or a count is 0.
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST `cmd` is NULL (or, in Debug,
+ *         destroyed).
+ * @retval CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED The device was
+ *         created without CRGPU_FEATURE_MESH_SHADING.
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE `cmd` is of a COPY,
+ *         COMPUTE or BUNDLE allocator.
+ * @retval CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING No pass is open on `cmd`.
+ * @retval CR_RESULT_GPU_NO_GRAPHICS_PIPELINE No graphics pipeline is bound
+ *         by crgpu_command_list_draw()'s rule.
+ * @retval CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND The bound pipeline is not a
+ *         mesh pipeline.
+ * @retval CR_RESULT_GPU_DISPATCH_GROUP_COUNT A count is above 65535, or
+ *         their product above 1024 (worked out in 64 bits).
  */
-void crgpu_command_list_dispatch_mesh(
+CR_RESULT crgpu_command_list_dispatch_mesh(
     crgpu_command_list cmd,
     uint32_t group_count_x,
     uint32_t group_count_y,
@@ -8280,6 +9237,10 @@ CR_RESULT crgpu_compute_pipeline_get_desc(
  * (crgpu_command_list_bind_compute_descriptor_sets()) or bindless resources after
  * this, then dispatch.
  *
+ * Call outside a rendering pass; inside one it records nothing, on every
+ * backend. This bind ends any graphics pipeline's binding. What a dispatch
+ * reads is stated once, on crgpu_command_list_dispatch().
+ *
  * @param[in] cmd      Command list being recorded.
  * @param[in] pipeline Compute pipeline to bind.
  */
@@ -8336,26 +9297,40 @@ void crgpu_command_list_push_compute_constants(
  * The group counts are in workgroups, not threads: they match the
  * [numthreads]/local_size declared in the compute shader.
  *
- * Two rules hold on every backend, whatever the graphics API underneath
- * keeps:
+ * What every dispatch reads, on every backend, whatever the graphics API
+ * underneath keeps: the compute pipeline, the compute descriptor sets and
+ * the compute push constants recorded since the last of
+ * crgpu_command_list_begin(), a rendering pass
+ * (crgpu_command_list_begin_rendering() to _end_rendering()), a copy, blit
+ * or clear outside a pass, a debug label begun or ended outside a pass, an
+ * acceleration structure build, copy or compacted-size write, and
+ * crgpu_command_list_bind_graphics_pipeline(). The pipeline is checked; a
+ * dispatch with none records nothing and returns its code. The sets and
+ * push constants are not checked: without them what the dispatch does is
+ * undefined. So after any of those events, bind again (a cost on backends
+ * that would have kept the state, paid for one behaviour everywhere).
  *
- * - Each group count is at most 65535. What a dispatch with a larger one
- *   does is undefined. A 0 in any dispatches nothing.
- * - A dispatch reads the compute pipeline, the compute descriptor sets and
- *   the compute push constants recorded since the last of these:
- *   crgpu_command_list_begin(), a rendering pass
- *   (crgpu_command_list_begin_rendering() to _end_rendering()), a copy,
- *   blit or clear outside a pass, a debug label, an acceleration structure
- *   build, copy or compacted-size write, and
- *   crgpu_command_list_bind_graphics_pipeline(). With any of them not
- *   recorded since, what the dispatch does is undefined: bind them again.
+ * Each group count is at most 65535, checked; a 0 in any records nothing
+ * and returns CR_SUCCESS, after every check.
  *
- * @param[in] cmd           Command list being recorded.
- * @param[in] group_count_x Number of workgroups in X.
- * @param[in] group_count_y Number of workgroups in Y.
- * @param[in] group_count_z Number of workgroups in Z.
+ * @param[in] cmd           Command list being recorded: of a DIRECT or
+ *                          COMPUTE allocator, outside a rendering pass.
+ * @param[in] group_count_x Number of workgroups in X, at most 65535.
+ * @param[in] group_count_y Number of workgroups in Y, at most 65535.
+ * @param[in] group_count_z Number of workgroups in Z, at most 65535.
+ *
+ * Checked in this order, on every backend; a refused call records nothing:
+ * @retval CR_SUCCESS Recorded, or a count is 0.
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST `cmd` is NULL (or, in Debug,
+ *         destroyed).
+ * @retval CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE `cmd` is of a COPY or
+ *         BUNDLE allocator.
+ * @retval CR_RESULT_GPU_COMMAND_INSIDE_RENDERING A pass is open on `cmd`.
+ * @retval CR_RESULT_GPU_NO_COMPUTE_PIPELINE No compute pipeline is bound by
+ *         the rule above.
+ * @retval CR_RESULT_GPU_DISPATCH_GROUP_COUNT A count is above 65535.
  */
-void crgpu_command_list_dispatch(
+CR_RESULT crgpu_command_list_dispatch(
     crgpu_command_list cmd,
     uint32_t group_count_x,
     uint32_t group_count_y,
@@ -8387,7 +9362,8 @@ typedef struct crgpu_dispatch_indirect_args {
  * crgpu_dispatch_indirect_args in a buffer.
  *
  * The rules of crgpu_command_list_dispatch() hold for the counts read
- * (each at most 65535, a 0 dispatching nothing) and for the bound state.
+ * (each at most 65535, a 0 dispatching nothing; not checked, being the
+ * GPU's to read) and for the bound state (the pipeline checked).
  * The caller writes the arguments before the dispatch runs and moves the
  * buffer to CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT
  * (crgpu_command_list_pipeline_barrier()) after a GPU write; a buffer of
@@ -8419,6 +9395,8 @@ typedef struct crgpu_dispatch_indirect_args {
  *         BUNDLE allocator.
  * @retval CR_RESULT_GPU_COMMAND_INSIDE_RENDERING A rendering pass is open
  *         on `cmd`.
+ * @retval CR_RESULT_GPU_NO_COMPUTE_PIPELINE No compute pipeline is bound
+ *         by crgpu_command_list_dispatch()'s rule.
  * @retval CR_RESULT_GPU_INVALID_BUFFER_USAGE `buffer` wasn't created with
  *         CRGPU_BUFFER_USAGE_INDIRECT.
  * @retval CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT `offset` is not a
@@ -9570,7 +10548,9 @@ void crgpu_command_list_begin_bundle(
  * rectangle set at index 0 since its pass began
  * (crgpu_command_list_set_viewports()). Afterwards, the direct list's
  * pipeline, vertex and index buffers, descriptor sets, push constants,
- * viewport and scissor rectangle are undefined until set again. The bundle
+ * viewport and scissor rectangle are undefined until set again; a draw
+ * before the pipeline and (indexed) the index buffer are bound again is
+ * refused (crgpu_command_list_draw()). The bundle
  * must already be closed (crgpu_command_list_end() called on it) and must
  * not be re-recorded while a submission that references it is in flight.
  *

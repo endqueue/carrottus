@@ -83,10 +83,10 @@ since that run.
   `CRGPU_EXT_RAY_FUNCTION_TABLES`, card S12) and the indirect mesh
   dispatch (`crgpu_command_list_dispatch_mesh_indirect()`: Metal has
   indirect mesh draws from Apple9 only) are not built.
-- Immutable samplers (card S7, decided 2026-10-28: on the set-layout
-  binding, in the core API): not built. The draft,
-  `crgpu_immutable_samplers_draft.h` (2026-12-01), awaits card S90
-  (`../DECISIONS.md`).
+- Immutable samplers and the border colour (cards S7 and S90, built
+  2026-12-19): run on Vulkan only; D3D12's static samplers and Metal's
+  sampler states encoded at set creation written, not verified yet
+  (`CRGPU_DEVICE_TODO.md`, S90's entry).
 - A swap chain's frames in flight, present mode and image count (cards
   S95 and S13, 2026-12-18): the caller's on every backend, each queried
   and taken exactly or refused. Vulkan built and run here; D3D12's
@@ -101,11 +101,32 @@ since that run.
   needs each format's tile shape; not done).
   `crgpu_heap_get_image_placement_requirements` aborts on Metal for an
   image past the largest size (`CRGPU_DEVICE_TODO.md`, S33; not rerun).
-- The indirect draws check the stride only: not
-  `CRGPU_BUFFER_USAGE_INDIRECT`, the offset's multiple of 4 or the
-  entries' range, and return nothing. Cards S55 and S56's draft,
-  `crgpu_draw_dispatch_checks_draft.h`, approved 2026-11-20 (version 3),
-  is not built.
+- A pipeline with no fragment stage, and the colour write mask (card
+  S89, built 2026-12-19): run on Vulkan only; D3D12 and Metal written,
+  not verified yet (`CRGPU_DEVICE_TODO.md`, S89's entry).
+- Indirect draws with a count from the GPU (card S91, built 2026-12-19):
+  run on Vulkan only; D3D12 written, not verified yet; Metal has none
+  (`CRGPU_DEVICE_TODO.md`, S91's entry).
+- The memory budget (card S92, built 2026-12-20): run on Vulkan only
+  (RADV, llvmpipe); D3D12 and Metal written, not verified yet
+  (`CRGPU_DEVICE_TODO.md`, S92's entry).
+- Task shaders (card S93, built 2026-12-20): run on Vulkan only (RADV,
+  llvmpipe); D3D12 and Metal written, not verified yet; their shaders
+  through both Metal routes' source, never compiled by Metal
+  (`CRGPU_DEVICE_TODO.md`, S93's entry).
+- A uniform or storage write's range (card S96, built 2026-12-20): run on
+  Vulkan only (RADV, llvmpipe; the over-limit refusals on llvmpipe only,
+  RADV's limits 4 GiB - 1); D3D12 and Metal written, not verified yet
+  (`CRGPU_DEVICE_TODO.md`, S96's entry).
+- A resource shared between queue kinds (card S94, built 2026-12-20): run
+  on Vulkan only (RADV's DIRECT and COMPUTE families, CONCURRENT;
+  llvmpipe's one family); D3D12's simultaneous access and Metal written,
+  not verified yet (`CRGPU_DEVICE_TODO.md`, S94's entry).
+- Draws and dispatches checked against what is bound (cards S55 and
+  S56, built 2026-12-19): run on Vulkan only; D3D12 and Metal written, not
+  verified yet (`CRGPU_DEVICE_TODO.md`, S56's entry). On Metal a clear
+  inside a pass still ends the pass (card S61), so a draw after it is
+  refused there alone.
 - Present scaling: Vulkan's swapchain_maintenance1 path runs only on a
   real surface of a device that has it (the RTX A2000); Linux (Wayland's
   free extent, X11) and D3D12's `WS_EX_LAYOUTRTL` case have not run.
@@ -122,6 +143,9 @@ since that run.
   don't check it.
 - Geometry and tessellation (`CRGPU_EXT_GEOMETRY_SHADER`,
   `CRGPU_EXT_TESSELLATION`) are 0 on Metal.
+- The draws whose count the GPU reads (`CRGPU_EXT_DRAW_INDIRECT_COUNT`,
+  card S91) are 0 on Metal, which has no draw taking a count from a
+  buffer.
 - A shader declaring a `Texture2D` handed a 2D view of a layer past the
   first gets, on D3D12, a one-slice `TEXTURE2DARRAY` view, which D3D12
   leaves undefined (the drivers tried read it right). A caller sampling

@@ -52,7 +52,7 @@
 	(CRGPU_METAL_PUSH_CONSTANTS_BUFFER_INDEX - CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS)
 
 // The bit of a pipeline's per-stage masks (crgpu_shader_pipeline_metal::
-// _non_fragment_set_mask, _fragment_set_mask) that says the stage's
+// _non_fragment_set_mask, _fragment_set_mask, _object_set_mask) that says the stage's
 // function reads the push constants, above the sets' bits.
 #define CRGPU_METAL_PUSH_CONSTANTS_MASK_BIT (1u << CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS)
 
@@ -334,6 +334,12 @@ typedef struct crgpu_command_list_t {
 	// way Vulkan/D3D12 do - everything is a method on the render encoder
 	// itself, which only exists between begin/end_rendering.
 	id<MTLRenderCommandEncoder> _active_render_encoder;
+	// What a draw or dispatch reads (crgpushared.h, cards S55 and S56),
+	// beside the encoder every draw already loads. While it says a pipeline
+	// is bound, _bound_pipeline or _bound_compute_pipeline is that pipeline
+	// and its encoder is open: every place an encoder ends is one of its
+	// events.
+	crgpu___bound_state _bound;
 	// The pass descriptor crgpu_command_list_begin_rendering fills, made with the
 	// list and kept (retained) so a pass makes no descriptor or attachment
 	// descriptor of its own: every field a pass may set is set or cleared
@@ -382,9 +388,11 @@ typedef struct crgpu_command_list_t {
 	id<MTLBuffer> _encoder_vertex_buffers[CRGPU_MAX_VERTEX_BINDINGS];
 	NSUInteger _encoder_vertex_offsets[CRGPU_MAX_VERTEX_BINDINGS];
 	// The argument buffer _active_render_encoder has at each descriptor
-	// set's index, per stage (vertex, mesh, fragment), nil for none, as
-	// _encoder_compute_sets is for compute. Cleared with the encoder.
+	// set's index, per stage (vertex, object, mesh, fragment), nil for
+	// none, as _encoder_compute_sets is for compute. Cleared with the
+	// encoder.
 	id<MTLBuffer> _encoder_vertex_sets[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
+	id<MTLBuffer> _encoder_object_sets[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
 	id<MTLBuffer> _encoder_mesh_sets[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
 	id<MTLBuffer> _encoder_fragment_sets[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
 
@@ -564,6 +572,10 @@ typedef struct crgpu_shader_module_t {
 	// it onto the pipeline, so a dispatch never needs the module. 0 for the
 	// other stages.
 	uint32_t _workgroup_size_x, _workgroup_size_y, _workgroup_size_z;
+	// CRGPU_SHADER_STAGE_TASK only: its chained
+	// crgpu_shader_module_task_desc::payload_size, which a mesh pipeline
+	// sets as payloadMemoryLength (card S93). 0 for the other stages.
+	uint32_t _payload_size;
 } crgpu_shader_module_metal;
 
 typedef struct crgpu_graphics_pipeline_t {
@@ -589,8 +601,12 @@ typedef struct crgpu_graphics_pipeline_t {
 	// Copied from mesh_module at pipeline-creation time when _is_mesh_pipeline
 	// - see crgpu_shader_module_metal::_workgroup_size_x/y/z above.
 	uint32_t _mesh_local_size_x, _mesh_local_size_y, _mesh_local_size_z;
+	// Copied from task_module when the pipeline has one (card S93): the
+	// object function's threadsPerObjectThreadgroup at a dispatch. All 0
+	// without one.
+	uint32_t _object_local_size_x, _object_local_size_y, _object_local_size_z;
 	// The descriptor sets each stage's function reads, bit n for set n, from
-	// Metal's reflection of this pipeline: the vertex (or mesh and object)
+	// Metal's reflection of this pipeline: the vertex (or mesh)
 	// stage's and the fragment stage's. crgpu_command_list_bind_graphics_descriptor_sets
 	// binds a set only to the stages that read it - a set's layout may name
 	// a stage whose function in this pipeline takes no argument for it (a
@@ -603,6 +619,8 @@ typedef struct crgpu_graphics_pipeline_t {
 	// argument takes, and a module declares only what it reads.
 	uint32_t _non_fragment_set_mask;
 	uint32_t _fragment_set_mask;
+	// The object function's, as the two above (card S93); 0 without one.
+	uint32_t _object_set_mask;
 	// Card A3: where set n's dynamic uniform buffers' offsets start in the
 	// pipeline's offsets buffer (buffer index 25), and how many it has: its
 	// layouts' dynamic bindings in set then binding order, which is
@@ -675,6 +693,15 @@ typedef struct crgpu_descriptor_set_layout_t {
 	// argument buffer members as a uniform buffer's, their offsets added by
 	// the shader from the pipeline's offsets buffer.
 	crgpu___dynamic_layout _dynamic;
+	// Its bindings with immutable samplers (card S90) and the sampler
+	// states it made for them (retained, released with it), every listed
+	// binding's elements in turn; _immutable_first[i] is where the binding
+	// at index i of _desc.bindings starts. Encoded into each set's argument
+	// buffer when the set is made. NULL and 0 when it has none.
+	crgpu___immutable_bindings _immutable;
+	id<MTLSamplerState> *_immutable_samplers_mtl;
+	uint32_t _immutable_sampler_count;
+	uint32_t _immutable_first[CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET];
 	// The argument buffer _argument_encoder_mtl writes, as runs of ids,
 	// normalized (crgpumetal___set_ranges_normalize).
 	crgpumetal_set_range _ranges[CRGPU_METAL_MAX_SET_RANGES];

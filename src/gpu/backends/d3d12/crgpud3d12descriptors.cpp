@@ -57,6 +57,92 @@ static D3D12_FILTER crgpu_d3d12_filter(
 	return D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 }
 
+// A checked sampler desc as D3D12's heap sampler (card S90: the border
+// colour the caller chose, read only where an address mode asks for it).
+static D3D12_SAMPLER_DESC crgpu_d3d12___sampler_desc(const crgpu_sampler_desc *desc) {
+	D3D12_SAMPLER_DESC out = {};
+	out.Filter             = crgpu_d3d12_filter(desc->min_filter, desc->mag_filter, desc->mipmap_filter, desc->max_anisotropy);
+	out.AddressU           = crgpu_d3d12_address_mode(desc->address_mode_u);
+	out.AddressV           = crgpu_d3d12_address_mode(desc->address_mode_v);
+	out.AddressW           = crgpu_d3d12_address_mode(desc->address_mode_w);
+	out.MipLODBias         = desc->mip_lod_bias;
+	out.MaxAnisotropy      = desc->max_anisotropy > 1.0f ? (UINT)desc->max_anisotropy : 1;
+	// A comparison sampler is the same filter with the comparison
+	// reduction (D3D12_FILTER_COMPARISON_* is the basic filter plus 0x80),
+	// and D3D12's comparison functions are Carrottus GPU's plus one.
+	if (desc->compare_enable) {
+		out.Filter         = (D3D12_FILTER)(out.Filter | 0x80);
+		out.ComparisonFunc = (D3D12_COMPARISON_FUNC)(desc->compare_op + 1);
+	} else {
+		out.ComparisonFunc = D3D12_COMPARISON_FUNC_NONE;
+	}
+	// {0,0,0,0} unless a colour other than transparent black is asked for.
+	if (crgpu___internal_sampler_reads_border(desc)) {
+		const float one        = 1.0f;
+		const bool white       = desc->border_color == CRGPU_BORDER_COLOR_OPAQUE_WHITE;
+		out.BorderColor[0]     = white ? one : 0.0f;
+		out.BorderColor[1]     = white ? one : 0.0f;
+		out.BorderColor[2]     = white ? one : 0.0f;
+		out.BorderColor[3]     = desc->border_color == CRGPU_BORDER_COLOR_TRANSPARENT_BLACK ? 0.0f : one;
+	}
+	out.MinLOD = desc->min_lod;
+	out.MaxLOD = desc->max_lod;
+	return out;
+}
+
+// The same desc as a static sampler of the root signature: the three
+// colours are D3D12_STATIC_BORDER_COLOR's first three, so root signature
+// version 1 takes them. ShaderRegister and ShaderVisibility are the
+// caller's to set, and RegisterSpace the root signature builder's.
+static D3D12_STATIC_SAMPLER_DESC crgpu_d3d12___static_sampler_desc(const crgpu_sampler_desc *desc) {
+	const D3D12_SAMPLER_DESC heap = crgpu_d3d12___sampler_desc(desc);
+	D3D12_STATIC_SAMPLER_DESC out = {};
+	out.Filter                    = heap.Filter;
+	out.AddressU                  = heap.AddressU;
+	out.AddressV                  = heap.AddressV;
+	out.AddressW                  = heap.AddressW;
+	out.MipLODBias                = heap.MipLODBias;
+	out.MaxAnisotropy             = heap.MaxAnisotropy;
+	out.ComparisonFunc            = heap.ComparisonFunc;
+	switch (crgpu___internal_sampler_reads_border(desc) ? desc->border_color : CRGPU_BORDER_COLOR_TRANSPARENT_BLACK) {
+	case CRGPU_BORDER_COLOR_OPAQUE_BLACK:
+		out.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+		break;
+	case CRGPU_BORDER_COLOR_OPAQUE_WHITE:
+		out.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
+		break;
+	default:
+		out.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+		break;
+	}
+	out.MinLOD = heap.MinLOD;
+	out.MaxLOD = heap.MaxLOD;
+	return out;
+}
+
+// The one stage a binding's stage_flags name, or ALL for more than one (or
+// compute, which only ALL reaches).
+static D3D12_SHADER_VISIBILITY crgpu_d3d12___visibility(CRGPU_SHADER_STAGE stages) {
+	switch (stages) {
+	case CRGPU_SHADER_STAGE_VERTEX:
+		return D3D12_SHADER_VISIBILITY_VERTEX;
+	case CRGPU_SHADER_STAGE_FRAGMENT:
+		return D3D12_SHADER_VISIBILITY_PIXEL;
+	case CRGPU_SHADER_STAGE_GEOMETRY:
+		return D3D12_SHADER_VISIBILITY_GEOMETRY;
+	case CRGPU_SHADER_STAGE_TESSELLATION_CONTROL:
+		return D3D12_SHADER_VISIBILITY_HULL;
+	case CRGPU_SHADER_STAGE_TESSELLATION_EVALUATION:
+		return D3D12_SHADER_VISIBILITY_DOMAIN;
+	case CRGPU_SHADER_STAGE_MESH:
+		return D3D12_SHADER_VISIBILITY_MESH;
+	case CRGPU_SHADER_STAGE_TASK:
+		return D3D12_SHADER_VISIBILITY_AMPLIFICATION;
+	default:
+		return D3D12_SHADER_VISIBILITY_ALL;
+	}
+}
+
 // Frees the pool's sets from the head of its list down to, but not
 // including, `until`. Sets are pushed at the head, so passing the head a
 // call started from frees exactly the sets that call allocated; nullptr
@@ -268,32 +354,18 @@ CR_RESULT crgpu_sampler_create(
 		return base_sr;
 	if (!out_sampler)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	const CR_RESULT fields_sr = crgpu___internal_check_sampler_fields(desc);
+	if (fields_sr != CR_SUCCESS)
+		return fields_sr;
 
 	crgpu_sampler_d3d12 *pResult =
 	    CR_NEW_ZEROED(&device->head.allocator, crgpu_sampler_d3d12);
 	if (!pResult)
 		return CR_RESULT_OUT_OF_MEMORY;
-	pResult->head.allocator   = device->head.allocator;
+	pResult->head.allocator = device->head.allocator;
 	CR_BIRTH_IN(pResult, &device->_quarantine);
-	pResult->_d3d_desc.Filter = crgpu_d3d12_filter(
-	    desc->min_filter, desc->mag_filter, desc->mipmap_filter, desc->max_anisotropy);
-	pResult->_d3d_desc.AddressU       = crgpu_d3d12_address_mode(desc->address_mode_u);
-	pResult->_d3d_desc.AddressV       = crgpu_d3d12_address_mode(desc->address_mode_v);
-	pResult->_d3d_desc.AddressW       = crgpu_d3d12_address_mode(desc->address_mode_w);
-	pResult->_d3d_desc.MipLODBias     = desc->mip_lod_bias;
-	pResult->_d3d_desc.MaxAnisotropy  = desc->max_anisotropy > 1.0f ? (UINT)desc->max_anisotropy : 1;
-	// A comparison sampler is the same filter with the comparison
-	// reduction (D3D12_FILTER_COMPARISON_* is the basic filter plus 0x80),
-	// and D3D12's comparison functions are Carrottus GPU's plus one.
-	if (desc->compare_enable) {
-		pResult->_d3d_desc.Filter         = (D3D12_FILTER)(pResult->_d3d_desc.Filter | 0x80);
-		pResult->_d3d_desc.ComparisonFunc = (D3D12_COMPARISON_FUNC)(desc->compare_op + 1);
-	} else {
-		pResult->_d3d_desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NONE;
-	}
-	pResult->_d3d_desc.MinLOD         = desc->min_lod;
-	pResult->_d3d_desc.MaxLOD         = desc->max_lod;
-	pResult->_device                  = device;
+	pResult->_d3d_desc      = crgpu_d3d12___sampler_desc(desc);
+	pResult->_device        = device;
 
 	// From here crgpu_sampler_destroy frees it, and takes the count back.
 	CRGPU___LIVE_ADD(&device->_live, CRGPU___OBJECT_SAMPLER);
@@ -328,7 +400,9 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC);
+	// The base, and the one struct its chain may hold (card S90).
+	const crgpu_descriptor_set_layout_immutable_samplers_desc *immutable = nullptr;
+	const CR_RESULT base_sr                                             = crgpu___internal_layout_chain(desc, &immutable);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_layout)
@@ -344,16 +418,59 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 	    crgpu___internal_check_layout_bindings(desc, device->_features, device->_adapter->_facts.properties.max_dynamic_uniform_buffers, &dynamic);
 	if (bindings_sr != CR_SUCCESS)
 		return bindings_sr;
+	// The immutable samplers desc's entries and every sampler desc, before
+	// anything is made.
+	crgpu___immutable_bindings immutable_bindings = {};
+	if (immutable) {
+		const CR_RESULT immutable_sr = crgpu___internal_check_immutable_samplers(desc, immutable, &immutable_bindings);
+		if (immutable_sr != CR_SUCCESS)
+			return immutable_sr;
+	}
+
+	// The static samplers: no object, only their descs, each listed
+	// binding's elements in turn, ShaderRegister the binding plus the
+	// element (a sampler array takes a register an element). Made before
+	// the layout, so a failure leaves nothing to undo but this array.
+	D3D12_STATIC_SAMPLER_DESC *static_samplers = nullptr;
+	uint32_t static_sampler_count              = 0;
+	if (immutable) {
+		for (uint32_t i = 0; i < immutable->entry_count; ++i)
+			static_sampler_count += desc->bindings[crgpu___internal_layout_binding_index(desc, immutable->entries[i].binding)].count;
+		static_samplers = CR_NEW_ARRAY_ZEROED(&device->head.allocator, D3D12_STATIC_SAMPLER_DESC, static_sampler_count);
+		if (!static_samplers)
+			return CR_RESULT_OUT_OF_MEMORY;
+		uint32_t at = 0;
+		for (uint32_t i = 0; i < immutable->entry_count; ++i) {
+			const crgpu_immutable_sampler_binding *entry = &immutable->entries[i];
+			const crgpu_descriptor_binding_desc &b =
+			    desc->bindings[crgpu___internal_layout_binding_index(desc, entry->binding)];
+			for (uint32_t k = 0; k < b.count; ++k, ++at) {
+				D3D12_STATIC_SAMPLER_DESC &out = static_samplers[at];
+				out                            = crgpu_d3d12___static_sampler_desc(&entry->samplers[k]);
+				out.ShaderRegister             = b.binding + k;
+				out.RegisterSpace              = 0;
+				out.ShaderVisibility           = crgpu_d3d12___visibility(b.stage_flags);
+			}
+		}
+	}
 
 	crgpu_descriptor_set_layout_d3d12 *pResult =
 	    CR_NEW_ZEROED(&device->head.allocator, crgpu_descriptor_set_layout_d3d12);
-	if (!pResult)
+	if (!pResult) {
+		if (static_samplers)
+			CR_DELETE_ARRAY(&device->head.allocator, D3D12_STATIC_SAMPLER_DESC, static_samplers, static_sampler_count);
 		return CR_RESULT_OUT_OF_MEMORY;
+	}
 	pResult->head.allocator = device->head.allocator;
 	CR_BIRTH_IN(pResult, &device->_quarantine);
 	pResult->_device        = device;
 	pResult->_desc          = *desc;
-	pResult->_dynamic       = dynamic;
+	// The chain was read during the call only.
+	pResult->_desc.base.next       = nullptr;
+	pResult->_dynamic              = dynamic;
+	pResult->_immutable            = immutable_bindings;
+	pResult->_static_samplers      = static_samplers;
+	pResult->_static_sampler_count = static_sampler_count;
 
 	// Pre-compute per-binding offsets into the set's heap range. A dynamic
 	// uniform buffer is a root view, with no slot.
@@ -363,7 +480,9 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 		const crgpu_descriptor_binding_desc &b = desc->bindings[i];
 		crgpu_d3d12_binding_slot &slot         = pResult->_slots[i];
 
-		bool needsSampler = crgpu_d3d12_is_sampler_type(b.descriptor_type);
+		// A binding with immutable samplers takes no sampler slot: its
+		// samplers are the root signature's static ones (card S90).
+		bool needsSampler = crgpu_d3d12_is_sampler_type(b.descriptor_type) && !crgpu___internal_is_immutable(&pResult->_immutable, b.binding);
 		bool needsCsv     = (b.descriptor_type != CRGPU_DESCRIPTOR_TYPE_SAMPLER &&
                              b.descriptor_type != CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
 
@@ -399,6 +518,8 @@ void crgpu_descriptor_set_layout_destroy(crgpu_descriptor_set_layout layout) {
 	CRGPU___LIVE_REMOVE(&layout->_device->_live, CRGPU___OBJECT_DESCRIPTOR_SET_LAYOUT);
 	CR_KILL(layout);
 	const CR_ALLOCATOR allocator = layout->head.allocator;
+	if (layout->_static_samplers)
+		CR_DELETE_ARRAY(&allocator, D3D12_STATIC_SAMPLER_DESC, layout->_static_samplers, layout->_static_sampler_count);
 	cr_string_free(&allocator, layout->head.debug_name);
 	CR_RETIRE(CR_QUARANTINE_OF(layout), &allocator, crgpu_descriptor_set_layout_d3d12, layout);
 }
@@ -621,9 +742,17 @@ void crgpu_device_update_descriptor_sets(
 	// top level (crgpu.h), checked the same way on every backend.
 	if (!crgpu___internal_check_acceleration_structure_writes(device->_features, writes, write_count))
 		return;
-	// Dynamic uniform buffer writes (card A3), the same way on every backend.
-	if (!crgpu___internal_check_dynamic_writes(writes, write_count, device->_adapter->_facts.properties.uniform_buffer_offset_alignment))
+	// Buffer writes: card A3's dynamic ones, and every window's range and
+	// limit (card S96), the same way on every backend.
+	if (!crgpu___internal_check_buffer_writes(writes, write_count, &device->_adapter->_facts.properties))
 		return;
+	// A SAMPLER write to a binding with immutable samplers (card S90), the
+	// same way on every backend.
+	for (uint32_t writes_i = 0; writes_i < write_count; ++writes_i) {
+		const crgpu_write_descriptor_set *write = &writes[writes_i];
+		if (write->dst_set && crgpu___internal_immutable_write_refused(&write->dst_set->_layout->_immutable, write))
+			return;
+	}
 
 	ID3D12Device *d3dDevice = device->_d3d_device.Get();
 
@@ -675,7 +804,9 @@ void crgpu_device_update_descriptor_sets(
 					D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
 					cbvDesc.BufferLocation =
 					    buf->_d3d_gpu_address + wr.buffer_info->offset;
-					// CBV size must be 256-byte aligned.
+					// CBV size must be 256-byte aligned. The update's checks
+					// (card S96) keep the range at most 65536 and its end,
+					// rounded up to 256, within the buffer.
 					uint64_t range = wr.buffer_info->range
 					                     ? wr.buffer_info->range
 					                     : (buf->_desc.size - wr.buffer_info->offset);
@@ -730,8 +861,11 @@ void crgpu_device_update_descriptor_sets(
 			}
 		}
 
-		// Write sampler descriptors (SAMPLER or COMBINED_IMAGE_SAMPLER).
-		if (crgpu_d3d12_is_sampler_type(dtype) && wr.sampler && pool->_sampler_capacity) {
+		// Write sampler descriptors (SAMPLER or COMBINED_IMAGE_SAMPLER); none
+		// for a binding with immutable samplers, whose sampler is static
+		// (card S90) and whose write's `sampler` isn't read.
+		if (crgpu_d3d12_is_sampler_type(dtype) && wr.sampler && pool->_sampler_capacity &&
+		    !crgpu___internal_is_immutable(&layout->_immutable, wr.dst_binding)) {
 			uint32_t baseSlot = pool->_sampler_offset + set->_sampler_base + slot.sampler_offset + wr.dst_array_element;
 			D3D12_CPU_DESCRIPTOR_HANDLE handle = crgpu_d3d12___cpu_handle(pool->_device->_sampler_heap, baseSlot);
 

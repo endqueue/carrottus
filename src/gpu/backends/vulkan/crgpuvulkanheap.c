@@ -79,7 +79,7 @@ static CR_RESULT crgpuvulkan___internal_probe_image_bits(
     probe.array_layers = 1;
     probe.mip_levels = 1;
     VkImageCreateInfo info;
-    crgpuvulkan___image_create_info(&probe, 1, &info);
+    crgpuvulkan___image_create_info(&probe, 1, NULL, &info);
     info.format = format;
 
     VkImage image = VK_NULL_HANDLE;
@@ -104,7 +104,7 @@ static CR_RESULT crgpuvulkan___internal_heap_type_bits(
         probe.memory_kind = desc->memory_kind;
         probe.size = CRGPU_HEAP_SIZE_GRANULARITY;
         VkBufferCreateInfo info;
-        crgpuvulkan___buffer_create_info(device->_features, &probe, &info);
+        crgpuvulkan___buffer_create_info(device->_features, &probe, NULL, &info);
 
         VkBuffer buffer = VK_NULL_HANDLE;
         if (vkCreateBuffer(device->_logical_device_vk, &info, NULL, &buffer) != VK_SUCCESS)
@@ -186,7 +186,11 @@ static void crgpuvulkan___internal_placement_requirements(
 // crgpu_buffer_create_placed make after their argument checks.
 static CR_RESULT crgpuvulkan___internal_check_buffer_placement(
     crgpu_heap heap,
-    const crgpu_buffer_desc *desc) {
+    const crgpu_buffer_desc *desc,
+    const crgpu_resource_queue_kinds_desc *kinds) {
+    const CR_RESULT kinds_sr = crgpu___internal_check_queue_kinds(
+        kinds, heap->_device._cmd_queue_count_direct, heap->_device._cmd_queue_count_compute, heap->_device._cmd_queue_count_copy);
+    if (kinds_sr != CR_SUCCESS) return kinds_sr;
     const CR_RESULT sr = crgpuvulkan___check_buffer_desc(heap->_device._features, desc);
     if (sr != CR_SUCCESS) return sr;
     if (heap->_desc.resource_class != CRGPU_HEAP_RESOURCE_CLASS_BUFFERS ||
@@ -200,7 +204,12 @@ static CR_RESULT crgpuvulkan___internal_check_buffer_placement(
 static CR_RESULT crgpuvulkan___internal_check_image_placement(
     crgpu_heap heap,
     const crgpu_image_desc *desc,
-    uint32_t sample_count) {
+    uint32_t sample_count,
+    const crgpu_resource_queue_kinds_desc *kinds) {
+    CR_RESULT kinds_sr = crgpu___internal_check_queue_kinds(
+        kinds, heap->_device._cmd_queue_count_direct, heap->_device._cmd_queue_count_compute, heap->_device._cmd_queue_count_copy);
+    if (kinds_sr == CR_SUCCESS) kinds_sr = crgpu___internal_check_image_queue_kinds(kinds, desc, sample_count);
+    if (kinds_sr != CR_SUCCESS) return kinds_sr;
     const CR_RESULT sr = crgpuvulkan___check_image_desc(heap->_device._features, &heap->_device._adapter->_facts, desc, sample_count);
     if (sr != CR_SUCCESS) return sr;
     if (desc->usage & (CRGPU_IMAGE_USAGE_TRANSIENT_ATTACHMENT | CRGPU_IMAGE_USAGE_PRESENTABLE))
@@ -362,19 +371,22 @@ CR_RESULT crgpu_heap_get_buffer_placement_requirements(
     if (!heap) return CR_RESULT_GPU_INVALID_HEAP;
     if (CR_STALE(heap, "crgpu_heap_get_buffer_placement_requirements", "heap")) return CR_RESULT_GPU_INVALID_HEAP;
     if (!desc) return CR_RESULT_NULL_DESC;
-    const CR_RESULT desc_base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUFFER_DESC);
+    const crgpu_resource_queue_kinds_desc *kinds = NULL;
+    const CR_RESULT desc_base_sr = crgpu___internal_buffer_chain(desc, &kinds);
     if (desc_base_sr != CR_SUCCESS) return desc_base_sr;
     if (!out_requirements) return CR_RESULT_NULL_OUTPUT_PARAMETER;
     const CR_RESULT out_requirements_base_sr = cr_struct_out_check(&out_requirements->base, CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS);
     if (out_requirements_base_sr != CR_SUCCESS) return out_requirements_base_sr;
-    const CR_RESULT sr = crgpuvulkan___internal_check_buffer_placement(heap, desc);
+    const CR_RESULT sr = crgpuvulkan___internal_check_buffer_placement(heap, desc, kinds);
     if (sr != CR_SUCCESS) return sr;
 
     // The buffer crgpu_buffer_create_placed would create, made only to be
-    // asked.
+    // asked: shared as it would be, which may change its requirements.
     VkDevice vk_device = heap->_device._logical_device_vk;
+    crgpuvulkan___sharing sharing;
+    crgpuvulkan___sharing_of(heap->_device._adapter, kinds, &sharing);
     VkBufferCreateInfo info;
-    crgpuvulkan___buffer_create_info(heap->_device._features, desc, &info);
+    crgpuvulkan___buffer_create_info(heap->_device._features, desc, &sharing, &info);
     VkBuffer buffer = VK_NULL_HANDLE;
     if (vkCreateBuffer(vk_device, &info, NULL, &buffer) != VK_SUCCESS)
         return CR_RESULT_API_SPECIFIC_FAILURE;
@@ -396,17 +408,20 @@ CR_RESULT crgpu_heap_get_image_placement_requirements(
     if (CR_STALE(heap, "crgpu_heap_get_image_placement_requirements", "heap")) return CR_RESULT_GPU_INVALID_HEAP;
     if (!desc) return CR_RESULT_NULL_DESC;
     uint32_t sample_count = 1;
-    const CR_RESULT desc_base_sr = crgpu___internal_image_chain(desc, &sample_count);
+    const crgpu_resource_queue_kinds_desc *kinds = NULL;
+    const CR_RESULT desc_base_sr = crgpu___internal_image_chain(desc, &sample_count, &kinds);
     if (desc_base_sr != CR_SUCCESS) return desc_base_sr;
     if (!out_requirements) return CR_RESULT_NULL_OUTPUT_PARAMETER;
     const CR_RESULT out_requirements_base_sr = cr_struct_out_check(&out_requirements->base, CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS);
     if (out_requirements_base_sr != CR_SUCCESS) return out_requirements_base_sr;
-    const CR_RESULT sr = crgpuvulkan___internal_check_image_placement(heap, desc, sample_count);
+    const CR_RESULT sr = crgpuvulkan___internal_check_image_placement(heap, desc, sample_count, kinds);
     if (sr != CR_SUCCESS) return sr;
 
     VkDevice vk_device = heap->_device._logical_device_vk;
+    crgpuvulkan___sharing sharing;
+    crgpuvulkan___sharing_of(heap->_device._adapter, kinds, &sharing);
     VkImageCreateInfo info;
-    crgpuvulkan___image_create_info(desc, sample_count, &info);
+    crgpuvulkan___image_create_info(desc, sample_count, &sharing, &info);
     const CR_RESULT limits_sr = crgpuvulkan___check_image_limits(heap->_device._physical_device_vk, &info);
     if (limits_sr != CR_SUCCESS) return limits_sr;
     VkImage image = VK_NULL_HANDLE;
@@ -430,15 +445,18 @@ CR_RESULT crgpu_buffer_create_placed(
     if (!heap) return CR_RESULT_GPU_INVALID_HEAP;
     if (CR_STALE(heap, "crgpu_buffer_create_placed", "heap")) return CR_RESULT_GPU_INVALID_HEAP;
     if (!desc) return CR_RESULT_NULL_DESC;
-    const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUFFER_DESC);
+    const crgpu_resource_queue_kinds_desc *kinds = NULL;
+    const CR_RESULT base_sr = crgpu___internal_buffer_chain(desc, &kinds);
     if (base_sr != CR_SUCCESS) return base_sr;
     if (!out_buffer) return CR_RESULT_NULL_OUTPUT_PARAMETER;
-    CR_RESULT sr = crgpuvulkan___internal_check_buffer_placement(heap, desc);
+    CR_RESULT sr = crgpuvulkan___internal_check_buffer_placement(heap, desc, kinds);
     if (sr != CR_SUCCESS) return sr;
 
     VkDevice vk_device = heap->_device._logical_device_vk;
+    crgpuvulkan___sharing sharing;
+    crgpuvulkan___sharing_of(heap->_device._adapter, kinds, &sharing);
     VkBufferCreateInfo info;
-    crgpuvulkan___buffer_create_info(heap->_device._features, desc, &info);
+    crgpuvulkan___buffer_create_info(heap->_device._features, desc, &sharing, &info);
     VkBuffer vk_buffer = VK_NULL_HANDLE;
     if (vkCreateBuffer(vk_device, &info, NULL, &vk_buffer) != VK_SUCCESS)
         return CR_RESULT_API_SPECIFIC_FAILURE;
@@ -470,6 +488,8 @@ CR_RESULT crgpu_buffer_create_placed(
     buffer->_memory_size_vk = placement.size;
     buffer->_memory_properties_vk = heap->_memory_properties_vk;
     buffer->_desc = *desc;
+    // The caller's chain is read here only (card S94, Q4).
+    buffer->_desc.base = cr_struct_base(CR_STRUCT_TYPE_GPU_BUFFER_DESC);
     buffer->_device = heap->_device;
     buffer->_heap = heap;
 
@@ -503,17 +523,20 @@ CR_RESULT crgpu_image_create_placed(
     if (CR_STALE(heap, "crgpu_image_create_placed", "heap")) return CR_RESULT_GPU_INVALID_HEAP;
     if (!desc) return CR_RESULT_NULL_DESC;
     uint32_t sample_count = 1;
-    const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count);
+    const crgpu_resource_queue_kinds_desc *kinds = NULL;
+    const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count, &kinds);
     if (base_sr != CR_SUCCESS) return base_sr;
     if (!out_image) return CR_RESULT_NULL_OUTPUT_PARAMETER;
-    CR_RESULT sr = crgpuvulkan___internal_check_image_placement(heap, desc, sample_count);
+    CR_RESULT sr = crgpuvulkan___internal_check_image_placement(heap, desc, sample_count, kinds);
     if (sr != CR_SUCCESS) return sr;
     sr = crgpu___internal_check_image_size(&heap->_device._adapter->_facts.properties, desc);
     if (sr != CR_SUCCESS) return sr;
 
     VkDevice vk_device = heap->_device._logical_device_vk;
+    crgpuvulkan___sharing sharing;
+    crgpuvulkan___sharing_of(heap->_device._adapter, kinds, &sharing);
     VkImageCreateInfo info;
-    crgpuvulkan___image_create_info(desc, sample_count, &info);
+    crgpuvulkan___image_create_info(desc, sample_count, &sharing, &info);
     sr = crgpuvulkan___check_image_limits(heap->_device._physical_device_vk, &info);
     if (sr != CR_SUCCESS) return sr;
     VkImage vk_image = VK_NULL_HANDLE;

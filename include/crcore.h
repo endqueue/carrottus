@@ -357,8 +357,9 @@ typedef enum CR_RESULT {
 	/** A shader module desc's code is not 4-byte aligned, or a SPIR-V or
 	 * DXIL size is not a multiple of 4. */
 	CR_RESULT_GPU_INVALID_SHADER_CODE_ALIGNMENT               = 305,
-	/** A pipeline desc has no fragment module, or neither a vertex nor a
-	 * mesh module. */
+	/** Neither a vertex nor a mesh shader, or no fragment shader where the
+	 * pipeline's other state needs one (a colour attachment, alpha to
+	 * coverage). */
 	CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED         = 306,
 	/** A shader module's code isn't the format its desc names, or the
 	 * graphics API refused it or a pipeline made from it. */
@@ -423,6 +424,7 @@ typedef enum CR_RESULT {
 	CR_RESULT_GPU_EXT_RAY_QUERY_NOT_SUPPORTED         = 328, /**< CRGPU_EXT_RAY_QUERY: the device has no CRGPU_FEATURE_RAY_QUERY. */
 	CR_RESULT_GPU_EXT_GEOMETRY_SHADER_NOT_SUPPORTED   = 329, /**< CRGPU_EXT_GEOMETRY_SHADER: the device has no CRGPU_FEATURE_GEOMETRY_SHADER. */
 	CR_RESULT_GPU_EXT_TESSELLATION_NOT_SUPPORTED      = 330, /**< CRGPU_EXT_TESSELLATION: the device has no CRGPU_FEATURE_TESSELLATION. */
+	CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED = 398, /**< CRGPU_EXT_DRAW_INDIRECT_COUNT: the device has no CRGPU_FEATURE_DRAW_INDIRECT_COUNT. Since 0.7.0. */
 	/** @} */
 
 	/** A module's bindings for a set it reads aren't its descriptor set
@@ -517,6 +519,9 @@ typedef enum CR_RESULT {
 	 * crgpu_command_list_end_rendering() that a rendering pass can't hold.
 	 * Since 0.4.0. */
 	CR_RESULT_GPU_COMMAND_INSIDE_RENDERING                    = 375,
+	/** A command recorded outside a rendering pass that only a pass can
+	 * hold. Since 0.7.0. */
+	CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING                   = 376,
 	/** An indirect command's offset is not a multiple of 4. Since 0.4.0. */
 	CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT                   = 377,
 	/** An indirect command's arguments run past the end of their buffer.
@@ -525,10 +530,27 @@ typedef enum CR_RESULT {
 	/** An operation of a pipeline's stencil state is no CRGPU_STENCIL_OP.
 	 * Since 0.7.0. */
 	CR_RESULT_GPU_INVALID_STENCIL_OP                          = 379,
+	/** A draw or mesh dispatch with no graphics pipeline bound since its
+	 * pass began (crgpu_command_list_draw()'s rule). Since 0.7.0. */
+	CR_RESULT_GPU_NO_GRAPHICS_PIPELINE                        = 380,
+	/** A dispatch with no compute pipeline bound by
+	 * crgpu_command_list_dispatch()'s rule. Since 0.7.0. */
+	CR_RESULT_GPU_NO_COMPUTE_PIPELINE                         = 381,
+	/** A draw with a mesh pipeline bound, or a mesh dispatch with a
+	 * pipeline of vertex input bound. Since 0.7.0. */
+	CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND                      = 382,
+	/** An indexed draw with no index buffer bound
+	 * (crgpu_command_list_draw()'s rule). Since 0.7.0. */
+	CR_RESULT_GPU_NO_INDEX_BUFFER                             = 383,
+	/** A dispatch's group count above the call's limit. Since 0.7.0. */
+	CR_RESULT_GPU_DISPATCH_GROUP_COUNT                        = 384,
+	/** An indirect command's stride is not a multiple of 4, or is smaller
+	 * than its arguments. Since 0.7.0. */
+	CR_RESULT_GPU_INDIRECT_STRIDE                             = 385,
 	/** A descriptor set layout, or a pipeline's layouts together, have more
 	 * dynamic uniform buffer bindings than the adapter's
 	 * CRGPU_ADAPTER_PROPERTIES::max_dynamic_uniform_buffers. Since 0.7.0.
-	 * (380 to 386 are held by drafts.) */
+	 * (386 is held by a draft.) */
 	CR_RESULT_GPU_TOO_MANY_DYNAMIC_UNIFORM_BUFFERS            = 387,
 	/** A dynamic uniform buffer binding's count is not 1. Since 0.7.0. */
 	CR_RESULT_GPU_DYNAMIC_UNIFORM_BUFFER_ARRAY                = 388,
@@ -547,6 +569,29 @@ typedef enum CR_RESULT {
 	/** A format lacks the CRGPU_FORMAT_CAPABILITY_SAMPLE_COUNT_* bit of a
 	 * sample count on the device's adapter. Since 0.7.0. */
 	CR_RESULT_GPU_SAMPLE_COUNT_NOT_SUPPORTED                  = 393,
+	/** An indirect command's count is above what the device takes in one
+	 * call. Since 0.7.0. */
+	CR_RESULT_GPU_INDIRECT_DRAW_COUNT                         = 394,
+	/** A colour write mask holds a bit other than CRGPU_COLOR_WRITE_ALL's
+	 * four (crgpu_graphics_pipeline_color_write_desc). Since 0.7.0 (card
+	 * S89). */
+	CR_RESULT_GPU_INVALID_COLOR_WRITE_MASK                    = 395,
+	/** A sampler desc with an address mode of
+	 * CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER has a border_color that is not a
+	 * CRGPU_BORDER_COLOR value, 0 included (crgpu_sampler_create(), and an
+	 * immutable sampler's desc at crgpu_descriptor_set_layout_create()).
+	 * Since 0.7.0 (card S90). */
+	CR_RESULT_GPU_INVALID_BORDER_COLOR                        = 396,
+	/** An entry of a crgpu_descriptor_set_layout_immutable_samplers_desc
+	 * names a binding the layout doesn't declare, one whose type is neither
+	 * CRGPU_DESCRIPTOR_TYPE_SAMPLER nor _COMBINED_IMAGE_SAMPLER, or one an
+	 * earlier entry named, or has a NULL `samplers`. Since 0.7.0 (card S90). */
+	CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING           = 397,
+	/** A crgpu_resource_queue_kinds_desc's `kinds` has fewer than two
+	 * CRGPU_QUEUE_KIND_* bits, or a bit that is no kind (398 is
+	 * CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED, above). Since
+	 * 0.7.0 (card S94). */
+	CR_RESULT_GPU_INVALID_QUEUE_KINDS                         = 399,
 	/** @} */
 
 	CR_RESULT_FILES_NULL_PATH = 1001, /**< A path is NULL or empty. */
@@ -823,6 +868,23 @@ typedef enum CR_STRUCT_TYPE {
 	CR_STRUCT_TYPE_GPU_BUNDLE_MULTISAMPLE_DESC        = 1041,
 	/** crgpu_present_desc (CR_STRUCT_BASE). Since 0.7.0 (card S11 d). */
 	CR_STRUCT_TYPE_GPU_PRESENT_DESC                   = 1042,
+	/** crgpu_graphics_pipeline_color_write_desc (CR_STRUCT_BASE), chained
+	 * onto crgpu_graphics_pipeline_desc. Since 0.7.0 (card S89). */
+	CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_COLOR_WRITE_DESC = 1043,
+	/** crgpu_descriptor_set_layout_immutable_samplers_desc (CR_STRUCT_BASE),
+	 * chained onto crgpu_descriptor_set_layout_desc. Since 0.7.0 (card S90). */
+	CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_IMMUTABLE_SAMPLERS_DESC = 1044,
+	/** CRGPU_MEMORY_BUDGET (CR_STRUCT_BASE_OUT). Since 0.7.0 (card S92). */
+	CR_STRUCT_TYPE_GPU_MEMORY_BUDGET                  = 1045,
+	/** CRGPU_TASK_SHADING_LIMITS (CR_STRUCT_BASE_OUT), chained onto
+	 * CRGPU_ADAPTER_PROPERTIES. Since 0.7.0 (card S93). */
+	CR_STRUCT_TYPE_GPU_TASK_SHADING_LIMITS            = 1046,
+	/** crgpu_shader_module_task_desc (CR_STRUCT_BASE), chained onto
+	 * crgpu_shader_module_desc. Since 0.7.0 (card S93). */
+	CR_STRUCT_TYPE_GPU_SHADER_MODULE_TASK_DESC        = 1047,
+	/** crgpu_resource_queue_kinds_desc (CR_STRUCT_BASE), chained onto
+	 * crgpu_buffer_desc and crgpu_image_desc. Since 0.7.0 (card S94). */
+	CR_STRUCT_TYPE_GPU_RESOURCE_QUEUE_KINDS_DESC      = 1048,
 
 	/* Carrottus Audio */
 	/** CRAUDIO_DEVICE_PROPERTIES (CR_STRUCT_BASE_OUT). */

@@ -142,13 +142,20 @@ CR_RESULT crgpu_image_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	uint32_t sample_count   = 1;
-	const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count);
+	uint32_t sample_count                        = 1;
+	const crgpu_resource_queue_kinds_desc *kinds = NULL;
+	const CR_RESULT base_sr                      = crgpu___internal_image_chain(desc, &sample_count, &kinds);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_image)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 	crgpu_device_metal *device_metal = (crgpu_device_metal *)device;
+	CR_RESULT kinds_result           = crgpu___internal_check_queue_kinds(kinds, device_metal->_cmd_queue_count_direct,
+	                                                                      device_metal->_cmd_queue_count_compute, device_metal->_cmd_queue_count_copy);
+	if (kinds_result == CR_SUCCESS)
+		kinds_result = crgpu___internal_check_image_queue_kinds(kinds, desc, sample_count);
+	if (kinds_result != CR_SUCCESS)
+		return kinds_result;
 	const CR_RESULT desc_result      = crgpumetal___check_image_desc(device_metal->_features, &device_metal->_adapter->_facts, desc, sample_count);
 	if (desc_result != CR_SUCCESS)
 		return desc_result;

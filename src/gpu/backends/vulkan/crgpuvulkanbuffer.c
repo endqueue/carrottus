@@ -152,12 +152,21 @@ CR_RESULT crgpuvulkan___check_buffer_desc(
 void crgpuvulkan___buffer_create_info(
     CRGPU_FEATURES features,
     const crgpu_buffer_desc *desc,
+    const crgpuvulkan___sharing *sharing,
     VkBufferCreateInfo *out_info) {
     memset(out_info, 0, sizeof(*out_info));
     out_info->sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     out_info->pNext = NULL;
     out_info->size = desc->size;
+    // One family, or no crgpu_resource_queue_kinds_desc: the buffer is used
+    // on queues of one family (crgpu.h), so EXCLUSIVE needs no transfer.
+    // Two or more: CONCURRENT over them, the caller's choice (card S94).
     out_info->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (sharing && sharing->count >= 2) {
+        out_info->sharingMode = VK_SHARING_MODE_CONCURRENT;
+        out_info->queueFamilyIndexCount = sharing->count;
+        out_info->pQueueFamilyIndices = sharing->families;
+    }
 
     // Covert CRGPU_BUFFER_USAGE to native Vulkan usage
     crgpuvulkan___buffer_usage_flags_internal(desc->usage, &out_info->usage);
@@ -184,9 +193,13 @@ CR_RESULT crgpu_buffer_create(
     if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
     if (CR_STALE(device, "crgpu_buffer_create", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
     if (!desc) return CR_RESULT_NULL_DESC;
-    const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUFFER_DESC);
+    const crgpu_resource_queue_kinds_desc *kinds = NULL;
+    const CR_RESULT base_sr = crgpu___internal_buffer_chain(desc, &kinds);
     if (base_sr != CR_SUCCESS) return base_sr;
     if (!out_buffer) return CR_RESULT_NULL_OUTPUT_PARAMETER;
+    const CR_RESULT kinds_sr = crgpu___internal_check_queue_kinds(
+        kinds, device->_cmd_queue_count_direct, device->_cmd_queue_count_compute, device->_cmd_queue_count_copy);
+    if (kinds_sr != CR_SUCCESS) return kinds_sr;
 
     const CR_RESULT descResult = crgpuvulkan___check_buffer_desc(device->_features, desc);
     if (descResult != CR_SUCCESS) return descResult;
@@ -197,13 +210,17 @@ CR_RESULT crgpu_buffer_create(
     CR_BIRTH_IN(&result, &device->_shared->quarantine);
     result._device = *device;
     result._desc = *desc;
+    // The caller's chain is read here only (card S94, Q4).
+    result._desc.base = cr_struct_base(CR_STRUCT_TYPE_GPU_BUFFER_DESC);
 
     // Get native Vulkan device handles
     VkDevice vk_device = result._device._logical_device_vk;
     VkPhysicalDevice vk_physical_device = result._device._physical_device_vk;
 
+    crgpuvulkan___sharing sharing;
+    crgpuvulkan___sharing_of(device->_adapter, kinds, &sharing);
     VkBufferCreateInfo bufferInfo;
-    crgpuvulkan___buffer_create_info(device->_features, desc, &bufferInfo);
+    crgpuvulkan___buffer_create_info(device->_features, desc, &sharing, &bufferInfo);
 
     // Create buffer
     if (vkCreateBuffer(vk_device, &bufferInfo, NULL, &result._buffer_vk) != VK_SUCCESS) {

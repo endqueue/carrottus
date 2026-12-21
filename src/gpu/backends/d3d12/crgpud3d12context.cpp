@@ -233,6 +233,10 @@ static bool crgpu_d3d12___read_adapter_facts(crgpu_adapter_d3d12 *adapter) {
 	// Root constant buffer views of two words each, within the root
 	// signature's 64 beside the sets' tables and the push constants (card A3).
 	properties->max_dynamic_uniform_buffers = 8;
+	// One binding's most bytes (card S96): a CBV's 4096 constants of 16
+	// bytes, and a raw view's 2^27 elements of 4 bytes.
+	properties->max_uniform_buffer_range = (uint64_t)D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
+	properties->max_storage_buffer_range = (uint64_t)4u << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
 	// Card A4: set from OPTIONS2 on the probe, below.
 	properties->depth_resolve_modes = 0;
 
@@ -266,6 +270,10 @@ static bool crgpu_d3d12___read_adapter_facts(crgpu_adapter_d3d12 *adapter) {
 	            CRGPU_FEATURE_GEOMETRY_SHADER | CRGPU_FEATURE_TESSELLATION;
 	// The SRC1 blend factors, at every feature level (card S50).
 	features |= CRGPU_FEATURE_DUAL_SOURCE_BLEND;
+	// ExecuteIndirect's count buffer, in the base feature set (card S91).
+	features |= CRGPU_FEATURE_DRAW_INDIRECT_COUNT;
+	// IDXGIAdapter3::QueryVideoMemoryInfo, on every adapter (card S92).
+	features |= CRGPU_FEATURE_MEMORY_BUDGET;
 	// CRGPU_MEMORY_KIND_DEVICE_MAPPABLE is a custom heap in pool L0 that
 	// the CPU can map, which holds a resource in any state only on a UMA
 	// adapter.
@@ -289,6 +297,13 @@ static bool crgpu_d3d12___read_adapter_facts(crgpu_adapter_d3d12 *adapter) {
 		facts->mesh_max_output_vertices       = 256;
 		facts->mesh_max_output_primitives     = 256;
 		facts->mesh_max_workgroup_invocations = 128;
+		// Amplification shaders come with every mesh shader tier (card
+		// S93), their limits Shader Model 6.5's: a 16384-byte payload,
+		// [numthreads] of at most 128, DispatchMesh's 2^22 groups.
+		features |= CRGPU_FEATURE_TASK_SHADING;
+		facts->task_max_payload_size          = 16384;
+		facts->task_max_workgroup_invocations = 128;
+		facts->task_max_mesh_workgroups       = 1u << 22;
 	}
 	D3D12_FEATURE_DATA_D3D12_OPTIONS2 options2 = {};
 	const bool hasOptions2 = SUCCEEDED(probe->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &options2, sizeof(options2)));
@@ -746,6 +761,35 @@ CRGPU_FEATURES crgpu_device_get_features(crgpu_device device) {
 	if (!device) return 0;
 	if (CR_STALE(device, "crgpu_device_get_features", "device")) return 0;
 	return device->_features;
+}
+
+CR_RESULT crgpu_device_get_memory_budget(
+    crgpu_device device,
+    CRGPU_MEMORY_BUDGET *out_budget) {
+	if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_device_get_memory_budget", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
+	const CR_RESULT check = crgpu___internal_check_memory_budget(device->_features, out_budget);
+	if (check != CR_SUCCESS) return check;
+	// Node 0: every device is made with one node mask (linked adapters are
+	// not exposed). Each group read into the stack, local then non-local;
+	// DXGI's adapter calls are safe from any thread (the header's Thread:
+	// line). The HRESULT of a failure goes to S10's message callback once
+	// Carrottus GPU has it.
+	DXGI_QUERY_VIDEO_MEMORY_INFO local     = {};
+	DXGI_QUERY_VIDEO_MEMORY_INFO non_local = {};
+	IDXGIAdapter4 *adapter                 = device->_adapter->_dxgi_adapter.Get();
+	HRESULT hr                             = adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
+	if (SUCCEEDED(hr))
+		hr = adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &non_local);
+	if (hr == DXGI_ERROR_DEVICE_REMOVED) return CR_RESULT_GPU_DEVICE_LOST;
+	if (FAILED(hr)) return CR_RESULT_API_SPECIFIC_FAILURE;
+	CRGPU_MEMORY_BUDGET read = {};
+	read.local_budget        = local.Budget;
+	read.local_usage         = local.CurrentUsage;
+	read.non_local_budget    = non_local.Budget;
+	read.non_local_usage     = non_local.CurrentUsage;
+	crgpu___internal_put_memory_budget(out_budget, &read);
+	return CR_SUCCESS;
 }
 
 CRGPU_NATIVE_API crgpu_instance_get_native_gpu_api(crgpu_instance instance) {

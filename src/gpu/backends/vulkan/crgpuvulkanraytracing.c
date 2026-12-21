@@ -543,6 +543,7 @@ CR_RESULT crgpu_command_list_build_acceleration_structures(
         slot += crgpuvulkan___rq_geometry_slots(build->inputs);
     }
     device->_vkCmdBuildAccelerationStructuresKHR(cmd->_command_buffer_vk, count, infos, range_pointers);
+    crgpu___bound_compute_break(&cmd->_bound);
     for (uint32_t b = 0; b < count; b++) crgpu___internal_record_build(&builds[b]);
     return CR_SUCCESS;
 }
@@ -567,6 +568,7 @@ CR_RESULT crgpu_command_list_copy_acceleration_structure(
     info.mode = mode == CRGPU_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT ? VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
                                                                         : VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR;
     device->_vkCmdCopyAccelerationStructureKHR(cmd->_command_buffer_vk, &info);
+    crgpu___bound_compute_break(&cmd->_bound);
     crgpu___internal_record_copy(source, destination);
     return CR_SUCCESS;
 }
@@ -597,6 +599,7 @@ CR_RESULT crgpu_command_list_write_acceleration_structure_compacted_sizes(
             cmd->_command_buffer_vk, structure->_compacted_size_query_vk, 0, 1, buffer->_buffer_vk,
             offset + (uint64_t) i * 8u, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
     }
+    crgpu___bound_compute_break(&cmd->_bound);
     return CR_SUCCESS;
 }
 

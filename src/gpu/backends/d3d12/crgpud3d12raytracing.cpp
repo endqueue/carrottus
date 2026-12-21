@@ -422,6 +422,7 @@ CR_RESULT crgpu_command_list_build_acceleration_structures(
 		cmd->_d3d_cmd_list->BuildRaytracingAccelerationStructure(&desc, 0, nullptr);
 		crgpu___internal_record_build(build);
 	}
+	crgpu___bound_compute_break(&cmd->_bound);
 	return CR_SUCCESS;
 }
 
@@ -448,6 +449,7 @@ CR_RESULT crgpu_command_list_copy_acceleration_structure(
 	    mode == CRGPU_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
 	                                                            : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
 	crgpu___internal_record_copy(source, destination);
+	crgpu___bound_compute_break(&cmd->_bound);
 	return CR_SUCCESS;
 }
 
@@ -481,6 +483,7 @@ CR_RESULT crgpu_command_list_write_acceleration_structure_compacted_sizes(
 	info.DestBuffer = buffer->_d3d_gpu_address + offset;
 	info.InfoType   = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
 	cmd->_d3d_cmd_list->EmitRaytracingAccelerationStructurePostbuildInfo(&info, count, addresses.data);
+	crgpu___bound_compute_break(&cmd->_bound);
 	return CR_SUCCESS;
 }
 

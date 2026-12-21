@@ -674,6 +674,12 @@ if(NOT TARGET carrottus)
             target_include_directories(crgpu_device_test PRIVATE ${Vulkan_INCLUDE_DIRS})
             target_link_libraries(crgpu_device_test PRIVATE Vulkan::Vulkan)
         endif()
+        # The memory budget's two-thread test (card S92, Q6) counts in C11
+        # atomics, as crgpu_objects_test's watchdog does.
+        if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+            set_property(TARGET crgpu_device_test PROPERTY C_STANDARD 11)
+            target_compile_options(crgpu_device_test PRIVATE /experimental:c11atomics)
+        endif()
         add_test(NAME crgpu_device_test COMMAND crgpu_device_test)
         set_tests_properties(crgpu_device_test PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -714,10 +720,28 @@ if(NOT TARGET carrottus)
             # index 1, on the default Metal route (never METAL_ROUTE SLANG,
             # whose Metal writes it as [[color(1)]]).
             "crgpu_test_objects_dual_source_frag|objects_dual_source_frag|ps_6_0|"
+            # The colour write mask (card S89): one colour to two attachments.
+            "crgpu_test_objects_two_targets_frag|objects_two_targets_frag|ps_6_0|"
+            # Immutable samplers and the border colour (card S90).
+            "crgpu_test_objects_border_comp|objects_border_comp|cs_6_0|"
+            "crgpu_test_objects_border_compare_comp|objects_border_compare_comp|cs_6_0|"
+            "crgpu_test_objects_immutable_comp|objects_immutable_comp|cs_6_0|"
+            "crgpu_test_objects_immutable_set1_comp|objects_immutable_set1_comp|cs_6_0|"
             "crgpu_test_objects_draw_mesh|objects_draw_mesh|ms_6_5|spvMeshShadingEXT"
             # A pass's viewport and scissor (card S110): a quad over the whole
             # clip volume, for objects_clip_frag.
             "crgpu_test_objects_clip_mesh|objects_clip_mesh|ms_6_5|spvMeshShadingEXT"
+            # Task shaders (card S93): a task stage culling on the GPU, one
+            # launching no mesh workgroup and one a 2 x 2 grid, and the
+            # largest payload; each task stage's mesh stage, and the colour
+            # they hand on.
+            "crgpu_test_objects_task_cull_task|objects_task_cull_task|as_6_5|spvMeshShadingEXT"
+            "crgpu_test_objects_task_cull_mesh|objects_task_cull_mesh|ms_6_5|spvMeshShadingEXT"
+            "crgpu_test_objects_task_grid_task|objects_task_grid_task|as_6_5|spvMeshShadingEXT"
+            "crgpu_test_objects_task_grid_mesh|objects_task_grid_mesh|ms_6_5|spvMeshShadingEXT"
+            "crgpu_test_objects_task_big_task|objects_task_big_task|as_6_5|spvMeshShadingEXT"
+            "crgpu_test_objects_task_big_mesh|objects_task_big_mesh|ms_6_5|spvMeshShadingEXT"
+            "crgpu_test_objects_task_color_frag|objects_task_color_frag|ps_6_0|"
             "crgpu_test_objects_double_comp|objects_double_comp|cs_6_0|"
             # An attachment image cleared first, then written by compute (card S38).
             "crgpu_test_objects_first_use_comp|objects_first_use_comp|cs_6_0|"
@@ -729,6 +753,8 @@ if(NOT TARGET carrottus)
             "crgpu_test_objects_dynamic_comp|objects_dynamic_comp|cs_6_0||0:1,0:3,1:0"
             "crgpu_test_objects_dynamic_vert|objects_dynamic_vert|vs_6_0||0:0"
             "crgpu_test_objects_dynamic_frag|objects_dynamic_frag|ps_6_0||0:0"
+            # A uniform or storage write's range (card S96).
+            "crgpu_test_objects_range_comp|objects_range_comp|cs_6_0|"
             # Every binding of a set (card S27): a set of a uniform buffer at
             # 0, a sampled image at 5 and a sampler at 8, declared whole and
             # read at 5 and 8 (the build pads 0); and on Metal the modules
@@ -796,7 +822,12 @@ if(NOT TARGET carrottus)
         # nothing else, and needs a GPU with ray queries: not a ctest.
         add_executable(crgpu_rq_measure tests/crgpu_rq_measure.c)
         target_link_libraries(crgpu_rq_measure PRIVATE carrottus)
-        foreach(_shader_test crgpu_objects_test cr_noalloc_tests cr_misuse_tests crgpu_rq_measure)
+        # What recording a draw and a dispatch costs on the CPU
+        # (tests/crgpu_record_measure.c; cards S55 and S56): run by hand, in
+        # Release, its figures into CRGPU_DEVICE_TODO.md. Not a ctest.
+        add_executable(crgpu_record_measure tests/crgpu_record_measure.c)
+        target_link_libraries(crgpu_record_measure PRIVATE carrottus)
+        foreach(_shader_test crgpu_objects_test cr_noalloc_tests cr_misuse_tests crgpu_rq_measure crgpu_record_measure)
             add_dependencies(${_shader_test} carrottus_test_shaders)
             target_include_directories(${_shader_test} PRIVATE ${CR_TEST_SHADER_DIR})
             if(WIN32)

@@ -605,6 +605,9 @@ static CR_RESULT crgpuvulkan___read_adapter_facts(
     properties->max_image_array_layers = props->limits.maxImageArrayLayers;
     // Per pipeline layout, as crgpu.h states it (card A3).
     properties->max_dynamic_uniform_buffers = props->limits.maxDescriptorSetUniformBuffersDynamic;
+    // One binding's most bytes, checked at every buffer write (card S96).
+    properties->max_uniform_buffer_range = props->limits.maxUniformBufferRange;
+    properties->max_storage_buffer_range = props->limits.maxStorageBufferRange;
     // The depth resolve modes (card A4, Vulkan 1.2's), the three bits
     // CRGPU_RESOLVE_MODE shares with VkResolveModeFlagBits.
     {
@@ -656,6 +659,12 @@ static CR_RESULT crgpuvulkan___read_adapter_facts(
     if (vk12.shaderOutputLayer && vk12.shaderOutputViewportIndex &&
         crgpuvulkan___extension_listed(&extensions, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME))
         features |= CRGPU_FEATURE_LAYERED_RENDERING;
+    // vkCmdDrawIndirectCount and its indexed twin (card S91), core in 1.2.
+    if (vk12.drawIndirectCount) features |= CRGPU_FEATURE_DRAW_INDIRECT_COUNT;
+    // The memory budget (card S92): the extension listed is all it needs,
+    // having no feature struct of its own.
+    if (crgpuvulkan___extension_listed(&extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+        features |= CRGPU_FEATURE_MEMORY_BUDGET;
     // Every descriptor indexing feature the bindless table switches on, and
     // room for the table's three classes in one stage.
     const uint32_t slots = CRGPU_BINDLESS_MAX_SLOTS_PER_CLASS;
@@ -738,6 +747,14 @@ static CR_RESULT crgpuvulkan___read_adapter_facts(
             facts->mesh_max_output_vertices       = meshProperties.maxMeshOutputVertices;
             facts->mesh_max_output_primitives     = meshProperties.maxMeshOutputPrimitives;
             facts->mesh_max_workgroup_invocations = meshProperties.maxMeshWorkGroupInvocations;
+            // Task shading (card S93): taskShader beside meshShader; a
+            // device may have the second alone.
+            if (meshFeatures.taskShader) {
+                features |= CRGPU_FEATURE_TASK_SHADING;
+                facts->task_max_payload_size          = meshProperties.maxTaskPayloadSize;
+                facts->task_max_workgroup_invocations = meshProperties.maxTaskWorkGroupInvocations;
+                facts->task_max_mesh_workgroups       = meshProperties.maxMeshWorkGroupTotalCount;
+            }
         }
     }
 
@@ -1055,6 +1072,24 @@ uint32_t crgpuvulkan___family_of(const crgpu_adapter_vulkan *adapter, CRGPU_COMM
     }
 }
 
+void crgpuvulkan___sharing_of(
+    const crgpu_adapter_vulkan *adapter,
+    const crgpu_resource_queue_kinds_desc *kinds,
+    crgpuvulkan___sharing *out_sharing) {
+    out_sharing->count = 0;
+    if (!kinds) return;
+    static const CRGPU_COMMAND_LIST_TYPE types[3] = {CRGPU_COMMAND_LIST_TYPE_DIRECT, CRGPU_COMMAND_LIST_TYPE_COMPUTE, CRGPU_COMMAND_LIST_TYPE_COPY};
+    static const CRGPU_QUEUE_KINDS bits[3] = {CRGPU_QUEUE_KIND_DIRECT, CRGPU_QUEUE_KIND_COMPUTE, CRGPU_QUEUE_KIND_COPY};
+    for (uint32_t i = 0; i < 3; i++) {
+        if (!(kinds->kinds & bits[i])) continue;
+        const uint32_t family = crgpuvulkan___family_of(adapter, types[i]);
+        bool seen = false;
+        for (uint32_t j = 0; j < out_sharing->count; j++)
+            seen = seen || out_sharing->families[j] == family;
+        if (!seen) out_sharing->families[out_sharing->count++] = family;
+    }
+}
+
 static void crgpuvulkan___destroy_queues(const CR_ALLOCATOR *allocator, struct crgpu_command_queue_t **queues, uint32_t count) {
     if (!queues) return;
     for (uint32_t i = 0; i < count; i++) {
@@ -1155,6 +1190,8 @@ static VkResult crgpuvulkan___create_logical_device(
     vk12Features.timelineSemaphore   = VK_TRUE;
     vk12Features.shaderOutputLayer   = (features & CRGPU_FEATURE_LAYERED_RENDERING) ? VK_TRUE : VK_FALSE;
     vk12Features.shaderOutputViewportIndex = vk12Features.shaderOutputLayer;
+    // The count draws (card S91), and only with them.
+    vk12Features.drawIndirectCount = (features & CRGPU_FEATURE_DRAW_INDIRECT_COUNT) ? VK_TRUE : VK_FALSE;
     // The bindless table (crgpuvulkandescriptors.c), and only with it.
     if (features & CRGPU_FEATURE_BINDLESS) {
         vk12Features.descriptorIndexing                            = VK_TRUE;
@@ -1181,7 +1218,7 @@ static VkResult crgpuvulkan___create_logical_device(
     vk13Features.dynamicRendering = VK_TRUE;
     vk13Features.synchronization2 = VK_TRUE;
 
-    const char *deviceExtensions[7];
+    const char *deviceExtensions[8];
     uint32_t deviceExtensionCount = 0;
     if (features & CRGPU_FEATURE_PRESENT)
         deviceExtensions[deviceExtensionCount++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
@@ -1201,11 +1238,13 @@ static VkResult crgpuvulkan___create_logical_device(
     VkPhysicalDeviceMeshShaderFeaturesEXT meshShaderFeatures = {0};
     if (features & CRGPU_FEATURE_MESH_SHADING) {
         deviceExtensions[deviceExtensionCount++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
-        // meshShader alone: taskShader stays off, since nothing here uses
-        // amplification shaders yet, and the bits that need other features
-        // (multiview, fragment shading rate) are never asked for.
+        // meshShader, and taskShader only on a device created with
+        // CRGPU_FEATURE_TASK_SHADING (card S93), so a device without it is
+        // as before; the bits that need other features (multiview,
+        // fragment shading rate) are never asked for.
         meshShaderFeatures.sType      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
         meshShaderFeatures.meshShader = VK_TRUE;
+        meshShaderFeatures.taskShader = (features & CRGPU_FEATURE_TASK_SHADING) ? VK_TRUE : VK_FALSE;
         meshShaderFeatures.pNext      = vk13Features.pNext;
         vk13Features.pNext            = &meshShaderFeatures;
     }
@@ -1225,6 +1264,12 @@ static VkResult crgpuvulkan___create_logical_device(
         rayQueryFeatures.pNext                  = vk13Features.pNext;
         vk13Features.pNext                      = &structureFeatures;
     }
+    // The memory budget (card S92): its query is the physical device's and
+    // needs no enabled extension by the specification's rule for such
+    // functionality; enabled anyway, only with the feature, so the
+    // validation layer sees the extension the query's struct belongs to.
+    if (features & CRGPU_FEATURE_MEMORY_BUDGET)
+        deviceExtensions[deviceExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
 
     VkDeviceCreateInfo createInfo = {0};
     createInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1427,6 +1472,39 @@ CRGPU_FEATURES crgpu_device_get_features(crgpu_device device) {
     if (!device) return 0;
     if (CR_STALE(device, "crgpu_device_get_features", "device")) return 0;
     return device->_features;
+}
+
+CR_RESULT crgpu_device_get_memory_budget(
+    crgpu_device device,
+    CRGPU_MEMORY_BUDGET *out_budget) {
+    if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
+    if (CR_STALE(device, "crgpu_device_get_memory_budget", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
+    const CR_RESULT check = crgpu___internal_check_memory_budget(device->_features, out_budget);
+    if (check != CR_SUCCESS) return check;
+    // Both structs on the stack: no allocation, and nothing kept. The
+    // physical device's query is not externally synchronized, so this may
+    // overlap any call on the device (the header's Thread: line).
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budgetVk = {0};
+    budgetVk.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2 propertiesVk = {0};
+    propertiesVk.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    propertiesVk.pNext = &budgetVk;
+    vkGetPhysicalDeviceMemoryProperties2(device->_physical_device_vk, &propertiesVk);
+    // Each heap into local or non-local by its DEVICE_LOCAL flag, in 64
+    // bits: no sum of VK_MAX_MEMORY_HEAPS sizes reaches 2^64.
+    CRGPU_MEMORY_BUDGET read = {0};
+    const uint32_t heapCount = propertiesVk.memoryProperties.memoryHeapCount;
+    for (uint32_t i = 0; i < heapCount && i < VK_MAX_MEMORY_HEAPS; i++) {
+        if (propertiesVk.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            read.local_budget += budgetVk.heapBudget[i];
+            read.local_usage += budgetVk.heapUsage[i];
+        } else {
+            read.non_local_budget += budgetVk.heapBudget[i];
+            read.non_local_usage += budgetVk.heapUsage[i];
+        }
+    }
+    crgpu___internal_put_memory_budget(out_budget, &read);
+    return CR_SUCCESS;
 }
 
 CRGPU_NATIVE_API crgpu_instance_get_native_gpu_api(crgpu_instance instance) {

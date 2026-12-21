@@ -65,7 +65,8 @@ static D3D12_BLEND crgpu_d3d12_blend_factor(CRGPU_BLEND_FACTOR f, bool alpha_slo
 static D3D12_DEPTH_STENCIL_DESC crgpu_d3d12___depth_stencil_desc(const crgpu_graphics_pipeline_desc *desc) {
 	const crgpu_graphics_pipeline_stencil_desc *stencil         = nullptr;
 	const crgpu_graphics_pipeline_multisample_desc *multisample = nullptr;
-	(void)crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample);
+	const crgpu_graphics_pipeline_color_write_desc *color_write = nullptr;
+	(void)crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample, &color_write);
 	D3D12_DEPTH_STENCILOP_DESC noOp = {
 	    D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
 	    D3D12_COMPARISON_FUNC_ALWAYS};
@@ -98,8 +99,19 @@ static D3D12_DEPTH_STENCIL_DESC crgpu_d3d12___depth_stencil_desc(const crgpu_gra
 static const crgpu_graphics_pipeline_multisample_desc *crgpu_d3d12___multisample(const crgpu_graphics_pipeline_desc *desc) {
 	const crgpu_graphics_pipeline_stencil_desc *stencil         = nullptr;
 	const crgpu_graphics_pipeline_multisample_desc *multisample = nullptr;
-	(void)crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample);
+	const crgpu_graphics_pipeline_color_write_desc *color_write = nullptr;
+	(void)crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample, &color_write);
 	return multisample;
+}
+
+// The pipeline's chained crgpu_graphics_pipeline_color_write_desc (card
+// S89), or nullptr. [desc]'s chain has been checked.
+static const crgpu_graphics_pipeline_color_write_desc *crgpu_d3d12___color_write(const crgpu_graphics_pipeline_desc *desc) {
+	const crgpu_graphics_pipeline_stencil_desc *stencil         = nullptr;
+	const crgpu_graphics_pipeline_multisample_desc *multisample = nullptr;
+	const crgpu_graphics_pipeline_color_write_desc *color_write = nullptr;
+	(void)crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample, &color_write);
+	return color_write;
 }
 
 // The pipeline's sample count, quality 0 (card A4): 1 without a chained
@@ -114,11 +126,15 @@ static DXGI_SAMPLE_DESC crgpu_d3d12___sample_desc(const crgpu_graphics_pipeline_
 
 static D3D12_BLEND_DESC crgpu_d3d12___blend_desc(const crgpu_graphics_pipeline_desc *desc) {
 	const crgpu_graphics_pipeline_multisample_desc *multisample = crgpu_d3d12___multisample(desc);
+	const crgpu_graphics_pipeline_color_write_desc *color_write = crgpu_d3d12___color_write(desc);
 	D3D12_BLEND_DESC blendDesc       = {};
 	blendDesc.AlphaToCoverageEnable  = multisample && multisample->alpha_to_coverage ? TRUE : FALSE;
 	blendDesc.IndependentBlendEnable = FALSE;
+	// The write masks too (card S89): with IndependentBlendEnable FALSE only
+	// RenderTarget[0], its mask included, is read for every target.
 	for (uint32_t i = 1; i < desc->color_attachment_count; ++i)
-		if (!crgpu___internal_blend_attachments_equal(&desc->blend_attachments[0], &desc->blend_attachments[i]))
+		if (!crgpu___internal_blend_attachments_equal(&desc->blend_attachments[0], &desc->blend_attachments[i]) ||
+		    crgpu___internal_color_write_mask(color_write, 0) != crgpu___internal_color_write_mask(color_write, i))
 			blendDesc.IndependentBlendEnable = TRUE;
 	// With none, target 0 still has a valid state, unused.
 	const uint32_t count = desc->color_attachment_count ? desc->color_attachment_count : 1;
@@ -144,7 +160,10 @@ static D3D12_BLEND_DESC crgpu_d3d12___blend_desc(const crgpu_graphics_pipeline_d
 			rt.BlendOpAlpha   = (D3D12_BLEND_OP)(ba.alpha_blend_op + 1);
 		}
 		rt.LogicOp               = D3D12_LOGIC_OP_NOOP;
-		rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		// CRGPU_COLOR_WRITE_* is D3D12_COLOR_WRITE_ENABLE's bits (card S89);
+		// target 0 with no colour attachment keeps every channel, unused.
+		rt.RenderTargetWriteMask = i < desc->color_attachment_count ? (UINT8)crgpu___internal_color_write_mask(color_write, i)
+		                                                            : (UINT8)D3D12_COLOR_WRITE_ENABLE_ALL;
 	}
 	return blendDesc;
 }
@@ -197,7 +216,14 @@ crgpu_d3d12_primitive_topology_type(CRGPU_PRIMITIVE_TOPOLOGY t) {
 // order. A COMBINED_IMAGE_SAMPLER binding is in both: its SRV range and its
 // sampler range have the same register number (SPIRV-Cross emits t<n> and
 // s<n> for it). A set with no descriptors gets no table.
+//
+// A binding with immutable samplers (card S90) has no sampler range: its
+// samplers are static samplers, the layout's descs with RegisterSpace the
+// set's index, gathered into an array from [allocator] for the call
+// (E_OUTOFMEMORY if it can't be had). Version 1 root signatures, as for
+// everything else here: the three border colours are its own.
 static HRESULT crgpu_d3d12_build_root_signature(
+    const CR_ALLOCATOR *allocator,
     ID3D12Device *device,
     uint32_t set_count,
     void *const *set_layouts,
@@ -241,9 +267,12 @@ static HRESULT crgpu_d3d12_build_root_signature(
 				break;
 			case CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
 				rt          = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-				has_sampler = true;
+				has_sampler = !crgpu___internal_is_immutable(&layout->_immutable, bind.binding);
 				break;
 			case CRGPU_DESCRIPTOR_TYPE_SAMPLER:
+				// Static samplers, below, for a binding with immutable ones.
+				if (crgpu___internal_is_immutable(&layout->_immutable, bind.binding))
+					continue;
 				rt          = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
 				has_csv     = false;
 				has_sampler = true;
@@ -351,21 +380,44 @@ static HRESULT crgpu_d3d12_build_root_signature(
 		++param_count;
 	}
 
+	// Every set's static samplers (card S90), its index their space. More
+	// than D3D12 takes in one root signature is the serializer's failure.
+	uint32_t static_count = 0;
+	for (uint32_t s = 0; s < set_count; ++s) {
+		auto *layout = (crgpu_descriptor_set_layout_d3d12 *)set_layouts[s];
+		if (layout)
+			static_count += layout->_static_sampler_count;
+	}
+	D3D12_STATIC_SAMPLER_DESC *static_samplers = nullptr;
+	if (static_count) {
+		static_samplers = CR_NEW_ARRAY(allocator, D3D12_STATIC_SAMPLER_DESC, static_count);
+		if (!static_samplers)
+			return E_OUTOFMEMORY;
+		uint32_t at = 0;
+		for (uint32_t s = 0; s < set_count; ++s) {
+			auto *layout = (crgpu_descriptor_set_layout_d3d12 *)set_layouts[s];
+			if (!layout)
+				continue;
+			for (uint32_t k = 0; k < layout->_static_sampler_count; ++k, ++at) {
+				static_samplers[at]               = layout->_static_samplers[k];
+				static_samplers[at].RegisterSpace = s;
+			}
+		}
+	}
+
 	D3D12_ROOT_SIGNATURE_DESC sigDesc = {};
 	sigDesc.NumParameters             = param_count;
 	sigDesc.pParameters               = params;
-	// Static samplers (baked into the root signature, zero descriptor-heap
-	// cost) aren't supported yet — see the "no static/immutable sampler
-	// support" gap in ../../../CLAUDE.md. Every sampler goes through the
-	// dynamic, descriptor-bound crgpu_sampler path today.
-	sigDesc.NumStaticSamplers         = 0;
-	sigDesc.pStaticSamplers           = nullptr;
+	sigDesc.NumStaticSamplers         = static_count;
+	sigDesc.pStaticSamplers           = static_samplers;
 	sigDesc.Flags                     = flags;
 
 	Microsoft::WRL::ComPtr<ID3DBlob> sig_blob;
 	Microsoft::WRL::ComPtr<ID3DBlob> error_blob;
 	HRESULT hr = D3D12SerializeRootSignature(
 	    &sigDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &error_blob);
+	if (static_samplers)
+		CR_DELETE_ARRAY(allocator, D3D12_STATIC_SAMPLER_DESC, static_samplers, static_count);
 	if (FAILED(hr)) {
 		// D3D12SerializeRootSignature reports the actual reason through
 		// error_blob, not the D3D12 debug layer/ID3D12InfoQueue -- without
@@ -659,12 +711,13 @@ CR_RESULT crgpu_shader_module_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_SHADER_MODULE_DESC);
+	const crgpu_shader_module_task_desc *task = nullptr;
+	const CR_RESULT base_sr                   = crgpu___internal_shader_module_chain(desc, &task);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_module)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
-	const CR_RESULT desc_sr = crgpu___internal_check_shader_module_desc(desc, device->_features);
+	const CR_RESULT desc_sr = crgpu___internal_check_shader_module_desc(desc, task, device->_features, &device->_adapter->_facts);
 	if (desc_sr != CR_SUCCESS)
 		return desc_sr;
 	if (desc->code_size > SIZE_MAX)
@@ -699,6 +752,9 @@ CR_RESULT crgpu_shader_module_create(
 	CR_BIRTH_IN(pResult, &pDev->_quarantine);
 
 	pResult->_desc             = *desc;
+	// The caller's chain is not kept: its structs are the caller's, gone
+	// once this call returns (the payload's size is Metal's alone).
+	pResult->_desc.base.next   = nullptr;
 	pResult->_desc.code        = code;
 	pResult->_desc.entry_point = entry_point;
 	pResult->_device           = pDev;
@@ -742,21 +798,29 @@ CR_RESULT crgpu_graphics_pipeline_create(
 		return CR_RESULT_NULL_DESC;
 	const crgpu_graphics_pipeline_stencil_desc *stencil         = nullptr;
 	const crgpu_graphics_pipeline_multisample_desc *multisample = nullptr;
-	const CR_RESULT base_sr = crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample);
+	const crgpu_graphics_pipeline_color_write_desc *color_write = nullptr;
+	const CR_RESULT base_sr = crgpu___internal_graphics_pipeline_chain(desc, &stencil, &multisample, &color_write);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_pipeline)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 
-	// A fragment shader plus either a vertex module or a mesh module is
-	// required; the two are mutually exclusive.
-	if ((!desc->vertex_module && !desc->mesh_module) || !desc->fragment_module)
-		return CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED;
+	// Either a vertex module or a mesh module, never both; a fragment module
+	// wherever the pipeline has a colour attachment (card S89: PS is left
+	// empty without one, D3D12's depth-only pipeline).
+	const CR_RESULT stages_sr = crgpu___internal_check_pipeline_stages(desc);
+	if (stages_sr != CR_SUCCESS)
+		return stages_sr;
 	if (desc->vertex_module && desc->mesh_module)
 		return CR_RESULT_GPU_INVALID_SHADER_STAGE;
 	if (desc->mesh_module && !(device->_features & CRGPU_FEATURE_MESH_SHADING))
 		return CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED;
-	CR_RESULT outputs = crgpu___internal_check_pipeline_outputs(desc, device->_features, &device->_adapter->_facts);
+	// The task stage (card S93): the AS subobject below, with a mesh stage.
+	const CRGPU_SHADER_STAGE task_stage = desc->task_module ? desc->task_module->_desc.stage : CRGPU_SHADER_STAGE_NONE;
+	const CR_RESULT task_sr             = crgpu___internal_check_pipeline_task(desc, task_stage, device->_features);
+	if (task_sr != CR_SUCCESS)
+		return task_sr;
+	CR_RESULT outputs = crgpu___internal_check_pipeline_outputs(desc, color_write, device->_features, &device->_adapter->_facts);
 	if (outputs != CR_SUCCESS)
 		return outputs;
 	if (stencil) {
@@ -795,7 +859,7 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	// so D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT must
 	// not be set for it - D3D12 validation rejects that combination.
 	HRESULT hr = crgpu_d3d12_build_root_signature(
-	    device->_d3d_device.Get(), desc->descriptor_set_layout_count,
+	    &device->head.allocator, device->_d3d_device.Get(), desc->descriptor_set_layout_count,
 	    (void *const *)desc->descriptor_set_layouts,
 	    desc->push_constant_range_count, desc->push_constant_ranges,
 	    pResult->_is_mesh_pipeline
@@ -805,7 +869,7 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	if (FAILED(hr)) {
 		pResult->~crgpu_shader_pipeline_d3d12();
 		CR_DELETE(&device->head.allocator, crgpu_shader_pipeline_d3d12, pResult);
-		return CR_RESULT_API_SPECIFIC_FAILURE;
+		return hr == E_OUTOFMEMORY ? CR_RESULT_OUT_OF_MEMORY : CR_RESULT_API_SPECIFIC_FAILURE;
 	}
 
 	if (pResult->_is_mesh_pipeline) {
@@ -982,6 +1046,9 @@ void crgpu_command_list_bind_graphics_pipeline(
 		return;
 	if (CR_STALE(pipeline, "crgpu_command_list_bind_graphics_pipeline", "pipeline"))
 		return;
+	// Inside a pass or on a bundle only, on every backend (crgpu.h).
+	if (!crgpu___bound_graphics_bind_records(cmd->_allocator->_type, cmd->_rendering_active))
+		return;
 	ID3D12GraphicsCommandList *cmdList = cmd->_d3d_cmd_list.Get();
 	cmdList->SetPipelineState(pipeline->_d3d_pipeline_state.Get());
 	cmdList->SetGraphicsRootSignature(pipeline->_d3d_root_signature.Get());
@@ -999,6 +1066,7 @@ void crgpu_command_list_bind_graphics_pipeline(
 			if (pipeline->_desc.vertex_bindings[i].binding < CRGPU_MAX_VERTEX_BINDINGS)
 				strides[pipeline->_desc.vertex_bindings[i].binding] = pipeline->_desc.vertex_bindings[i].stride;
 	crgpu_d3d12___vertex_strides_bound(cmd, strides);
+	crgpu___bound_graphics(&cmd->_bound, pipeline->_is_mesh_pipeline);
 }
 
 void crgpu_command_list_bind_compute_pipeline(
@@ -1009,9 +1077,13 @@ void crgpu_command_list_bind_compute_pipeline(
 		return;
 	if (CR_STALE(pipeline, "crgpu_command_list_bind_compute_pipeline", "pipeline"))
 		return;
+	// Outside a pass only, on every backend (crgpu.h).
+	if (cmd->_rendering_active)
+		return;
 	ID3D12GraphicsCommandList *cmdList = cmd->_d3d_cmd_list.Get();
 	cmdList->SetPipelineState(pipeline->_d3d_pipeline_state.Get());
 	cmdList->SetComputeRootSignature(pipeline->_d3d_root_signature.Get());
+	crgpu___bound_compute(&cmd->_bound);
 }
 
 void crgpu_command_list_push_graphics_constants(
@@ -1096,7 +1168,7 @@ CR_RESULT crgpu_compute_pipeline_create(
 	pResult->_desc          = *desc;
 
 	HRESULT hr = crgpu_d3d12_build_root_signature(
-	    device->_d3d_device.Get(), desc->descriptor_set_layout_count,
+	    &device->head.allocator, device->_d3d_device.Get(), desc->descriptor_set_layout_count,
 	    (void *const *)desc->descriptor_set_layouts,
 	    desc->push_constant_range_count, desc->push_constant_ranges,
 	    D3D12_ROOT_SIGNATURE_FLAG_NONE, &pResult->_d3d_root_signature,
@@ -1104,7 +1176,7 @@ CR_RESULT crgpu_compute_pipeline_create(
 	if (FAILED(hr)) {
 		pResult->~crgpu_compute_pipeline_d3d12();
 		CR_DELETE(&device->head.allocator, crgpu_compute_pipeline_d3d12, pResult);
-		return CR_RESULT_API_SPECIFIC_FAILURE;
+		return hr == E_OUTOFMEMORY ? CR_RESULT_OUT_OF_MEMORY : CR_RESULT_API_SPECIFIC_FAILURE;
 	}
 
 	D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc = {};

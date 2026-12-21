@@ -125,6 +125,7 @@ CR_RESULT crgpuvulkan___check_image_desc(
 void crgpuvulkan___image_create_info(
     const crgpu_image_desc *desc,
     uint32_t sample_count,
+    const crgpuvulkan___sharing *sharing,
     VkImageCreateInfo *out_info) {
     memset(out_info, 0, sizeof(*out_info));
     out_info->sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -140,7 +141,13 @@ void crgpuvulkan___image_create_info(
     out_info->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     // 1, 2, 4 or 8, checked: VkSampleCountFlagBits is the count itself.
     out_info->samples = (VkSampleCountFlagBits)sample_count;
+    // As crgpuvulkan___buffer_create_info's (card S94).
     out_info->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (sharing && sharing->count >= 2) {
+        out_info->sharingMode = VK_SHARING_MODE_CONCURRENT;
+        out_info->queueFamilyIndexCount = sharing->count;
+        out_info->pQueueFamilyIndices = sharing->families;
+    }
 
     crgpuvulkan___image_usage_flags_internal(desc->usage, &out_info->usage);
     crgpuvulkan___image_type_internal(desc->type, &out_info->imageType);
@@ -188,9 +195,14 @@ CR_RESULT crgpu_image_create(
     if (CR_STALE(device, "crgpu_image_create", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
     if (!desc) return CR_RESULT_NULL_DESC;
     uint32_t sample_count = 1;
-    const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count);
+    const crgpu_resource_queue_kinds_desc *kinds = NULL;
+    const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count, &kinds);
     if (base_sr != CR_SUCCESS) return base_sr;
     if (!out_image) return CR_RESULT_NULL_OUTPUT_PARAMETER;
+    CR_RESULT kinds_sr = crgpu___internal_check_queue_kinds(
+        kinds, device->_cmd_queue_count_direct, device->_cmd_queue_count_compute, device->_cmd_queue_count_copy);
+    if (kinds_sr == CR_SUCCESS) kinds_sr = crgpu___internal_check_image_queue_kinds(kinds, desc, sample_count);
+    if (kinds_sr != CR_SUCCESS) return kinds_sr;
 
     const CR_RESULT descResult = crgpuvulkan___check_image_desc(device->_features, &device->_adapter->_facts, desc, sample_count);
     if (descResult != CR_SUCCESS) return descResult;
@@ -212,8 +224,10 @@ CR_RESULT crgpu_image_create(
     VkDevice vk_device = result._device._logical_device_vk;
     VkPhysicalDevice vk_physical_device = result._device._physical_device_vk;
 
+    crgpuvulkan___sharing sharing;
+    crgpuvulkan___sharing_of(device->_adapter, kinds, &sharing);
     VkImageCreateInfo imageInfo;
-    crgpuvulkan___image_create_info(&result._desc, sample_count, &imageInfo);
+    crgpuvulkan___image_create_info(&result._desc, sample_count, &sharing, &imageInfo);
 
     const CR_RESULT limitsResult = crgpuvulkan___check_image_limits(vk_physical_device, &imageInfo);
     if (limitsResult != CR_SUCCESS) return limitsResult;

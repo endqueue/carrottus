@@ -45,6 +45,11 @@
  * be; and the copies' argument checks, each refused with nothing recorded
  * (test_block_formats).
  *
+ * And task shaders (card S93): a task stage culling on the GPU, one
+ * launching no mesh workgroup and one a 2 x 2 grid, the largest payload,
+ * each read back cell by cell; and every refusal in the contract's order
+ * (test_task_shaders).
+ *
  * And the format capabilities (card S51): a pipeline blending into a
  * format without CRGPU_FORMAT_CAPABILITY_BLEND refused, every format tried,
  * in order with the blend checks; then each capability the adapter reports
@@ -3474,11 +3479,11 @@ static crgpu_descriptor_pool ds_make_pool(crgpu_device device) {
 // ---- The begin call's refusals with the read-only chain (card A11) ---------
 
 // Whether a pass is open on [cmd]: crgpu_command_list_dispatch_indirect()
-// refuses inside one before it reads the buffer's usage, and [probe] has
-// no INDIRECT usage, so neither answer records anything.
+// refuses inside one before it reads the bound pipeline or the buffer's
+// usage, and [probe] has no INDIRECT usage, so no answer records anything.
 static bool ds_pass_open(crgpu_command_list cmd, crgpu_buffer probe) {
 	const CR_RESULT sr = crgpu_command_list_dispatch_indirect(cmd, probe, 0);
-	CHECK(sr == CR_RESULT_GPU_COMMAND_INSIDE_RENDERING || sr == CR_RESULT_GPU_INVALID_BUFFER_USAGE);
+	CHECK(sr == CR_RESULT_GPU_COMMAND_INSIDE_RENDERING || sr == CR_RESULT_GPU_NO_COMPUTE_PIPELINE || sr == CR_RESULT_GPU_INVALID_BUFFER_USAGE);
 	return sr == CR_RESULT_GPU_COMMAND_INSIDE_RENDERING;
 }
 
@@ -6314,6 +6319,9 @@ static void test_lost_device(crgpu_adapter adapter) {
 // Card A3's dynamic uniform offsets, below.
 static void test_dynamic_offsets(crgpu_adapter adapter, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
                                  crgpu_command_list cmd);
+// Card S96's buffer ranges, below.
+static void test_buffer_ranges(crgpu_adapter adapter, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
+                               crgpu_command_list cmd);
 
 static void test_drawing(crgpu_adapter adapter, CRGPU_FEATURES supported) {
 	crgpu_device_desc desc;
@@ -6350,6 +6358,7 @@ static void test_drawing(crgpu_adapter adapter, CRGPU_FEATURES supported) {
 		test_viewport_scissor(device, queue, allocator, cmd);
 		test_depth_stencil(adapter, device, queue, allocator, cmd);
 		test_dynamic_offsets(adapter, device, queue, allocator, cmd);
+		test_buffer_ranges(adapter, device, queue, allocator, cmd);
 		test_multisample(adapter, device, queue, allocator, cmd);
 	}
 	crgpu_command_list_destroy(cmd);
@@ -6844,6 +6853,329 @@ static void test_dynamic_offsets(crgpu_adapter adapter, crgpu_device device, crg
 	crgpu_shader_module_destroy(module);
 }
 
+// ---- A uniform or storage write's range (card S96) ---------------------------
+
+// The most bytes the cases taken at a limit allocate (the limit itself
+// where it is smaller), and the largest buffer made to pass a limit by one
+// alignment step: past it the case is skipped and said so.
+#define RANGE_AT_LIMIT_MOST ((uint64_t)1 << 20)
+#define RANGE_OVER_MOST ((uint64_t)256 << 20)
+// objects_range_comp's uniform buffer at binding 1: 4096 uint4.
+#define RANGE_BIG_BYTES 65536u
+#define RANGE_SLOT_BYTES 48u
+
+typedef struct range_run {
+	crgpu_compute_pipeline pipeline;
+	crgpu_descriptor_set set;
+	crgpu_buffer output, readback;
+	crgpu_buffer storage; // the buffer bound at 2, moved to UNORDERED_ACCESS
+	uint32_t push[3];     // slot 0, the element read at 1, the byte read at 2
+	crgpu_buffer copy_src, copy_dst;
+	uint64_t copy_size;
+} range_run;
+
+// Each 16-byte element i of a buffer of [tag] holds (tag, i, 0xC0DE, 0).
+static uint8_t *range_tagged(uint64_t size, uint32_t tag) {
+	uint8_t *bytes = (uint8_t *)malloc((size_t)size);
+	if (!bytes)
+		return NULL;
+	memset(bytes, 0, (size_t)size);
+	for (uint64_t i = 0; i + 16 <= size; i += 16) {
+		const uint32_t v[4] = {tag, (uint32_t)(i / 16), 0xC0DEu, 0};
+		memcpy(bytes + i, v, sizeof(v));
+	}
+	return bytes;
+}
+
+static crgpu_buffer range_uniform(crgpu_device device, uint64_t size, uint32_t tag) {
+	uint8_t *bytes      = tag ? range_tagged(size, tag) : NULL;
+	crgpu_buffer buffer = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_UNIFORM, size, bytes);
+	free(bytes);
+	return buffer;
+}
+
+static void record_range_copy(crgpu_command_list cmd, void *context) {
+	range_run *r = (range_run *)context;
+	dyn_buffer_barrier(cmd, r->copy_dst, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+	crgpu_command_list_copy_buffer(cmd, r->copy_src, r->copy_dst, 0, 0, r->copy_size);
+}
+
+// A storage buffer of the device's memory, tagged by a copy when [tag] isn't 0.
+static crgpu_buffer range_storage(range_run *r, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
+                                  crgpu_command_list cmd, uint64_t size, uint32_t tag) {
+	crgpu_buffer buffer = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE | CRGPU_BUFFER_USAGE_TRANSFER_DST, size, NULL);
+	if (!buffer || !tag)
+		return buffer;
+	uint8_t *bytes   = range_tagged(size, tag);
+	crgpu_buffer src = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, size, bytes);
+	free(bytes);
+	if (src) {
+		r->copy_src  = src;
+		r->copy_dst  = buffer;
+		r->copy_size = size;
+		run_once(queue, allocator, cmd, record_range_copy, r);
+		crgpu_buffer_destroy(src);
+	}
+	return buffer;
+}
+
+static void record_range(crgpu_command_list cmd, void *context) {
+	range_run *r = (range_run *)context;
+	dyn_buffer_barrier(cmd, r->output, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+	dyn_buffer_barrier(cmd, r->storage, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+	crgpu_command_list_bind_compute_pipeline(cmd, r->pipeline);
+	crgpu_command_list_bind_compute_descriptor_sets(cmd, r->pipeline, 0, &r->set, 1);
+	crgpu_command_list_push_compute_constants(cmd, r->pipeline, 0, sizeof(r->push), r->push);
+	CHECK(crgpu_command_list_dispatch(cmd, 1, 1, 1) == CR_SUCCESS);
+	dyn_buffer_barrier(cmd, r->output, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+	crgpu_command_list_copy_buffer(cmd, r->output, r->readback, 0, 0, RANGE_SLOT_BYTES);
+}
+
+// One dispatch reading [big_index] at 1 and [storage_byte] at 2 (bound to
+// [storage]), each binding's (tag, element) compared with the three wanted.
+static void range_expect(range_run *r, crgpu_command_queue queue, crgpu_command_allocator allocator, crgpu_command_list cmd,
+                         crgpu_buffer storage, uint32_t big_index, uint32_t storage_byte, const uint32_t want[3][2], const char *what) {
+	r->storage = storage;
+	r->push[0] = 0;
+	r->push[1] = big_index;
+	r->push[2] = storage_byte;
+	run_once(queue, allocator, cmd, record_range, r);
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(r->readback, 0, RANGE_SLOT_BYTES, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return;
+	CHECK(crgpu_buffer_invalidate(r->readback, 0, RANGE_SLOT_BYTES) == CR_SUCCESS);
+	const uint32_t *out = (const uint32_t *)mapped;
+	static const char *const names[3] = {"uniform at 1", "storage at 2", "uniform at 3"};
+	for (uint32_t k = 0; k < 3; ++k) {
+		const bool right = out[k * 4] == want[k][0] && out[k * 4 + 1] == want[k][1] && out[k * 4 + 2] == 0xC0DEu;
+		if (!right)
+			fprintf(stderr, "  buffer ranges, %s: the %s read (%u, %u), expected (%u, %u)\n", what, names[k], out[k * 4], out[k * 4 + 1],
+			        want[k][0], want[k][1]);
+		CHECK(right);
+	}
+	crgpu_buffer_unmap(r->readback);
+}
+
+// Each write refused leaves its binding as it was, which a dispatch then
+// reads; each taken is read at its window's last 16 bytes where the shader
+// reaches them. The tags: 1 the uniform buffer at the limit, 2 the 64 KiB
+// one, 3 the storage buffer at the limit, 4 the 64 KiB one, 5 the small
+// uniform, 6 the uniform the rounding takes, 7 the one it refuses.
+static void test_buffer_ranges(crgpu_adapter adapter, crgpu_device device, crgpu_command_queue queue, crgpu_command_allocator allocator,
+                               crgpu_command_list cmd) {
+	CRGPU_ADAPTER_PROPERTIES properties;
+	memset(&properties, 0, sizeof(properties));
+	properties.base.type = CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES;
+	CHECK(crgpu_adapter_get_properties(adapter, &properties) == CR_SUCCESS);
+	const uint64_t max_u = properties.max_uniform_buffer_range;
+	const uint64_t max_s = properties.max_storage_buffer_range;
+	const uint64_t a     = properties.uniform_buffer_offset_alignment;
+	const uint64_t sa    = properties.storage_buffer_offset_alignment;
+	printf("crgpu_objects_test: buffer ranges: uniform at most %llu, storage at most %llu, alignments %llu and %llu\n", (unsigned long long)max_u,
+	       (unsigned long long)max_s, (unsigned long long)a, (unsigned long long)sa);
+	if (max_u < RANGE_BIG_BYTES || max_s < RANGE_BIG_BYTES || a == 0 || sa == 0 || a > 256) {
+		printf("crgpu_objects_test: buffer ranges skipped: a range below 64 KiB is less than objects_range_comp reads\n");
+		CHECK(max_u >= 16384 && max_s > 0);
+		return;
+	}
+	const uint64_t wu = max_u < RANGE_AT_LIMIT_MOST ? max_u : RANGE_AT_LIMIT_MOST;
+	const uint64_t ws = max_s < RANGE_AT_LIMIT_MOST ? max_s : RANGE_AT_LIMIT_MOST;
+	const uint64_t m  = a < 32 ? 32 : a;
+
+	range_run r;
+	memset(&r, 0, sizeof(r));
+	crgpu_shader_module module          = make_module(device, &crgpu_test_objects_range_comp, "range");
+	const uint32_t bindings[4]          = {0, 1, 2, 3};
+	const CRGPU_DESCRIPTOR_TYPE types[4] = {CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	                                        CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+	crgpu_descriptor_set_layout layout  = dyn_layout(device, bindings, types, NULL, 4, CRGPU_SHADER_STAGE_COMPUTE, CR_SUCCESS);
+	if (module && layout) {
+		crgpu_compute_pipeline_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type                           = CR_STRUCT_TYPE_GPU_COMPUTE_PIPELINE_DESC;
+		desc.compute_module                      = module;
+		desc.descriptor_set_layouts[0]           = layout;
+		desc.descriptor_set_layout_count         = 1;
+		desc.push_constant_ranges[0].stage_flags = CRGPU_SHADER_STAGE_COMPUTE;
+		desc.push_constant_ranges[0].size        = sizeof(r.push);
+		desc.push_constant_range_count           = 1;
+		desc.debug_name                          = "range";
+		CHECK(crgpu_compute_pipeline_create(device, &desc, &r.pipeline) == CR_SUCCESS);
+	}
+	crgpu_descriptor_pool_desc pool_desc;
+	memset(&pool_desc, 0, sizeof(pool_desc));
+	pool_desc.base.type                     = CR_STRUCT_TYPE_GPU_DESCRIPTOR_POOL_DESC;
+	pool_desc.max_sets                      = 1;
+	pool_desc.pool_sizes[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	pool_desc.pool_sizes[0].count           = 2;
+	pool_desc.pool_sizes[1].descriptor_type = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	pool_desc.pool_sizes[1].count           = 2;
+	pool_desc.pool_size_count               = 2;
+	crgpu_descriptor_pool pool            = NULL;
+	CHECK(crgpu_descriptor_pool_create(device, &pool_desc, &pool) == CR_SUCCESS);
+	if (pool && layout) {
+		crgpu_descriptor_set_desc set_desc;
+		memset(&set_desc, 0, sizeof(set_desc));
+		set_desc.base.type      = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_DESC;
+		set_desc.pool           = pool;
+		set_desc.set_layouts[0] = layout;
+		set_desc.set_count      = 1;
+		CHECK(crgpu_descriptor_set_create(device, &set_desc, &r.set) == CR_SUCCESS);
+	}
+	r.output   = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE | CRGPU_BUFFER_USAGE_TRANSFER_SRC, RANGE_SLOT_BYTES, NULL);
+	r.readback = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, RANGE_SLOT_BYTES, NULL);
+	crgpu_buffer big_u   = range_uniform(device, wu, 1);
+	crgpu_buffer prev_u  = range_uniform(device, RANGE_BIG_BYTES, 2);
+	crgpu_buffer small_u = range_uniform(device, m, 5);
+	crgpu_buffer take_u  = range_uniform(device, 3 * m, 6);
+	crgpu_buffer ref_u   = range_uniform(device, m + 16 + a / 2, 7);
+	crgpu_buffer big_s   = range_storage(&r, device, queue, allocator, cmd, ws, 3);
+	crgpu_buffer prev_s  = range_storage(&r, device, queue, allocator, cmd, RANGE_BIG_BYTES, 4);
+	const bool ready     = r.pipeline && r.set && r.output && r.readback && big_u && prev_u && small_u && take_u && ref_u && big_s && prev_s;
+	CHECK(ready);
+	if (ready) {
+		const crgpu_descriptor_set set = r.set;
+		const CRGPU_DESCRIPTOR_TYPE U  = CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+		const CRGPU_DESCRIPTOR_TYPE S  = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		const uint32_t last64          = RANGE_BIG_BYTES / 16 - 1;
+		dyn_write(device, set, 0, S, r.output, 0, RANGE_SLOT_BYTES, 1);
+		dyn_write(device, set, 1, U, prev_u, 0, RANGE_BIG_BYTES, 1);
+		dyn_write(device, set, 2, S, prev_s, 0, RANGE_BIG_BYTES, 1);
+		dyn_write(device, set, 3, U, small_u, 0, 16, 1);
+		// Test 5 at D3D12's limit: 64 KiB read at its last 16 bytes.
+		const uint32_t first[3][2] = {{2, last64}, {4, last64}, {5, 0}};
+		range_expect(&r, queue, allocator, cmd, prev_s, last64, RANGE_BIG_BYTES - 16, first, "the first writes");
+
+		// Test 2: offset plus range within the buffer, rounded up to the
+		// alignment past it. Reachable where the alignment is 2 or more.
+		if (a >= 2)
+			dyn_write(device, set, 3, U, ref_u, m, 16 + a / 2, 1);
+		else
+			printf("crgpu_objects_test: buffer ranges: a uniform alignment of 1 rounds nothing; the rounding refusal skipped\n");
+		// Test 3: past the end, uniform and storage, a range of 0 too.
+		dyn_write(device, set, 3, U, take_u, m, 2 * m + 16, 1);
+		dyn_write(device, set, 3, U, take_u, 4 * m, 0, 1);
+		dyn_write(device, set, 1, U, prev_u, 0, RANGE_BIG_BYTES + a, 1);
+		dyn_write(device, set, 2, S, prev_s, 0, RANGE_BIG_BYTES + sa, 1);
+		dyn_write(device, set, 2, S, prev_s, RANGE_BIG_BYTES + sa, 0, 1);
+		// Test 4: one past each limit, and a range of 0 over a buffer past
+		// it, where a buffer that large is made.
+		crgpu_buffer over_u = NULL, over_s = NULL;
+		if (max_u + a <= RANGE_OVER_MOST) {
+			over_u = range_uniform(device, max_u + a, 0);
+			CHECK(over_u != NULL);
+			if (over_u) {
+				dyn_write(device, set, 1, U, over_u, 0, max_u + 1, 1);
+				dyn_write(device, set, 1, U, over_u, 0, 0, 1);
+			}
+		} else {
+			printf("crgpu_objects_test: buffer ranges: a uniform buffer past the limit (%llu bytes) is past what the test makes; "
+			       "the refusal over the limit not run here\n",
+			       (unsigned long long)max_u);
+		}
+		if (max_s + sa <= RANGE_OVER_MOST) {
+			over_s = range_storage(&r, device, queue, allocator, cmd, max_s + sa, 0);
+			CHECK(over_s != NULL);
+			if (over_s) {
+				dyn_write(device, set, 2, S, over_s, 0, max_s + 1, 1);
+				dyn_write(device, set, 2, S, over_s, 0, 0, 1);
+			}
+		} else {
+			printf("crgpu_objects_test: buffer ranges: a storage buffer past the limit (%llu bytes) is past what the test makes; "
+			       "the refusal over the limit not run here\n",
+			       (unsigned long long)max_s);
+		}
+		range_expect(&r, queue, allocator, cmd, prev_s, last64, RANGE_BIG_BYTES - 16, first, "the refused writes");
+		crgpu_buffer_destroy(over_u);
+		crgpu_buffer_destroy(over_s);
+
+		// Test 5: a write at each limit (at most 1 MiB) taken, the storage
+		// read at its last 16 bytes; and test 2's rounding taken where the
+		// buffer holds the rounded end.
+		const uint32_t small_at = (uint32_t)(m / 16);
+		dyn_write(device, set, 1, U, big_u, 0, wu, 1);
+		dyn_write(device, set, 2, S, big_s, 0, ws, 1);
+		dyn_write(device, set, 3, U, take_u, m, a >= 2 ? 16 + a / 2 : 16, 1);
+		const uint32_t taken[3][2] = {{1, last64}, {3, (uint32_t)(ws / 16 - 1)}, {6, small_at}};
+		range_expect(&r, queue, allocator, cmd, big_s, last64, (uint32_t)(ws - 16), taken, "the writes at the limits");
+
+		// A range of 0 at each limit (the rest of the buffer), and the
+		// uniform buffer's last 16 bytes through a 64 KiB window at its end.
+		dyn_write(device, set, 1, U, prev_u, 0, RANGE_BIG_BYTES, 1);
+		dyn_write(device, set, 2, S, prev_s, 0, RANGE_BIG_BYTES, 1);
+		dyn_write(device, set, 1, U, big_u, 0, 0, 1);
+		dyn_write(device, set, 2, S, big_s, 0, 0, 1);
+		dyn_write(device, set, 3, U, take_u, 0, 0, 1);
+		const uint32_t whole[3][2] = {{1, last64}, {3, (uint32_t)(ws / 16 - 1)}, {6, 0}};
+		range_expect(&r, queue, allocator, cmd, big_s, last64, (uint32_t)(ws - 16), whole, "the ranges of 0 at the limits");
+		const uint64_t end_window = wu - RANGE_BIG_BYTES;
+		if (end_window % a == 0) {
+			dyn_write(device, set, 1, U, big_u, end_window, RANGE_BIG_BYTES, 1);
+			const uint32_t end[3][2] = {{1, (uint32_t)(wu / 16 - 1)}, {3, (uint32_t)(ws / 16 - 1)}, {6, 0}};
+			range_expect(&r, queue, allocator, cmd, big_s, last64, (uint32_t)(ws - 16), end, "the uniform buffer's end");
+		} else {
+			printf("crgpu_objects_test: buffer ranges: the last 64 KiB of %llu bytes start off the alignment; not read\n", (unsigned long long)wu);
+		}
+	}
+	crgpu_buffer_destroy(prev_s);
+	crgpu_buffer_destroy(big_s);
+	crgpu_buffer_destroy(ref_u);
+	crgpu_buffer_destroy(take_u);
+	crgpu_buffer_destroy(small_u);
+	crgpu_buffer_destroy(prev_u);
+	crgpu_buffer_destroy(big_u);
+	crgpu_buffer_destroy(r.readback);
+	crgpu_buffer_destroy(r.output);
+	crgpu_descriptor_pool_destroy(pool);
+	crgpu_compute_pipeline_destroy(r.pipeline);
+	crgpu_descriptor_set_layout_destroy(layout);
+	crgpu_shader_module_destroy(module);
+}
+
+// Test 6 (card S96): every input array Carrottus GPU only reads is taken
+// `const`, so `static const` arrays pass with no cast. Passing a `const`
+// array where the parameter isn't is made an error here on each compiler
+// (the C tests aren't built with -Werror), so this fails by the compile
+// until the header's parameters are `const`. Each call is refused at its
+// NULL first argument.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wincompatible-pointer-types-discards-qualifiers"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wdiscarded-qualifiers"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(error : 4090)
+#endif
+static void test_const_arrays(void) {
+	static const crgpu_command_list lists[1] = {NULL};
+	static const crgpu_fence fences[1]       = {NULL};
+	static const uint64_t values[1]          = {1};
+	static const crgpu_vertex_buffer_binding views[1];
+	CHECK(crgpu_command_queue_submit_lists(NULL, lists, 1) == CR_RESULT_GPU_INVALID_COMMAND_QUEUE);
+	CHECK(crgpu_command_queue_submit_lists_synced(NULL, lists, 1, NULL) == CR_RESULT_GPU_INVALID_COMMAND_QUEUE);
+	CHECK(crgpu_fence_wait(NULL, fences, values, 1, true, 0) == CR_RESULT_GPU_INVALID_DEVICE);
+	crgpu_submit_desc submit;
+	memset(&submit, 0, sizeof(submit));
+	submit.base.type         = CR_STRUCT_TYPE_GPU_SUBMIT_DESC;
+	submit.cmd_lists         = lists;
+	submit.cmd_list_count    = 1;
+	submit.wait_fences       = fences;
+	submit.wait_fence_values = values;
+	submit.wait_fence_count  = 1;
+	CHECK(crgpu_command_queue_submit(NULL, &submit) == CR_RESULT_GPU_INVALID_COMMAND_QUEUE);
+	crgpu_command_list_set_vertex_buffers(NULL, 0, 1, views);
+}
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 // ---- Dual-source blending (card S50) ---------------------------------------
 
 // An 8 x 8 R16G16B16A16_FLOAT target, a cell a pixel (the draw vertex
@@ -7243,6 +7575,1863 @@ static void test_dual_source(crgpu_adapter adapter, CRGPU_FEATURES supported) {
 			test_dual_source_draws(device);
 		crgpu_device_destroy(device);
 	}
+}
+
+// ---- A pipeline with no fragment stage, and the colour write mask (card S89)
+
+// A 16 x 16 pass. The depth-only draws write D32_FLOAT (cleared to 1.0),
+// read back; the stencil-only draw writes a depth and stencil format's
+// stencil, read back through a second pass that draws a colour where it
+// holds the reference; the masks draw into R8G8B8A8_UNORM targets cleared
+// to do_clear, (51, 102, 153, 204).
+#define DO_SIZE 16u
+
+enum {
+	DO_QUAD_LEFT, // x -1 to 0, z 0.25
+	DO_QUAD_FULL, // the whole pass, z 0.5
+	DO_QUAD_TL,   // the four quadrants, z 0.5 (clip +Y is the top rows)
+	DO_QUAD_TR,
+	DO_QUAD_BL,
+	DO_QUAD_BR,
+	DO_QUADS
+};
+
+enum {
+	DO_DEPTH,           // test 1: a depth-only draw
+	DO_DEPTH_READ_ONLY, // test 4: test 1, then a depth-only draw in a read-only pass
+	DO_MESH,            // test 3: a mesh pipeline with no fragment stage
+	DO_STENCIL,         // test 2: a stencil-only draw, then a colour pass testing it
+	DO_MASKS,           // test 5: four masks, a quadrant each
+	DO_MASK_BLEND,      // test 5: an additive blend through mask R|B
+	DO_TWO_TARGETS      // test 6: two attachments, two masks
+};
+
+typedef struct do_run {
+	crgpu_device device;
+	CRGPU_FEATURES features;
+	crgpu_command_queue queue;
+	crgpu_command_allocator allocator;
+	crgpu_command_list cmd;
+	crgpu_shader_module vertex, fragment, two_targets, mesh;
+	crgpu_buffer vertex_buffer;
+	crgpu_vertex_buffer_binding vertices;
+	CRGPU_FORMAT stencil_format; // UNKNOWN where the adapter renders to no depth and stencil format
+	crgpu_image depth, stencil, targets[2];
+	crgpu_image_view depth_view, stencil_view, target_views[2];
+	crgpu_buffer depth_readback, target_readbacks[2];
+	uint64_t depth_pitch, depth_total, target_pitch, target_total;
+	crgpu_graphics_pipeline pipelines[4]; // the case's
+	uint32_t which;
+} do_run;
+
+static const float do_clear[4] = {0.2f, 0.4f, 0.6f, 0.8f}; // (51, 102, 153, 204)
+
+static crgpu_image do_image(crgpu_device device, CRGPU_IMAGE_USAGE usage, CRGPU_FORMAT format, const char *name) {
+	crgpu_image_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	desc.usage              = usage;
+	desc.type               = CRGPU_IMAGE_TYPE_2D;
+	desc.format             = format;
+	desc.clear_value.format = format;
+	if (usage & CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT)
+		desc.clear_value.depth_stencil.depth = 1.0f;
+	else
+		memcpy(desc.clear_value.color, do_clear, sizeof(do_clear));
+	desc.width        = DO_SIZE;
+	desc.height       = DO_SIZE;
+	desc.depth        = 1;
+	desc.array_layers = 1;
+	desc.mip_levels   = 1;
+	desc.debug_name   = name;
+	crgpu_image image = NULL;
+	CHECK(crgpu_image_create(device, &desc, &image) == CR_SUCCESS);
+	return image;
+}
+
+// A pipeline over the clip shaders: [fragment] may be NULL, [mesh] replaces
+// the vertex stage where set; [color_count] R8G8B8A8_UNORM attachments, the
+// depth test as asked, and [next] chained.
+static crgpu_graphics_pipeline_desc do_desc(const do_run *r, crgpu_shader_module mesh, crgpu_shader_module fragment, uint32_t color_count,
+                                            CRGPU_FORMAT depth_format, bool depth_test, bool depth_write, CRGPU_COMPARE_OP compare,
+                                            const void *next, const char *name) {
+	crgpu_graphics_pipeline_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type  = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC;
+	desc.base.next  = next;
+	desc.debug_name = name;
+	if (mesh) {
+		desc.mesh_module = mesh;
+	} else {
+		desc.vertex_module                 = r->vertex;
+		desc.vertex_attributes[0].location = 0;
+		desc.vertex_attributes[0].binding  = 0;
+		desc.vertex_attributes[0].format   = CRGPU_FORMAT_R32G32B32A32_FLOAT;
+		desc.vertex_attribute_count        = 1;
+		desc.vertex_bindings[0].binding    = 0;
+		desc.vertex_bindings[0].stride     = 4 * sizeof(float);
+		desc.vertex_binding_count          = 1;
+	}
+	desc.fragment_module    = fragment;
+	desc.primitive_topology = CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	desc.cull_mode          = CRGPU_CULL_MODE_NONE;
+	desc.front_face_ccw     = true;
+	desc.depth_test_enable  = depth_test;
+	desc.depth_write_enable = depth_write;
+	desc.depth_compare_op   = compare;
+	for (uint32_t i = 0; i < color_count && i < CRGPU_MAX_COLOR_ATTACHMENTS; ++i)
+		desc.color_attachment_formats[i] = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	desc.color_attachment_count = color_count;
+	desc.depth_format           = depth_format;
+	if (fragment) {
+		desc.push_constant_ranges[0].stage_flags = CRGPU_SHADER_STAGE_FRAGMENT;
+		desc.push_constant_ranges[0].size        = 4 * sizeof(float);
+		desc.push_constant_range_count           = 1;
+	}
+	return desc;
+}
+
+static crgpu_graphics_pipeline_color_write_desc do_masks(CRGPU_COLOR_WRITE_MASK first, CRGPU_COLOR_WRITE_MASK second) {
+	crgpu_graphics_pipeline_color_write_desc masks;
+	memset(&masks, 0, sizeof(masks));
+	masks.base.type      = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_COLOR_WRITE_DESC;
+	masks.write_masks[0] = first;
+	masks.write_masks[1] = second;
+	return masks;
+}
+
+static crgpu_graphics_pipeline do_pipeline(crgpu_device device, const crgpu_graphics_pipeline_desc *desc) {
+	crgpu_graphics_pipeline pipeline = NULL;
+	const CR_RESULT sr               = crgpu_graphics_pipeline_create(device, desc, &pipeline);
+	if (sr != CR_SUCCESS)
+		fprintf(stderr, "  pipeline %s: %s\n", desc->debug_name, cr_result_str(sr));
+	CHECK(sr == CR_SUCCESS);
+	return pipeline;
+}
+
+// The pass: [color_count] targets, cleared or loaded, and the depth view
+// [depth] where given, cleared or loaded, read-only in [read_only] where
+// that isn't 0.
+static void do_begin(do_run *r, crgpu_command_list cmd, uint32_t color_count, bool clear_color, crgpu_image_view depth, bool clear_depth,
+                     CRGPU_IMAGE_LAYOUT read_only) {
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	crgpu_rendering_depth_read_only_desc ro;
+	memset(&ro, 0, sizeof(ro));
+	ro.base.type               = CR_STRUCT_TYPE_GPU_RENDERING_DEPTH_READ_ONLY_DESC;
+	ro.depth_attachment_layout = read_only;
+	pass.base.type             = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.base.next             = read_only ? &ro.base : NULL;
+	for (uint32_t i = 0; i < color_count; ++i) {
+		pass.color_attachments[i].image_view = r->target_views[i];
+		pass.color_attachments[i].load_op    = clear_color ? CRGPU_LOAD_OP_CLEAR : CRGPU_LOAD_OP_LOAD;
+		pass.color_attachments[i].store_op   = CRGPU_STORE_OP_STORE;
+		memcpy(pass.color_attachments[i].clear_color, do_clear, sizeof(do_clear));
+	}
+	pass.color_attachment_count = color_count;
+	if (depth) {
+		const CRGPU_LOAD_OP load               = clear_depth ? CRGPU_LOAD_OP_CLEAR : CRGPU_LOAD_OP_LOAD;
+		const bool stencil                     = depth == r->stencil_view;
+		pass.depth_attachment.image_view       = depth;
+		pass.depth_attachment.depth_load_op    = load;
+		pass.depth_attachment.depth_store_op   = CRGPU_STORE_OP_STORE;
+		pass.depth_attachment.stencil_load_op  = stencil ? load : CRGPU_LOAD_OP_DONT_CARE;
+		pass.depth_attachment.stencil_store_op = stencil ? CRGPU_STORE_OP_STORE : CRGPU_STORE_OP_DONT_CARE;
+		pass.depth_attachment.clear_depth      = 1.0f;
+		pass.depth_attachment.clear_stencil    = 0;
+	}
+	pass.width  = DO_SIZE;
+	pass.height = DO_SIZE;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	CRGPU_VIEWPORT viewport = {0.0f, 0.0f, (float)DO_SIZE, (float)DO_SIZE, 0.0f, 1.0f};
+	crgpu_command_list_set_viewports(cmd, 0, 1, &viewport);
+	CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)DO_SIZE, (float)DO_SIZE};
+	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &r->vertices);
+}
+
+static void do_color(crgpu_command_list cmd, crgpu_graphics_pipeline pipeline, float red, float green, float blue, float alpha) {
+	const float color[4] = {red, green, blue, alpha};
+	crgpu_command_list_push_graphics_constants(cmd, pipeline, 0, sizeof(color), color);
+}
+
+static void do_draw(crgpu_command_list cmd, uint32_t quad) { CHECK(crgpu_command_list_draw(cmd, 6, quad * 6) == CR_SUCCESS); }
+
+static void do_copy_out(crgpu_command_list cmd, crgpu_image image, crgpu_buffer readback, uint64_t pitch) {
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = DO_SIZE;
+	copy.height            = DO_SIZE;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_image_to_buffer(cmd, image, readback, &copy) == CR_SUCCESS);
+}
+
+static void do_targets_out(do_run *r, crgpu_command_list cmd, uint32_t count) {
+	for (uint32_t i = 0; i < count; ++i) {
+		crgpu_command_list_image_barrier_view(cmd, r->target_views[i], CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		do_copy_out(cmd, r->targets[i], r->target_readbacks[i], r->target_pitch);
+	}
+}
+
+static void record_depth_only(crgpu_command_list cmd, void *context) {
+	do_run *r = (do_run *)context;
+	switch (r->which) {
+	case DO_DEPTH:
+	case DO_DEPTH_READ_ONLY:
+	case DO_MESH:
+		crgpu_command_list_image_barrier(cmd, r->depth, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+		do_begin(r, cmd, 0, false, r->depth_view, true, 0);
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->pipelines[0]);
+		if (r->which == DO_MESH)
+			CHECK(crgpu_command_list_dispatch_mesh(cmd, 1, 1, 1) == CR_SUCCESS);
+		else
+			do_draw(cmd, DO_QUAD_LEFT);
+		crgpu_command_list_end_rendering(cmd);
+		if (r->which == DO_DEPTH_READ_ONLY) {
+			// A shadow test's pass: the depth read-only, tested LESS, nothing
+			// written and no fragment stage. z 0.5 passes on the right (1.0)
+			// and writes nothing there either.
+			crgpu_command_list_image_barrier(cmd, r->depth, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+			                                 CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY);
+			do_begin(r, cmd, 0, false, r->depth_view, false, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY);
+			crgpu_command_list_bind_graphics_pipeline(cmd, r->pipelines[1]);
+			do_draw(cmd, DO_QUAD_FULL);
+			crgpu_command_list_end_rendering(cmd);
+			crgpu_command_list_image_barrier(cmd, r->depth, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		} else {
+			crgpu_command_list_image_barrier(cmd, r->depth, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		}
+		do_copy_out(cmd, r->depth, r->depth_readback, r->depth_pitch);
+		return;
+	case DO_STENCIL: {
+		// Stencil 7 written on the left with no fragment stage and no
+		// colour; then red drawn over the whole target where it is 7.
+		crgpu_command_list_image_barrier(cmd, r->stencil, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+		crgpu_command_list_image_barrier_view(cmd, r->target_views[0], CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		do_begin(r, cmd, 0, false, r->stencil_view, true, 0);
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->pipelines[0]);
+		crgpu_command_list_set_stencil_reference(cmd, 7);
+		do_draw(cmd, DO_QUAD_LEFT);
+		crgpu_command_list_end_rendering(cmd);
+		// The second pass loads what the first stored.
+		crgpu_image_barrier barrier;
+		memset(&barrier, 0, sizeof(barrier));
+		barrier.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_BARRIER;
+		barrier.image        = r->stencil;
+		barrier.state_before = CRGPU_RESOURCE_STATE_DEPTH_WRITE;
+		barrier.state_after  = CRGPU_RESOURCE_STATE_DEPTH_WRITE;
+		crgpu_command_list_pipeline_barrier(cmd, NULL, 0, &barrier, 1);
+		do_begin(r, cmd, 1, true, r->stencil_view, false, 0);
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->pipelines[1]);
+		crgpu_command_list_set_stencil_reference(cmd, 7);
+		do_color(cmd, r->pipelines[1], 1.0f, 0.0f, 0.0f, 1.0f);
+		do_draw(cmd, DO_QUAD_FULL);
+		crgpu_command_list_end_rendering(cmd);
+		do_targets_out(r, cmd, 1);
+		return;
+	}
+	case DO_MASKS:
+	case DO_MASK_BLEND:
+	case DO_TWO_TARGETS: {
+		const uint32_t count = r->which == DO_TWO_TARGETS ? 2 : 1;
+		for (uint32_t i = 0; i < count; ++i)
+			crgpu_command_list_image_barrier_view(cmd, r->target_views[i], CRGPU_IMAGE_LAYOUT_UNDEFINED,
+			                                      CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		do_begin(r, cmd, count, true, NULL, false, 0);
+		if (r->which == DO_MASKS) {
+			// Opaque white through masks R, G|A, 0 and ALL, a quadrant each.
+			for (uint32_t q = 0; q < 4; ++q) {
+				crgpu_command_list_bind_graphics_pipeline(cmd, r->pipelines[q]);
+				do_color(cmd, r->pipelines[q], 1.0f, 1.0f, 1.0f, 1.0f);
+				do_draw(cmd, DO_QUAD_TL + q);
+			}
+		} else {
+			// 0.2 added (ONE, ONE) through R|B; or white to two targets.
+			const float v = r->which == DO_MASK_BLEND ? 0.2f : 1.0f;
+			crgpu_command_list_bind_graphics_pipeline(cmd, r->pipelines[0]);
+			do_color(cmd, r->pipelines[0], v, v, v, v);
+			do_draw(cmd, DO_QUAD_FULL);
+		}
+		crgpu_command_list_end_rendering(cmd);
+		do_targets_out(r, cmd, count);
+		return;
+	}
+	default:
+		return;
+	}
+}
+
+// Every texel of the depth read back: [left] for x below the middle,
+// [right] from it.
+static bool do_depth_is(do_run *r, float left, float right, const char *what) {
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(r->depth_readback, 0, r->depth_total, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return false;
+	CHECK(crgpu_buffer_invalidate(r->depth_readback, 0, r->depth_total) == CR_SUCCESS);
+	uint32_t wrong = 0;
+	for (uint32_t y = 0; y < DO_SIZE; ++y)
+		for (uint32_t x = 0; x < DO_SIZE; ++x) {
+			float value;
+			memcpy(&value, (const uint8_t *)mapped + (size_t)y * r->depth_pitch + (size_t)x * 4, sizeof(value));
+			const float want = x < DO_SIZE / 2 ? left : right;
+			if (value < want - 1e-6f || value > want + 1e-6f) {
+				if (wrong == 0)
+					fprintf(stderr, "  %s: depth at (%u, %u) is %f, expected %f\n", what, x, y, (double)value, (double)want);
+				++wrong;
+			}
+		}
+	crgpu_buffer_unmap(r->depth_readback);
+	return wrong == 0;
+}
+
+// The four quadrants' middles of target [t]: top left, top right, bottom
+// left, bottom right.
+static bool do_quadrants_are(do_run *r, uint32_t t, const int want[4][4], const char *what) {
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(r->target_readbacks[t], 0, r->target_total, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return false;
+	CHECK(crgpu_buffer_invalidate(r->target_readbacks[t], 0, r->target_total) == CR_SUCCESS);
+	const uint32_t xs[4] = {DO_SIZE / 4, DO_SIZE * 3 / 4, DO_SIZE / 4, DO_SIZE * 3 / 4};
+	const uint32_t ys[4] = {DO_SIZE / 4, DO_SIZE / 4, DO_SIZE * 3 / 4, DO_SIZE * 3 / 4};
+	bool all             = true;
+	for (int q = 0; q < 4; ++q)
+		if (!pixel_is((const uint8_t *)mapped, (uint32_t)r->target_pitch, xs[q], ys[q], want[q][0], want[q][1], want[q][2], want[q][3])) {
+			fprintf(stderr, "  %s: target %u, quadrant %d\n", what, t, q);
+			all = false;
+		}
+	crgpu_buffer_unmap(r->target_readbacks[t]);
+	return all;
+}
+
+static void do_destroy_pipelines(do_run *r) {
+	for (uint32_t i = 0; i < 4; ++i) {
+		crgpu_graphics_pipeline_destroy(r->pipelines[i]);
+		r->pipelines[i] = NULL;
+	}
+}
+
+static bool do_pipelines_made(const do_run *r, uint32_t count) {
+	for (uint32_t i = 0; i < count; ++i)
+		if (!r->pipelines[i])
+			return false;
+	return true;
+}
+
+// Tests 1 to 4: depth and stencil written with no fragment stage.
+static uint32_t do_depth_draws(do_run *r) {
+	uint32_t wrong = 0;
+	crgpu_graphics_pipeline_desc d;
+
+	// 1: depth written ALWAYS, no fragment stage, no colour attachment.
+	d               = do_desc(r, NULL, NULL, 0, CRGPU_FORMAT_D32_FLOAT, true, true, CRGPU_COMPARE_OP_ALWAYS, NULL, "depth only");
+	r->pipelines[0] = do_pipeline(r->device, &d);
+	// 4: the shadow test's, LESS and not written.
+	d               = do_desc(r, NULL, NULL, 0, CRGPU_FORMAT_D32_FLOAT, true, false, CRGPU_COMPARE_OP_LESS, NULL, "depth only test");
+	r->pipelines[1] = do_pipeline(r->device, &d);
+	if (do_pipelines_made(r, 2)) {
+		r->which = DO_DEPTH;
+		run_once(r->queue, r->allocator, r->cmd, record_depth_only, r);
+		wrong += !do_depth_is(r, 0.25f, 1.0f, "a depth-only draw");
+		r->which = DO_DEPTH_READ_ONLY;
+		run_once(r->queue, r->allocator, r->cmd, record_depth_only, r);
+		wrong += !do_depth_is(r, 0.25f, 1.0f, "a depth-only draw in a read-only pass");
+	} else {
+		++wrong;
+	}
+	do_destroy_pipelines(r);
+
+	// 3: a mesh stage and no fragment stage, z 0.5 everywhere.
+	if (r->mesh) {
+		d               = do_desc(r, r->mesh, NULL, 0, CRGPU_FORMAT_D32_FLOAT, true, true, CRGPU_COMPARE_OP_ALWAYS, NULL, "mesh depth only");
+		r->pipelines[0] = do_pipeline(r->device, &d);
+		if (r->pipelines[0]) {
+			r->which = DO_MESH;
+			run_once(r->queue, r->allocator, r->cmd, record_depth_only, r);
+			wrong += !do_depth_is(r, 0.5f, 0.5f, "a mesh pipeline with no fragment stage");
+		} else {
+			++wrong;
+		}
+		do_destroy_pipelines(r);
+	} else {
+		printf("crgpu_objects_test: depth only: the device has no mesh shading, the mesh case not run\n");
+	}
+
+	// 2: stencil REPLACEd with no fragment stage and the depth test off,
+	// then tested EQUAL by a colour pass.
+	if (r->stencil_format != CRGPU_FORMAT_UNKNOWN) {
+		crgpu_graphics_pipeline_stencil_desc replace;
+		memset(&replace, 0, sizeof(replace));
+		replace.base.type             = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_STENCIL_DESC;
+		replace.front.fail_op         = CRGPU_STENCIL_OP_KEEP;
+		replace.front.pass_op         = CRGPU_STENCIL_OP_REPLACE;
+		replace.front.depth_fail_op   = CRGPU_STENCIL_OP_KEEP;
+		replace.front.compare_op      = CRGPU_COMPARE_OP_ALWAYS;
+		replace.back                  = replace.front;
+		replace.read_mask             = 0xFF;
+		replace.write_mask            = 0xFF;
+		crgpu_graphics_pipeline_stencil_desc equal = replace;
+		equal.front.pass_op           = CRGPU_STENCIL_OP_KEEP;
+		equal.front.compare_op        = CRGPU_COMPARE_OP_EQUAL;
+		equal.back                    = equal.front;
+		equal.write_mask              = 0;
+		d = do_desc(r, NULL, NULL, 0, r->stencil_format, false, false, CRGPU_COMPARE_OP_ALWAYS, &replace, "stencil only");
+		r->pipelines[0] = do_pipeline(r->device, &d);
+		d = do_desc(r, NULL, r->fragment, 1, r->stencil_format, false, false, CRGPU_COMPARE_OP_ALWAYS, &equal, "stencil tested");
+		r->pipelines[1] = do_pipeline(r->device, &d);
+		if (do_pipelines_made(r, 2)) {
+			r->which                = DO_STENCIL;
+			run_once(r->queue, r->allocator, r->cmd, record_depth_only, r);
+			const int want[4][4] = {{255, 0, 0, 255}, {51, 102, 153, 204}, {255, 0, 0, 255}, {51, 102, 153, 204}};
+			wrong += !do_quadrants_are(r, 0, want, "stencil written with no fragment stage");
+		} else {
+			++wrong;
+		}
+		do_destroy_pipelines(r);
+	} else {
+		printf("crgpu_objects_test: depth only: the adapter renders to no depth and stencil format, the stencil case not run\n");
+	}
+	return wrong;
+}
+
+// Tests 5 and 6: the colour write mask.
+static uint32_t do_mask_draws(do_run *r) {
+	uint32_t wrong = 0;
+	crgpu_graphics_pipeline_desc d;
+	const CRGPU_COLOR_WRITE_MASK masks[4] = {CRGPU_COLOR_WRITE_R, CRGPU_COLOR_WRITE_G | CRGPU_COLOR_WRITE_A, 0, CRGPU_COLOR_WRITE_ALL};
+	crgpu_graphics_pipeline_color_write_desc chained[4];
+	for (uint32_t q = 0; q < 4; ++q) {
+		chained[q]      = do_masks(masks[q], 0);
+		d               = do_desc(r, NULL, r->fragment, 1, CRGPU_FORMAT_UNKNOWN, false, false, CRGPU_COMPARE_OP_ALWAYS, &chained[q], "write mask");
+		r->pipelines[q] = do_pipeline(r->device, &d);
+	}
+	if (do_pipelines_made(r, 4)) {
+		r->which             = DO_MASKS;
+		run_once(r->queue, r->allocator, r->cmd, record_depth_only, r);
+		const int want[4][4] = {{255, 102, 153, 204}, {51, 255, 153, 255}, {51, 102, 153, 204}, {255, 255, 255, 255}};
+		wrong += !do_quadrants_are(r, 0, want, "masks R, G|A, 0 and ALL");
+	} else {
+		++wrong;
+	}
+	do_destroy_pipelines(r);
+
+	crgpu_graphics_pipeline_color_write_desc rb = do_masks(CRGPU_COLOR_WRITE_R | CRGPU_COLOR_WRITE_B, 0);
+	d = do_desc(r, NULL, r->fragment, 1, CRGPU_FORMAT_UNKNOWN, false, false, CRGPU_COMPARE_OP_ALWAYS, &rb, "write mask blended");
+	d.blend_attachments[0].blend_enable           = true;
+	d.blend_attachments[0].src_color_blend_factor = CRGPU_BLEND_FACTOR_ONE;
+	d.blend_attachments[0].dst_color_blend_factor = CRGPU_BLEND_FACTOR_ONE;
+	d.blend_attachments[0].color_blend_op         = CRGPU_BLEND_OP_ADD;
+	d.blend_attachments[0].src_alpha_blend_factor = CRGPU_BLEND_FACTOR_ONE;
+	d.blend_attachments[0].dst_alpha_blend_factor = CRGPU_BLEND_FACTOR_ONE;
+	d.blend_attachments[0].alpha_blend_op         = CRGPU_BLEND_OP_ADD;
+	r->pipelines[0] = do_pipeline(r->device, &d);
+	if (r->pipelines[0]) {
+		r->which             = DO_MASK_BLEND;
+		run_once(r->queue, r->allocator, r->cmd, record_depth_only, r);
+		const int want[4][4] = {{102, 102, 204, 204}, {102, 102, 204, 204}, {102, 102, 204, 204}, {102, 102, 204, 204}};
+		wrong += !do_quadrants_are(r, 0, want, "a blend through mask R|B");
+	} else {
+		++wrong;
+	}
+	do_destroy_pipelines(r);
+
+	if (r->features & CRGPU_FEATURE_INDEPENDENT_BLEND) {
+		crgpu_graphics_pipeline_color_write_desc two = do_masks(CRGPU_COLOR_WRITE_R, CRGPU_COLOR_WRITE_B | CRGPU_COLOR_WRITE_A);
+		d               = do_desc(r, NULL, r->two_targets, 2, CRGPU_FORMAT_UNKNOWN, false, false, CRGPU_COMPARE_OP_ALWAYS, &two, "two masks");
+		r->pipelines[0] = do_pipeline(r->device, &d);
+		if (r->pipelines[0]) {
+			r->which              = DO_TWO_TARGETS;
+			run_once(r->queue, r->allocator, r->cmd, record_depth_only, r);
+			const int first[4][4] = {{255, 102, 153, 204}, {255, 102, 153, 204}, {255, 102, 153, 204}, {255, 102, 153, 204}};
+			const int second[4][4] = {{51, 102, 255, 255}, {51, 102, 255, 255}, {51, 102, 255, 255}, {51, 102, 255, 255}};
+			wrong += !do_quadrants_are(r, 0, first, "two masks, attachment 0's R");
+			wrong += !do_quadrants_are(r, 1, second, "two masks, attachment 1's B|A");
+		} else {
+			++wrong;
+		}
+		do_destroy_pipelines(r);
+	} else {
+		printf("crgpu_objects_test: depth only: the adapter has no independent blend, two differing masks not drawn\n");
+	}
+	return wrong;
+}
+
+static void do_expect(crgpu_device device, const crgpu_graphics_pipeline_desc *desc, CR_RESULT want, const char *what, uint32_t *n) {
+	crgpu_graphics_pipeline pipeline = NULL;
+	const CR_RESULT sr               = crgpu_graphics_pipeline_create(device, desc, &pipeline);
+	if (sr != want)
+		fprintf(stderr, "  %s: %s, expected %s\n", what, cr_result_str(sr), cr_result_str(want));
+	CHECK(sr == want);
+	CHECK((sr == CR_SUCCESS) == (pipeline != NULL));
+	if (sr == CR_SUCCESS)
+		crgpu_graphics_pipeline_destroy(pipeline);
+	*n += sr == want;
+}
+
+// Test 7: every refusal in the contract's order, and what is accepted, on
+// [r]'s device (independent blend or not, as it was made).
+static void do_refusals(do_run *r) {
+	const bool independent = (r->features & CRGPU_FEATURE_INDEPENDENT_BLEND) != 0;
+	uint32_t n             = 0;
+	crgpu_graphics_pipeline_desc d;
+
+	// No fragment stage with a colour attachment; with none, accepted, and
+	// with no depth attachment either.
+	d = do_desc(r, NULL, NULL, 1, CRGPU_FORMAT_D32_FLOAT, true, true, CRGPU_COMPARE_OP_ALWAYS, NULL, "refused");
+	do_expect(r->device, &d, CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED, "no fragment stage, one colour attachment", &n);
+	d.vertex_module = NULL;
+	do_expect(r->device, &d, CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED, "no stage at all", &n);
+	d = do_desc(r, NULL, NULL, 0, CRGPU_FORMAT_D32_FLOAT, true, true, CRGPU_COMPARE_OP_ALWAYS, NULL, "depth only");
+	do_expect(r->device, &d, CR_SUCCESS, "no fragment stage, no colour attachment", &n);
+	d.depth_format = CRGPU_FORMAT_UNKNOWN;
+	do_expect(r->device, &d, CR_SUCCESS, "no fragment stage, no attachment at all", &n);
+
+	// Alpha to coverage with no fragment stage: refused, after the sample
+	// count's own check.
+	crgpu_graphics_pipeline_multisample_desc ms;
+	memset(&ms, 0, sizeof(ms));
+	ms.base.type         = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_MULTISAMPLE_DESC;
+	ms.sample_count      = 1;
+	ms.alpha_to_coverage = true;
+	d = do_desc(r, NULL, NULL, 0, CRGPU_FORMAT_D32_FLOAT, true, true, CRGPU_COMPARE_OP_ALWAYS, &ms, "refused");
+	do_expect(r->device, &d, CR_RESULT_GPU_VERTEX_AND_FRAGMENT_SHADER_REQUIRED, "no fragment stage, alpha to coverage", &n);
+	ms.sample_count = 3;
+	do_expect(r->device, &d, CR_RESULT_GPU_INVALID_SAMPLE_COUNT, "a bad sample count before alpha to coverage", &n);
+	ms.sample_count      = 1;
+	ms.alpha_to_coverage = false;
+	do_expect(r->device, &d, CR_SUCCESS, "no fragment stage, one sample, no alpha to coverage", &n);
+
+	// A mask with a fifth bit, in entry 0; in entry 1 with entry 0 valid
+	// (masks that also differ: the bit is reported, not the difference).
+	crgpu_graphics_pipeline_color_write_desc masks = do_masks(0x10, 0);
+	d = do_desc(r, NULL, r->fragment, 1, CRGPU_FORMAT_UNKNOWN, false, false, CRGPU_COMPARE_OP_ALWAYS, &masks, "refused");
+	do_expect(r->device, &d, CR_RESULT_GPU_INVALID_COLOR_WRITE_MASK, "mask 0x10 in entry 0", &n);
+	// A bad blend op is reported before a bad mask.
+	d.blend_attachments[0].blend_enable   = true;
+	d.blend_attachments[0].color_blend_op = 5u;
+	do_expect(r->device, &d, CR_RESULT_GPU_INVALID_BLEND_OP, "a bad blend op before a bad mask", &n);
+	memset(&d.blend_attachments[0], 0, sizeof(d.blend_attachments[0]));
+	masks = do_masks(CRGPU_COLOR_WRITE_ALL, 0x10);
+	d     = do_desc(r, NULL, r->two_targets, 2, CRGPU_FORMAT_UNKNOWN, false, false, CRGPU_COMPARE_OP_ALWAYS, &masks, "refused");
+	do_expect(r->device, &d, CR_RESULT_GPU_INVALID_COLOR_WRITE_MASK, "mask 0x10 in entry 1, entry 0 valid", &n);
+	// Differing valid masks: independent blend's.
+	masks = do_masks(CRGPU_COLOR_WRITE_R, CRGPU_COLOR_WRITE_G);
+	do_expect(r->device, &d, independent ? CR_SUCCESS : CR_RESULT_GPU_INDEPENDENT_BLEND_NOT_SUPPORTED, "two differing masks", &n);
+	// Equal masks need no independent blend.
+	masks = do_masks(CRGPU_COLOR_WRITE_G, CRGPU_COLOR_WRITE_G);
+	do_expect(r->device, &d, CR_SUCCESS, "two equal masks", &n);
+
+	// The struct twice in the chain; and before out_pipeline's null check.
+	crgpu_graphics_pipeline_color_write_desc second = do_masks(CRGPU_COLOR_WRITE_ALL, 0);
+	masks           = do_masks(CRGPU_COLOR_WRITE_ALL, 0);
+	masks.base.next = &second.base;
+	d = do_desc(r, NULL, r->fragment, 1, CRGPU_FORMAT_UNKNOWN, false, false, CRGPU_COMPARE_OP_ALWAYS, &masks, "refused");
+	do_expect(r->device, &d, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "the colour write struct twice", &n);
+	CHECK(crgpu_graphics_pipeline_create(r->device, &d, NULL) == CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN);
+	++n;
+
+	// Past color_attachment_count a mask is never read: 0xFF in entry 1 of
+	// a one-attachment pipeline; and on a pipeline with no fragment stage
+	// and no colour attachment, every entry (Q3).
+	masks = do_masks(CRGPU_COLOR_WRITE_ALL, 0xFF);
+	d     = do_desc(r, NULL, r->fragment, 1, CRGPU_FORMAT_UNKNOWN, false, false, CRGPU_COMPARE_OP_ALWAYS, &masks, "mask unread");
+	do_expect(r->device, &d, CR_SUCCESS, "0xFF past color_attachment_count", &n);
+	masks = do_masks(0xFF, 0xFF);
+	d     = do_desc(r, NULL, NULL, 0, CRGPU_FORMAT_D32_FLOAT, true, true, CRGPU_COMPARE_OP_ALWAYS, &masks, "mask on depth only");
+	do_expect(r->device, &d, CR_SUCCESS, "masks chained on a pipeline with no colour attachment", &n);
+	printf("crgpu_objects_test: depth only and write masks (%s independent blend): %u refusals and acceptances as the contract orders\n",
+	       independent ? "with" : "without", n);
+}
+
+static CRGPU_FORMAT do_stencil_format(crgpu_adapter adapter) {
+	const CRGPU_FORMAT candidates[2] = {CRGPU_FORMAT_D32_FLOAT_S8X24_UINT, CRGPU_FORMAT_D24_UNORM_S8_UINT};
+	for (int i = 0; i < 2; ++i) {
+		CRGPU_FORMAT_CAPABILITIES caps = 0;
+		if (crgpu_adapter_get_format_capabilities(adapter, candidates[i], &caps) == CR_SUCCESS &&
+		    (caps & CRGPU_FORMAT_CAPABILITY_DEPTH_STENCIL_ATTACHMENT))
+			return candidates[i];
+	}
+	return CRGPU_FORMAT_UNKNOWN;
+}
+
+static bool do_setup(do_run *r, crgpu_adapter adapter, CRGPU_FEATURES features, bool draws) {
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.required_features  = features;
+	desc.direct_queue_count = 1;
+	desc.max_descriptors    = 16;
+	desc.max_samplers       = 4;
+	desc.debug_name         = "crgpu_objects_test depth only";
+	CHECK(crgpu_device_create(adapter, &desc, &r->device) == CR_SUCCESS);
+	if (!r->device)
+		return false;
+	r->features    = features;
+	r->vertex      = make_module(r->device, &crgpu_test_objects_clip_vert, "depth only vertex");
+	r->fragment    = make_module(r->device, &crgpu_test_objects_clip_frag, "depth only fragment");
+	r->two_targets = make_module(r->device, &crgpu_test_objects_two_targets_frag, "depth only two targets");
+	if (features & CRGPU_FEATURE_MESH_SHADING)
+		r->mesh = make_module(r->device, &crgpu_test_objects_clip_mesh, "depth only mesh");
+	if (!r->vertex || !r->fragment || !r->two_targets)
+		return false;
+	if (!draws)
+		return true;
+	CHECK(crgpu_command_queue_get(r->device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &r->queue) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type      = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	CHECK(crgpu_command_allocator_create(r->device, &allocator_desc, &r->allocator) == CR_SUCCESS);
+	if (r->allocator)
+		CHECK(crgpu_command_list_create(r->allocator, &r->cmd) == CR_SUCCESS);
+
+	float quads[DO_QUADS][6][4];
+	ds_quad(quads[DO_QUAD_LEFT], -1.0f, -1.0f, 0.0f, 1.0f, 0.25f, false);
+	ds_quad(quads[DO_QUAD_FULL], -1.0f, -1.0f, 1.0f, 1.0f, 0.5f, false);
+	ds_quad(quads[DO_QUAD_TL], -1.0f, 0.0f, 0.0f, 1.0f, 0.5f, false);
+	ds_quad(quads[DO_QUAD_TR], 0.0f, 0.0f, 1.0f, 1.0f, 0.5f, false);
+	ds_quad(quads[DO_QUAD_BL], -1.0f, -1.0f, 0.0f, 0.0f, 0.5f, false);
+	ds_quad(quads[DO_QUAD_BR], 0.0f, -1.0f, 1.0f, 0.0f, 0.5f, false);
+	r->vertex_buffer = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(quads), quads);
+	r->vertices      = make_binding(r->vertex_buffer, 0, sizeof(quads));
+	const CRGPU_IMAGE_USAGE depth_usage = CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC;
+	r->depth      = do_image(r->device, depth_usage, CRGPU_FORMAT_D32_FLOAT, "depth only depth");
+	r->depth_view = make_image_view(r->depth, CRGPU_IMAGE_ASPECT_DEPTH);
+	r->stencil_format = do_stencil_format(adapter);
+	if (r->stencil_format != CRGPU_FORMAT_UNKNOWN) {
+		r->stencil      = do_image(r->device, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, r->stencil_format, "depth only stencil");
+		r->stencil_view = make_image_view(r->stencil, CRGPU_IMAGE_ASPECT_DEPTH | CRGPU_IMAGE_ASPECT_STENCIL);
+	}
+	for (int i = 0; i < 2; ++i) {
+		r->targets[i] = do_image(r->device, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC, CRGPU_FORMAT_R8G8B8A8_UNORM,
+		                         i ? "depth only target 1" : "depth only target 0");
+		r->target_views[i] = make_image_view(r->targets[i], CRGPU_IMAGE_ASPECT_COLOR);
+	}
+	if (!r->depth || !r->targets[0] || !r->targets[1])
+		return false;
+	crgpu_image_get_buffer_copy_size(r->depth, 0, &r->depth_pitch, &r->depth_total);
+	crgpu_image_get_buffer_copy_size(r->targets[0], 0, &r->target_pitch, &r->target_total);
+	r->depth_readback = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, r->depth_total, NULL);
+	for (int i = 0; i < 2; ++i)
+		r->target_readbacks[i] = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, r->target_total, NULL);
+	return r->cmd && r->vertices.buffer && r->depth_view && r->target_views[0] && r->target_views[1] && r->depth_readback &&
+	       r->target_readbacks[0] && r->target_readbacks[1] && (r->stencil_format == CRGPU_FORMAT_UNKNOWN || r->stencil_view) &&
+	       (!(features & CRGPU_FEATURE_MESH_SHADING) || r->mesh);
+}
+
+static void do_teardown(do_run *r) {
+	do_destroy_pipelines(r);
+	for (int i = 0; i < 2; ++i) {
+		crgpu_buffer_destroy(r->target_readbacks[i]);
+		crgpu_image_view_destroy(r->target_views[i]);
+		crgpu_image_destroy(r->targets[i]);
+	}
+	crgpu_buffer_destroy(r->depth_readback);
+	crgpu_image_view_destroy(r->stencil_view);
+	crgpu_image_destroy(r->stencil);
+	crgpu_image_view_destroy(r->depth_view);
+	crgpu_image_destroy(r->depth);
+	crgpu_buffer_destroy(r->vertex_buffer);
+	crgpu_command_list_destroy(r->cmd);
+	crgpu_command_allocator_destroy(r->allocator);
+	crgpu_shader_module_destroy(r->mesh);
+	crgpu_shader_module_destroy(r->two_targets);
+	crgpu_shader_module_destroy(r->fragment);
+	crgpu_shader_module_destroy(r->vertex);
+	crgpu_device_destroy(r->device);
+	memset(r, 0, sizeof(*r));
+}
+
+// Card S89 on one adapter: the draws and the refusals on a device with mesh
+// shading and independent blend where the adapter has them; the refusals
+// again on one with neither.
+static void test_depth_only(crgpu_adapter adapter, CRGPU_FEATURES supported) {
+	do_run r;
+	memset(&r, 0, sizeof(r));
+	if (do_setup(&r, adapter, supported & (CRGPU_FEATURE_MESH_SHADING | CRGPU_FEATURE_INDEPENDENT_BLEND), true)) {
+		const uint32_t depth_wrong = do_depth_draws(&r);
+		const uint32_t mask_wrong  = do_mask_draws(&r);
+		CHECK(depth_wrong == 0);
+		CHECK(mask_wrong == 0);
+		printf("crgpu_objects_test: depth only: depth and stencil with no fragment stage, %u wrong; write masks, %u wrong\n", depth_wrong,
+		       mask_wrong);
+		do_refusals(&r);
+	} else {
+		CHECK(!"the depth-only tests' objects were made");
+	}
+	do_teardown(&r);
+	if (supported & CRGPU_FEATURE_INDEPENDENT_BLEND) {
+		if (do_setup(&r, adapter, 0, false))
+			do_refusals(&r);
+		else
+			CHECK(!"the depth-only refusals' device was made");
+		do_teardown(&r);
+	}
+}
+
+// ---- Task shaders (card S93) -----------------------------------------------
+//
+// A 128 x 128 R8G8B8A8_UNORM target of 16 x 8 cells (8 x 16 pixels each),
+// cleared to 0, drawn by a task stage and a mesh stage, read back. Cell c,
+// where drawn, is ((c % 16) * 17, (c / 16) * 36, 255, 255), the colour the
+// shaders give it. Tests 4 to 7 of the draft; test 8 is the build's.
+#define TS_SIZE 128u
+#define TS_COLUMNS 16u
+#define TS_ROWS 8u
+#define TS_CELLS (TS_COLUMNS * TS_ROWS)
+// The payloads' bytes, as the task shaders declare them: CullPayload's 16
+// words and 16 float4s, GridPayload's one word, BigPayload's 4096 words.
+#define TS_CULL_PAYLOAD 320u
+#define TS_GRID_PAYLOAD 4u
+#define TS_BIG_PAYLOAD 16384u
+
+typedef struct ts_run {
+	crgpu_device device;
+	CRGPU_TASK_SHADING_LIMITS limits;
+	crgpu_command_queue queue;
+	crgpu_command_allocator allocator;
+	crgpu_command_list cmd;
+	crgpu_shader_module fragment, cull_task, cull_mesh, grid_task, grid_mesh, big_task, big_mesh;
+	crgpu_image target;
+	crgpu_image_view view;
+	crgpu_buffer readback;
+	uint64_t pitch, total;
+	crgpu_graphics_pipeline pipeline; // the case's
+	uint32_t groups;                  // task workgroups the case dispatches, along x
+} ts_run;
+
+// A module of [shader], a task one with [payload] chained.
+static crgpu_shader_module ts_module(crgpu_device device, const crgpu_test_shader *shader, uint32_t payload, const char *name) {
+	crgpu_shader_module_desc desc = crgpu_test_module_desc(shader, test_shader_format, name);
+	crgpu_shader_module_task_desc task;
+	memset(&task, 0, sizeof(task));
+	task.base.type    = CR_STRUCT_TYPE_GPU_SHADER_MODULE_TASK_DESC;
+	task.payload_size = payload;
+	if (shader->stage == CRGPU_SHADER_STAGE_TASK)
+		desc.base.next = &task.base;
+	crgpu_shader_module module = NULL;
+	const CR_RESULT sr         = crgpu_shader_module_create(device, &desc, &module);
+	if (sr != CR_SUCCESS)
+		fprintf(stderr, "  module %s: %s\n", name, cr_result_str(sr));
+	CHECK(sr == CR_SUCCESS);
+	return module;
+}
+
+static crgpu_graphics_pipeline_desc ts_desc(crgpu_shader_module task, crgpu_shader_module mesh, crgpu_shader_module fragment, const char *name) {
+	crgpu_graphics_pipeline_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type                   = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC;
+	desc.debug_name                  = name;
+	desc.task_module                 = task;
+	desc.mesh_module                 = mesh;
+	desc.fragment_module             = fragment;
+	desc.primitive_topology          = CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	desc.cull_mode                   = CRGPU_CULL_MODE_NONE;
+	desc.front_face_ccw              = true;
+	desc.color_attachment_formats[0] = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	desc.color_attachment_count      = 1;
+	return desc;
+}
+
+static void record_task_draw(crgpu_command_list cmd, void *context) {
+	ts_run *r = (ts_run *)context;
+	crgpu_command_list_image_barrier_view(cmd, r->view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                         = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.color_attachments[0].image_view   = r->view;
+	pass.color_attachments[0].load_op      = CRGPU_LOAD_OP_CLEAR;
+	pass.color_attachments[0].store_op     = CRGPU_STORE_OP_STORE;
+	pass.color_attachment_count            = 1;
+	pass.width                             = TS_SIZE;
+	pass.height                            = TS_SIZE;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	CRGPU_VIEWPORT viewport = {0.0f, 0.0f, (float)TS_SIZE, (float)TS_SIZE, 0.0f, 1.0f};
+	crgpu_command_list_set_viewports(cmd, 0, 1, &viewport);
+	CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)TS_SIZE, (float)TS_SIZE};
+	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->pipeline);
+	CHECK(crgpu_command_list_dispatch_mesh(cmd, r->groups, 1, 1) == CR_SUCCESS);
+	crgpu_command_list_end_rendering(cmd);
+	crgpu_command_list_image_barrier_view(cmd, r->view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(r->pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = TS_SIZE;
+	copy.height            = TS_SIZE;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_image_to_buffer(cmd, r->target, r->readback, &copy) == CR_SUCCESS);
+}
+
+// Draws with [task] and [mesh] over [groups] task workgroups, then reads
+// every cell's middle: cell c drawn in its colour where [drawn] says, or
+// [green] for cell 0 alone; the clear colour elsewhere. 1 when any is
+// wrong.
+static uint32_t ts_draw(ts_run *r, crgpu_shader_module task, crgpu_shader_module mesh, uint32_t groups, bool (*drawn)(uint32_t cell), bool green,
+                        const char *what) {
+	if (!task || !mesh || !r->fragment)
+		return 1;
+	const crgpu_graphics_pipeline_desc desc = ts_desc(task, mesh, r->fragment, what);
+	r->pipeline                             = NULL;
+	const CR_RESULT sr                      = crgpu_graphics_pipeline_create(r->device, &desc, &r->pipeline);
+	if (sr != CR_SUCCESS)
+		fprintf(stderr, "  %s: pipeline %s\n", what, cr_result_str(sr));
+	CHECK(sr == CR_SUCCESS);
+	if (!r->pipeline)
+		return 1;
+	r->groups = groups;
+	run_once(r->queue, r->allocator, r->cmd, record_task_draw, r);
+	crgpu_graphics_pipeline_destroy(r->pipeline);
+	r->pipeline = NULL;
+
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(r->readback, 0, r->total, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return 1;
+	CHECK(crgpu_buffer_invalidate(r->readback, 0, r->total) == CR_SUCCESS);
+	uint32_t wrong = 0;
+	for (uint32_t c = 0; c < TS_CELLS; ++c) {
+		const uint32_t x = (c % TS_COLUMNS) * (TS_SIZE / TS_COLUMNS) + TS_SIZE / TS_COLUMNS / 2;
+		const uint32_t y = (c / TS_COLUMNS) * (TS_SIZE / TS_ROWS) + TS_SIZE / TS_ROWS / 2;
+		const uint8_t *p = (const uint8_t *)mapped + (size_t)y * r->pitch + (size_t)x * 4;
+		int want[4]      = {0, 0, 0, 0};
+		if (green && c == 0) {
+			want[1] = 255;
+			want[3] = 255;
+		} else if (drawn && drawn(c)) {
+			want[0] = (int)((c % TS_COLUMNS) * 17);
+			want[1] = (int)((c / TS_COLUMNS) * 36);
+			want[2] = 255;
+			want[3] = 255;
+		}
+		if (p[0] != want[0] || p[1] != want[1] || p[2] != want[2] || p[3] != want[3]) {
+			if (wrong == 0)
+				fprintf(stderr, "  %s: cell %u is (%u, %u, %u, %u), expected (%d, %d, %d, %d)\n", what, c, p[0], p[1], p[2], p[3], want[0], want[1],
+				        want[2], want[3]);
+			++wrong;
+		}
+	}
+	crgpu_buffer_unmap(r->readback);
+	if (wrong)
+		fprintf(stderr, "  %s: %u of %u cells wrong\n", what, wrong, TS_CELLS);
+	return wrong != 0;
+}
+
+static bool ts_odd(uint32_t cell) { return (cell & 1u) != 0; }
+static bool ts_square(uint32_t cell) { return cell == 34 || cell == 35 || cell == 50 || cell == 51; }
+
+static bool ts_setup(ts_run *r, crgpu_adapter adapter) {
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.required_features  = CRGPU_FEATURE_MESH_SHADING | CRGPU_FEATURE_TASK_SHADING;
+	desc.direct_queue_count = 1;
+	desc.max_descriptors    = 16;
+	desc.max_samplers       = 4;
+	desc.debug_name         = "crgpu_objects_test task shaders";
+	CHECK(crgpu_device_create(adapter, &desc, &r->device) == CR_SUCCESS);
+	if (!r->device)
+		return false;
+	CRGPU_ADAPTER_PROPERTIES properties;
+	memset(&properties, 0, sizeof(properties));
+	properties.base.type   = CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES;
+	memset(&r->limits, 0, sizeof(r->limits));
+	r->limits.base.type    = CR_STRUCT_TYPE_GPU_TASK_SHADING_LIMITS;
+	properties.base.next   = &r->limits.base;
+	CHECK(crgpu_adapter_get_properties(adapter, &properties) == CR_SUCCESS);
+	r->fragment  = make_module(r->device, &crgpu_test_objects_task_color_frag, "task colour fragment");
+	r->cull_task = ts_module(r->device, &crgpu_test_objects_task_cull_task, TS_CULL_PAYLOAD, "task cull task");
+	r->cull_mesh = ts_module(r->device, &crgpu_test_objects_task_cull_mesh, 0, "task cull mesh");
+	r->grid_task = ts_module(r->device, &crgpu_test_objects_task_grid_task, TS_GRID_PAYLOAD, "task grid task");
+	r->grid_mesh = ts_module(r->device, &crgpu_test_objects_task_grid_mesh, 0, "task grid mesh");
+	r->big_task  = ts_module(r->device, &crgpu_test_objects_task_big_task, TS_BIG_PAYLOAD, "task big task");
+	r->big_mesh  = ts_module(r->device, &crgpu_test_objects_task_big_mesh, 0, "task big mesh");
+	CHECK(crgpu_command_queue_get(r->device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &r->queue) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type      = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	CHECK(crgpu_command_allocator_create(r->device, &allocator_desc, &r->allocator) == CR_SUCCESS);
+	if (r->allocator)
+		CHECK(crgpu_command_list_create(r->allocator, &r->cmd) == CR_SUCCESS);
+	crgpu_image_desc image;
+	memset(&image, 0, sizeof(image));
+	image.base.type          = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	image.usage              = CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC;
+	image.type               = CRGPU_IMAGE_TYPE_2D;
+	image.format             = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	image.clear_value.format = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	image.width              = TS_SIZE;
+	image.height             = TS_SIZE;
+	image.depth              = 1;
+	image.array_layers       = 1;
+	image.mip_levels         = 1;
+	image.debug_name         = "task shaders target";
+	CHECK(crgpu_image_create(r->device, &image, &r->target) == CR_SUCCESS);
+	if (!r->target || !r->cmd)
+		return false;
+	r->view = make_image_view(r->target, CRGPU_IMAGE_ASPECT_COLOR);
+	crgpu_image_get_buffer_copy_size(r->target, 0, &r->pitch, &r->total);
+	r->readback = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, r->total, NULL);
+	return r->view && r->readback;
+}
+
+static void ts_teardown(ts_run *r) {
+	crgpu_buffer_destroy(r->readback);
+	crgpu_image_view_destroy(r->view);
+	crgpu_image_destroy(r->target);
+	crgpu_command_list_destroy(r->cmd);
+	crgpu_command_allocator_destroy(r->allocator);
+	crgpu_shader_module_destroy(r->big_mesh);
+	crgpu_shader_module_destroy(r->big_task);
+	crgpu_shader_module_destroy(r->grid_mesh);
+	crgpu_shader_module_destroy(r->grid_task);
+	crgpu_shader_module_destroy(r->cull_mesh);
+	crgpu_shader_module_destroy(r->cull_task);
+	crgpu_shader_module_destroy(r->fragment);
+	crgpu_device_destroy(r->device);
+	memset(r, 0, sizeof(*r));
+}
+
+// One crgpu_shader_module_create() refusal of test 7: [desc] refused with
+// [want], out_module left alone.
+static void ts_module_is(crgpu_device device, const crgpu_shader_module_desc *desc, CR_RESULT want, const char *what, uint32_t *n) {
+	crgpu_shader_module marker = (crgpu_shader_module)(uintptr_t)1;
+	const CR_RESULT sr         = crgpu_shader_module_create(device, desc, &marker);
+	if (sr != want)
+		fprintf(stderr, "  task module, %s: %s, expected %s\n", what, cr_result_str(sr), cr_result_str(want));
+	CHECK(sr == want);
+	CHECK(marker == (crgpu_shader_module)(uintptr_t)1);
+	*n += sr == want;
+}
+
+static void ts_pipeline_is(crgpu_device device, const crgpu_graphics_pipeline_desc *desc, CR_RESULT want, const char *what, uint32_t *n) {
+	crgpu_graphics_pipeline pipeline = NULL;
+	const CR_RESULT sr               = crgpu_graphics_pipeline_create(device, desc, &pipeline);
+	if (sr != want)
+		fprintf(stderr, "  task pipeline, %s: %s, expected %s\n", what, cr_result_str(sr), cr_result_str(want));
+	CHECK(sr == want);
+	CHECK((sr == CR_SUCCESS) == (pipeline != NULL));
+	crgpu_graphics_pipeline_destroy(pipeline);
+	*n += sr == want;
+}
+
+static void record_task_counts(crgpu_command_list cmd, void *context) {
+	ts_run *r = (ts_run *)context;
+	crgpu_command_list_image_barrier_view(cmd, r->view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                       = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.color_attachments[0].image_view = r->view;
+	pass.color_attachments[0].load_op    = CRGPU_LOAD_OP_CLEAR;
+	pass.color_attachments[0].store_op   = CRGPU_STORE_OP_STORE;
+	pass.color_attachment_count          = 1;
+	pass.width                           = TS_SIZE;
+	pass.height                          = TS_SIZE;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	CRGPU_VIEWPORT viewport = {0.0f, 0.0f, (float)TS_SIZE, (float)TS_SIZE, 0.0f, 1.0f};
+	crgpu_command_list_set_viewports(cmd, 0, 1, &viewport);
+	CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)TS_SIZE, (float)TS_SIZE};
+	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->pipeline);
+	// The approved draw and dispatch checks' rule, a task pipeline bound:
+	// each count at most 65535, their product at most 1024; a 0 records
+	// nothing, after every check.
+	CHECK(crgpu_command_list_dispatch_mesh(cmd, 65536, 1, 1) == CR_RESULT_GPU_DISPATCH_GROUP_COUNT);
+	CHECK(crgpu_command_list_dispatch_mesh(cmd, 1, 1, 65536) == CR_RESULT_GPU_DISPATCH_GROUP_COUNT);
+	CHECK(crgpu_command_list_dispatch_mesh(cmd, 1025, 1, 1) == CR_RESULT_GPU_DISPATCH_GROUP_COUNT);
+	CHECK(crgpu_command_list_dispatch_mesh(cmd, 32, 32, 2) == CR_RESULT_GPU_DISPATCH_GROUP_COUNT);
+	CHECK(crgpu_command_list_dispatch_mesh(cmd, 0, 65536, 1) == CR_RESULT_GPU_DISPATCH_GROUP_COUNT);
+	CHECK(crgpu_command_list_dispatch_mesh(cmd, 0, 1, 1) == CR_SUCCESS);
+	crgpu_command_list_end_rendering(cmd);
+	crgpu_command_list_image_barrier_view(cmd, r->view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+}
+
+// Test 7 on a device without task shading: a task module refused, with
+// its desc or without, by the mesh code on [device] without mesh shading
+// ([mesh] false) and by the task code with it. A 0 in the workgroup size is
+// the workgroup check's, before either.
+static uint32_t ts_feature_refusals(crgpu_device device, bool mesh) {
+	uint32_t n = 0;
+	crgpu_shader_module_task_desc task;
+	memset(&task, 0, sizeof(task));
+	task.base.type                = CR_STRUCT_TYPE_GPU_SHADER_MODULE_TASK_DESC;
+	task.payload_size             = TS_CULL_PAYLOAD;
+	const CR_RESULT want          = mesh ? CR_RESULT_GPU_FEATURE_NOT_SUPPORTED : CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED;
+	crgpu_shader_module_desc desc = crgpu_test_module_desc(&crgpu_test_objects_task_cull_task, test_shader_format, "refused");
+	desc.base.next                = &task.base;
+	ts_module_is(device, &desc, want, mesh ? "a device with mesh shading alone" : "a device with no mesh shading", &n);
+	desc.base.next = NULL;
+	ts_module_is(device, &desc, want, mesh ? "a device with mesh shading alone, no desc" : "a device with no mesh shading, no desc", &n);
+	desc.base.next         = &task.base;
+	desc.workgroup_size[1] = 0;
+	ts_module_is(device, &desc, CR_RESULT_GPU_INVALID_WORKGROUP_SIZE, "a 0 in the workgroup size", &n);
+	return n;
+}
+
+// Test 7 on the task device: each refusal in the contract's order.
+static uint32_t ts_refusals(ts_run *r) {
+	uint32_t n = 0;
+	crgpu_shader_module_desc desc;
+	crgpu_shader_module_task_desc task, second;
+	memset(&task, 0, sizeof(task));
+	task.base.type                     = CR_STRUCT_TYPE_GPU_SHADER_MODULE_TASK_DESC;
+	task.payload_size                  = TS_CULL_PAYLOAD;
+	second                             = task;
+	const crgpu_test_shader *cull_task = &crgpu_test_objects_task_cull_task;
+
+	// The chain: another struct, the desc on a mesh module, the desc twice;
+	// each before out_module's own check.
+	crgpu_graphics_pipeline_color_write_desc stranger;
+	memset(&stranger, 0, sizeof(stranger));
+	stranger.base.type = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_COLOR_WRITE_DESC;
+	desc               = crgpu_test_module_desc(cull_task, test_shader_format, "refused");
+	desc.base.next     = &stranger.base;
+	ts_module_is(r->device, &desc, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "another struct chained", &n);
+	desc           = crgpu_test_module_desc(&crgpu_test_objects_task_cull_mesh, test_shader_format, "refused");
+	desc.base.next = &task.base;
+	ts_module_is(r->device, &desc, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "its desc on a mesh module", &n);
+	desc           = crgpu_test_module_desc(cull_task, test_shader_format, "refused");
+	desc.base.next = &task.base;
+	task.base.next = &second.base;
+	ts_module_is(r->device, &desc, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "its desc twice", &n);
+	CHECK(crgpu_shader_module_create(r->device, &desc, NULL) == CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN);
+	++n;
+	task.base.next = NULL;
+
+	// No desc; its payload above the limit, and not a multiple of 4; the
+	// workgroup over the invocations, and one whose product overflows 32
+	// bits.
+	desc = crgpu_test_module_desc(cull_task, test_shader_format, "refused");
+	ts_module_is(r->device, &desc, CR_RESULT_NULL_DESC, "no desc chained", &n);
+	desc.base.next    = &task.base;
+	task.payload_size = r->limits.max_task_payload_size + 4;
+	ts_module_is(r->device, &desc, CR_RESULT_DESC_INVALID_PARAMETERS, "a payload above the limit", &n);
+	task.payload_size = 6;
+	ts_module_is(r->device, &desc, CR_RESULT_DESC_INVALID_PARAMETERS, "a payload not a multiple of 4", &n);
+	task.payload_size      = TS_CULL_PAYLOAD;
+	desc.workgroup_size[0] = r->limits.max_task_workgroup_invocations;
+	desc.workgroup_size[1] = 2;
+	ts_module_is(r->device, &desc, CR_RESULT_DESC_INVALID_PARAMETERS, "a workgroup over the invocations", &n);
+	desc.workgroup_size[0] = UINT32_MAX;
+	desc.workgroup_size[1] = UINT32_MAX;
+	desc.workgroup_size[2] = UINT32_MAX;
+	ts_module_is(r->device, &desc, CR_RESULT_DESC_INVALID_PARAMETERS, "a workgroup whose product overflows 32 bits", &n);
+	// The largest payload and workgroup, and no payload, are taken. The
+	// code declares neither size (a size other than the shader's is
+	// undefined), so these modules go in no pipeline.
+	desc                        = crgpu_test_module_desc(cull_task, test_shader_format, "largest");
+	desc.base.next              = &task.base;
+	desc.workgroup_size[0]      = r->limits.max_task_workgroup_invocations;
+	task.payload_size           = r->limits.max_task_payload_size;
+	crgpu_shader_module largest = NULL;
+	CHECK(crgpu_shader_module_create(r->device, &desc, &largest) == CR_SUCCESS);
+	n += largest != NULL;
+	crgpu_shader_module_destroy(largest);
+	largest                = NULL;
+	task.payload_size      = 0;
+	desc.workgroup_size[0] = 32;
+	CHECK(crgpu_shader_module_create(r->device, &desc, &largest) == CR_SUCCESS);
+	n += largest != NULL;
+	crgpu_shader_module_destroy(largest);
+
+	// The pipeline: task_module without mesh_module (a vertex pipeline); a
+	// task_module of the mesh stage; then made.
+	crgpu_shader_module vertex     = make_module(r->device, &crgpu_test_objects_clip_vert, "task refusals vertex");
+	crgpu_graphics_pipeline_desc d = ts_desc(r->cull_task, NULL, r->fragment, "refused");
+	d.vertex_module                = vertex;
+	ts_pipeline_is(r->device, &d, CR_RESULT_GPU_INVALID_SHADER_STAGE, "task_module without mesh_module", &n);
+	d = ts_desc(r->cull_mesh, r->cull_mesh, r->fragment, "refused");
+	ts_pipeline_is(r->device, &d, CR_RESULT_GPU_INVALID_SHADER_STAGE, "a task_module of the mesh stage", &n);
+	d = ts_desc(r->cull_task, r->cull_mesh, r->fragment, "made");
+	ts_pipeline_is(r->device, &d, CR_SUCCESS, "a task pipeline", &n);
+	crgpu_shader_module_destroy(vertex);
+
+	// dispatch_mesh's counts, a task pipeline bound.
+	r->pipeline = NULL;
+	CHECK(crgpu_graphics_pipeline_create(r->device, &d, &r->pipeline) == CR_SUCCESS);
+	if (r->pipeline) {
+		run_once(r->queue, r->allocator, r->cmd, record_task_counts, r);
+		crgpu_graphics_pipeline_destroy(r->pipeline);
+		r->pipeline = NULL;
+		n += 6;
+	}
+	return n;
+}
+
+// A device of [features] on [adapter], for the refusals.
+static crgpu_device ts_device(crgpu_adapter adapter, CRGPU_FEATURES features, const char *name) {
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.required_features  = features;
+	desc.direct_queue_count = 1;
+	desc.debug_name         = name;
+	crgpu_device device     = NULL;
+	CHECK(crgpu_device_create(adapter, &desc, &device) == CR_SUCCESS);
+	return device;
+}
+
+// Card S93 on one adapter: tests 4 to 7 where it has task shading; on a
+// device with neither feature and on one with mesh shading alone, the
+// task stage refused.
+static void test_task_shaders(crgpu_adapter adapter, CRGPU_FEATURES supported) {
+	uint32_t n          = 0;
+	crgpu_device device = ts_device(adapter, 0, "crgpu_objects_test task shaders, no feature");
+	if (device)
+		n += ts_feature_refusals(device, false);
+	crgpu_device_destroy(device);
+	if (supported & CRGPU_FEATURE_MESH_SHADING) {
+		device = ts_device(adapter, CRGPU_FEATURE_MESH_SHADING, "crgpu_objects_test task shaders, mesh alone");
+		if (device)
+			n += ts_feature_refusals(device, true);
+		crgpu_device_destroy(device);
+	}
+	if (!(supported & CRGPU_FEATURE_TASK_SHADING)) {
+		printf("crgpu_objects_test: the adapter has no task shading: tests 4 to 6 not run; %u refusals as the contract orders\n", n);
+		return;
+	}
+	ts_run r;
+	memset(&r, 0, sizeof(r));
+	if (ts_setup(&r, adapter)) {
+		uint32_t wrong = 0;
+		// 4: four task workgroups of 32, each launching a mesh workgroup per
+		// odd invocation, in the payload's colour.
+		wrong += ts_draw(&r, r.cull_task, r.cull_mesh, 4, ts_odd, false, "a task stage culling");
+		// 5: a task workgroup launching none, one launching 2 x 2 x 1.
+		wrong += ts_draw(&r, r.grid_task, r.grid_mesh, 2, ts_square, false, "none and a 2 x 2 grid");
+		// 6: the largest payload, its first and last words read. The shader
+		// declares 16384 bytes, every API's floor; an adapter reporting more
+		// is told so.
+		if (r.limits.max_task_payload_size != TS_BIG_PAYLOAD)
+			printf("crgpu_objects_test: the adapter's payload limit is %u bytes; the payload test runs %u, every API's floor\n",
+			       (unsigned)r.limits.max_task_payload_size, TS_BIG_PAYLOAD);
+		wrong += ts_draw(&r, r.big_task, r.big_mesh, 1, NULL, true, "the largest payload");
+		CHECK(wrong == 0);
+		printf("crgpu_objects_test: task shaders: culling, none and a grid, a %u-byte payload: %u wrong\n", TS_BIG_PAYLOAD, wrong);
+		n += ts_refusals(&r);
+		printf("crgpu_objects_test: task shaders: %u refusals and acceptances as the contract orders\n", n);
+	} else {
+		CHECK(!"the task shader tests' objects were made");
+	}
+	ts_teardown(&r);
+}
+
+// ---- Immutable samplers and the border colour (card S90) -------------------
+
+// A 2 x 2 R8G8B8A8_UNORM texture whose left column is 0.2 in every channel
+// and right column 0.6 (51 and 153), and a 2 x 2 D32_FLOAT one cleared to
+// 0.25, read by compute dispatches through samplers written into a set and
+// through a layout's own. What each read gives is in its shader's comment.
+#define IS_LEFT 0.2f
+#define IS_LINEAR (0.2f + 0.4f * (0.6f - 0.2f)) // u = 0.45, between the columns
+#define IS_OUT_BYTES 64u
+
+typedef struct is_run {
+	crgpu_device device;
+	crgpu_command_queue queue;
+	crgpu_command_allocator allocator;
+	crgpu_command_list cmd;
+	crgpu_shader_module border, compare, immutable, set1;
+	crgpu_image texture, depth;
+	crgpu_image_view texture_view, depth_view;
+	// [out] the dispatches write; [other] a write a refused call must not
+	// make points at; [zeros] what [out] is filled with before each.
+	crgpu_buffer out, other, zeros, readback;
+	crgpu_descriptor_pool pool;
+	crgpu_descriptor_set_layout written; // texture, buffer, a written sampler
+	uint32_t wrong;
+} is_run;
+
+static const float is_colours[4][4] = {
+    {0.0f, 0.0f, 0.0f, 0.0f}, // (not a colour)
+    {0.0f, 0.0f, 0.0f, 0.0f}, // CRGPU_BORDER_COLOR_TRANSPARENT_BLACK
+    {0.0f, 0.0f, 0.0f, 1.0f}, // CRGPU_BORDER_COLOR_OPAQUE_BLACK
+    {1.0f, 1.0f, 1.0f, 1.0f}, // CRGPU_BORDER_COLOR_OPAQUE_WHITE
+};
+
+static crgpu_sampler_desc is_sampler_desc(CRGPU_FILTER filter, CRGPU_ADDRESS_MODE mode, CRGPU_BORDER_COLOR colour) {
+	crgpu_sampler_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type      = CR_STRUCT_TYPE_GPU_SAMPLER_DESC;
+	desc.mag_filter     = filter;
+	desc.min_filter     = filter;
+	desc.mipmap_filter  = CRGPU_FILTER_NEAREST;
+	desc.address_mode_u = mode;
+	desc.address_mode_v = mode;
+	desc.address_mode_w = mode;
+	desc.max_lod        = 0.0f;
+	desc.max_anisotropy = 1.0f;
+	desc.border_color   = colour;
+	return desc;
+}
+
+static crgpu_descriptor_binding_desc is_binding(uint32_t binding, CRGPU_DESCRIPTOR_TYPE type, uint32_t count) {
+	crgpu_descriptor_binding_desc b;
+	b.binding         = binding;
+	b.descriptor_type = type;
+	b.count           = count;
+	b.stage_flags     = CRGPU_SHADER_STAGE_COMPUTE;
+	return b;
+}
+
+// A layout of [bindings], [chain] on its base, made or refused as [want]; a
+// refused one leaves the output as it was (NULL).
+static crgpu_descriptor_set_layout is_layout(crgpu_device device, const crgpu_descriptor_binding_desc *bindings, uint32_t count,
+                                             const CR_STRUCT_BASE *chain, CR_RESULT want, const char *what) {
+	crgpu_descriptor_set_layout_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC;
+	desc.base.next = chain;
+	for (uint32_t i = 0; i < count && i < CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET; ++i)
+		desc.bindings[i] = bindings[i];
+	desc.binding_count                 = count;
+	desc.debug_name                    = what;
+	crgpu_descriptor_set_layout layout = NULL;
+	const CR_RESULT got                = crgpu_descriptor_set_layout_create(device, &desc, &layout);
+	if (got != want) {
+		fprintf(stderr, "  %s: %s, expected %s\n", what, cr_result_str(got), cr_result_str(want));
+		++failures;
+	}
+	if (want != CR_SUCCESS) {
+		CHECK(layout == NULL);
+		crgpu_descriptor_set_layout_destroy(layout);
+		layout = NULL;
+	}
+	return layout;
+}
+
+// The written layout's bindings: the texture, the buffer, a sampler.
+static void is_written_bindings(crgpu_descriptor_binding_desc out[3]) {
+	out[0] = is_binding(0, CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1);
+	out[1] = is_binding(1, CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1);
+	out[2] = is_binding(2, CRGPU_DESCRIPTOR_TYPE_SAMPLER, 1);
+}
+
+// objects_border_comp's layout with binding 2's sampler the layout's own.
+static crgpu_descriptor_set_layout is_border_layout(crgpu_device device, const crgpu_sampler_desc *sampler, const char *what) {
+	crgpu_descriptor_binding_desc bindings[3];
+	is_written_bindings(bindings);
+	crgpu_immutable_sampler_binding entry = {2, sampler};
+	crgpu_descriptor_set_layout_immutable_samplers_desc immutable;
+	memset(&immutable, 0, sizeof(immutable));
+	immutable.base.type   = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_IMMUTABLE_SAMPLERS_DESC;
+	immutable.entry_count = 1;
+	immutable.entries     = &entry;
+	return is_layout(device, bindings, 3, &immutable.base, CR_SUCCESS, what);
+}
+
+static crgpu_compute_pipeline is_pipeline(crgpu_device device, crgpu_shader_module module, const crgpu_descriptor_set_layout *layouts, uint32_t count,
+                                          const char *what) {
+	crgpu_compute_pipeline_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type      = CR_STRUCT_TYPE_GPU_COMPUTE_PIPELINE_DESC;
+	desc.compute_module = module;
+	for (uint32_t i = 0; i < count; ++i)
+		desc.descriptor_set_layouts[i] = layouts[i];
+	desc.descriptor_set_layout_count = count;
+	desc.debug_name                  = what;
+	crgpu_compute_pipeline pipeline  = NULL;
+	if (module && layouts[count - 1])
+		CHECK(crgpu_compute_pipeline_create(device, &desc, &pipeline) == CR_SUCCESS);
+	return pipeline;
+}
+
+static crgpu_descriptor_set is_set(is_run *r, crgpu_descriptor_set_layout layout) {
+	crgpu_descriptor_set_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type           = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_DESC;
+	desc.pool                = r->pool;
+	desc.set_layouts[0]      = layout;
+	desc.set_count           = 1;
+	crgpu_descriptor_set set = NULL;
+	if (layout)
+		CHECK(crgpu_descriptor_set_create(r->device, &desc, &set) == CR_SUCCESS);
+	return set;
+}
+
+static crgpu_write_descriptor_set is_write(crgpu_descriptor_set set, uint32_t binding, CRGPU_DESCRIPTOR_TYPE type) {
+	crgpu_write_descriptor_set w;
+	memset(&w, 0, sizeof(w));
+	w.base.type        = CR_STRUCT_TYPE_GPU_WRITE_DESCRIPTOR_SET;
+	w.dst_set          = set;
+	w.dst_binding      = binding;
+	w.descriptor_count = 1;
+	w.descriptor_type  = type;
+	return w;
+}
+
+// The texture at binding 0 ([view] in [layout]), the run's output buffer at
+// 1, and [sampler] at 2 unless it is NULL.
+static void is_fill(is_run *r, crgpu_descriptor_set set, crgpu_image_view view, crgpu_sampler sampler) {
+	if (!set)
+		return;
+	static const crgpu_descriptor_image_info none = {NULL, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY};
+	crgpu_descriptor_image_info image             = none;
+	image.image_view                              = view;
+	crgpu_descriptor_buffer_info buffer           = {r->out, 0, IS_OUT_BYTES};
+	crgpu_write_descriptor_set writes[3];
+	writes[0]             = is_write(set, 0, CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+	writes[0].image_info  = &image;
+	writes[1]             = is_write(set, 1, CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+	writes[1].buffer_info = &buffer;
+	writes[2]             = is_write(set, 2, CRGPU_DESCRIPTOR_TYPE_SAMPLER);
+	writes[2].sampler     = sampler;
+	crgpu_device_update_descriptor_sets(r->device, writes, sampler ? 3 : 2);
+}
+
+static void is_buffer_barrier(crgpu_command_list cmd, crgpu_buffer buffer, CRGPU_RESOURCE_STATE before, CRGPU_RESOURCE_STATE after) {
+	crgpu_buffer_barrier barrier;
+	memset(&barrier, 0, sizeof(barrier));
+	barrier.base.type    = CR_STRUCT_TYPE_GPU_BUFFER_BARRIER;
+	barrier.buffer       = buffer;
+	barrier.state_before = before;
+	barrier.state_after  = after;
+	crgpu_command_list_pipeline_barrier(cmd, &barrier, 1, NULL, 0);
+}
+
+// [out] filled with zeros, [pipeline] over [sets] dispatched once, and
+// [out] read back into [got] (IS_OUT_BYTES); [other] read back into
+// [got_other] too when that isn't NULL.
+static void is_dispatch(is_run *r, crgpu_compute_pipeline pipeline, const crgpu_descriptor_set *sets, uint32_t set_count, float got[16],
+                        float got_other[16]) {
+	memset(got, 0xff, IS_OUT_BYTES);
+	if (!pipeline)
+		return;
+	for (uint32_t i = 0; i < set_count; ++i)
+		if (!sets[i])
+			return;
+	CHECK(crgpu_command_allocator_reset(r->allocator) == CR_SUCCESS);
+	crgpu_command_list_begin(r->cmd);
+	is_buffer_barrier(r->cmd, r->out, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+	crgpu_command_list_copy_buffer(r->cmd, r->zeros, r->out, 0, 0, IS_OUT_BYTES);
+	is_buffer_barrier(r->cmd, r->out, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+	crgpu_command_list_bind_compute_pipeline(r->cmd, pipeline);
+	crgpu_command_list_bind_compute_descriptor_sets(r->cmd, pipeline, 0, sets, set_count);
+	CHECK(crgpu_command_list_dispatch(r->cmd, 1, 1, 1) == CR_SUCCESS);
+	is_buffer_barrier(r->cmd, r->out, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+	crgpu_command_list_copy_buffer(r->cmd, r->out, r->readback, 0, 0, IS_OUT_BYTES);
+	if (got_other) {
+		is_buffer_barrier(r->cmd, r->other, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+		crgpu_command_list_copy_buffer(r->cmd, r->other, r->readback, 0, IS_OUT_BYTES, IS_OUT_BYTES);
+	}
+	crgpu_command_list_end(r->cmd);
+	CHECK(crgpu_command_queue_submit_lists(r->queue, &r->cmd, 1) == CR_SUCCESS);
+	crgpu_command_queue_wait_idle(r->queue);
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(r->readback, 0, 2 * IS_OUT_BYTES, &mapped) == CR_SUCCESS);
+	if (mapped) {
+		CHECK(crgpu_buffer_invalidate(r->readback, 0, 2 * IS_OUT_BYTES) == CR_SUCCESS);
+		memcpy(got, mapped, IS_OUT_BYTES);
+		if (got_other)
+			memcpy(got_other, (const uint8_t *)mapped + IS_OUT_BYTES, IS_OUT_BYTES);
+		crgpu_buffer_unmap(r->readback);
+	}
+}
+
+// Four floats of [got] from [at] against [want], within 0.02.
+static void is_expect(is_run *r, const float *got, uint32_t at, const float want[4], const char *what) {
+	for (uint32_t i = 0; i < 4; ++i)
+		if (!(fabsf(got[at + i] - want[i]) <= 0.02f)) {
+			fprintf(stderr, "  %s: component %u is %g, expected %g\n", what, i, (double)got[at + i], (double)want[i]);
+			++r->wrong;
+			return;
+		}
+}
+
+static void is_expect_value(is_run *r, const float *got, uint32_t at, float want, const char *what) {
+	const float four[4] = {want, want, want, want};
+	is_expect(r, got, at, four, what);
+}
+
+// Test 1: each colour read outside the texture, through a sampler made
+// alone and through a layout's own; inside it the nearest texel.
+static void is_test_border_colours(is_run *r) {
+	const crgpu_descriptor_set_layout written[1] = {r->written};
+	crgpu_compute_pipeline alone                 = is_pipeline(r->device, r->border, written, 1, "border, a written sampler");
+	for (CRGPU_BORDER_COLOR c = CRGPU_BORDER_COLOR_TRANSPARENT_BLACK; c <= CRGPU_BORDER_COLOR_OPAQUE_WHITE; ++c) {
+		const crgpu_sampler_desc desc = is_sampler_desc(CRGPU_FILTER_NEAREST, CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER, c);
+		char what[64];
+		snprintf(what, sizeof(what), "border colour %u, sampler alone", (unsigned)c);
+		crgpu_sampler sampler = NULL;
+		CHECK(crgpu_sampler_create(r->device, &desc, &sampler) == CR_SUCCESS);
+		crgpu_descriptor_pool_reset(r->pool);
+		crgpu_descriptor_set set = is_set(r, r->written);
+		is_fill(r, set, r->texture_view, sampler);
+		float got[16];
+		is_dispatch(r, alone, &set, 1, got, NULL);
+		is_expect(r, got, 0, is_colours[c], what);
+		is_expect(r, got, 4, is_colours[c], what);
+		is_expect_value(r, got, 8, IS_LEFT, what);
+
+		snprintf(what, sizeof(what), "border colour %u, immutable", (unsigned)c);
+		crgpu_descriptor_set_layout layout = is_border_layout(r->device, &desc, what);
+		crgpu_compute_pipeline own         = is_pipeline(r->device, r->border, &layout, 1, what);
+		crgpu_descriptor_pool_reset(r->pool);
+		set = is_set(r, layout);
+		is_fill(r, set, r->texture_view, NULL);
+		is_dispatch(r, own, &set, 1, got, NULL);
+		is_expect(r, got, 0, is_colours[c], what);
+		is_expect(r, got, 4, is_colours[c], what);
+		is_expect_value(r, got, 8, IS_LEFT, what);
+		crgpu_descriptor_pool_reset(r->pool);
+		crgpu_compute_pipeline_destroy(own);
+		crgpu_descriptor_set_layout_destroy(layout);
+		crgpu_sampler_destroy(sampler);
+	}
+	crgpu_compute_pipeline_destroy(alone);
+}
+
+// Test 2: a comparison sampler reads the border as a depth: 1 (opaque
+// white) passes 0.5 <= 1, 0 (transparent black) fails; inside the cleared
+// 0.25 fails. Alone and as the layout's own.
+static void is_test_border_compare(is_run *r) {
+	const crgpu_descriptor_set_layout written[1] = {r->written};
+	crgpu_compute_pipeline alone                 = is_pipeline(r->device, r->compare, written, 1, "border compare, a written sampler");
+	const CRGPU_BORDER_COLOR colours[2]          = {CRGPU_BORDER_COLOR_OPAQUE_WHITE, CRGPU_BORDER_COLOR_TRANSPARENT_BLACK};
+	for (uint32_t i = 0; i < 2; ++i) {
+		crgpu_sampler_desc desc = is_sampler_desc(CRGPU_FILTER_NEAREST, CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER, colours[i]);
+		desc.compare_enable     = true;
+		desc.compare_op         = CRGPU_COMPARE_OP_LESS_OR_EQUAL;
+		const float want        = colours[i] == CRGPU_BORDER_COLOR_OPAQUE_WHITE ? 1.0f : 0.0f;
+		char what[64];
+		snprintf(what, sizeof(what), "compared border %u, sampler alone", (unsigned)colours[i]);
+		crgpu_sampler sampler = NULL;
+		CHECK(crgpu_sampler_create(r->device, &desc, &sampler) == CR_SUCCESS);
+		crgpu_descriptor_pool_reset(r->pool);
+		crgpu_descriptor_set set = is_set(r, r->written);
+		is_fill(r, set, r->depth_view, sampler);
+		float got[16];
+		is_dispatch(r, alone, &set, 1, got, NULL);
+		if (!(fabsf(got[0] - want) <= 1e-3f && fabsf(got[1]) <= 1e-3f)) {
+			fprintf(stderr, "  %s: %g outside and %g inside, expected %g and 0\n", what, (double)got[0], (double)got[1], (double)want);
+			++r->wrong;
+		}
+
+		snprintf(what, sizeof(what), "compared border %u, immutable", (unsigned)colours[i]);
+		crgpu_descriptor_set_layout layout = is_border_layout(r->device, &desc, what);
+		crgpu_compute_pipeline own         = is_pipeline(r->device, r->compare, &layout, 1, what);
+		crgpu_descriptor_pool_reset(r->pool);
+		set = is_set(r, layout);
+		is_fill(r, set, r->depth_view, NULL);
+		is_dispatch(r, own, &set, 1, got, NULL);
+		if (!(fabsf(got[0] - want) <= 1e-3f && fabsf(got[1]) <= 1e-3f)) {
+			fprintf(stderr, "  %s: %g outside and %g inside, expected %g and 0\n", what, (double)got[0], (double)got[1], (double)want);
+			++r->wrong;
+		}
+		crgpu_descriptor_pool_reset(r->pool);
+		crgpu_compute_pipeline_destroy(own);
+		crgpu_descriptor_set_layout_destroy(layout);
+		crgpu_sampler_destroy(sampler);
+	}
+	crgpu_compute_pipeline_destroy(alone);
+}
+
+// objects_immutable_comp's layout: declared out of binding order, both
+// sampler bindings listed (the combined one first): binding 2 point and
+// linear, clamped to the edge; binding 4 point, opaque white outside.
+typedef struct is_immutable {
+	crgpu_descriptor_binding_desc bindings[4];
+	crgpu_sampler_desc samplers[2], combined;
+	crgpu_immutable_sampler_binding entries[2];
+	crgpu_descriptor_set_layout_immutable_samplers_desc desc;
+} is_immutable;
+
+static void is_immutable_init(is_immutable *m) {
+	memset(m, 0, sizeof(*m));
+	m->bindings[0]         = is_binding(4, CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1);
+	m->bindings[1]         = is_binding(1, CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1);
+	m->bindings[2]         = is_binding(2, CRGPU_DESCRIPTOR_TYPE_SAMPLER, 2);
+	m->bindings[3]         = is_binding(0, CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1);
+	m->samplers[0]         = is_sampler_desc(CRGPU_FILTER_NEAREST, CRGPU_ADDRESS_MODE_CLAMP_TO_EDGE, 0);
+	m->samplers[1]         = is_sampler_desc(CRGPU_FILTER_LINEAR, CRGPU_ADDRESS_MODE_CLAMP_TO_EDGE, 0);
+	m->combined            = is_sampler_desc(CRGPU_FILTER_NEAREST, CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER, CRGPU_BORDER_COLOR_OPAQUE_WHITE);
+	m->entries[0].binding  = 4;
+	m->entries[0].samplers = &m->combined;
+	m->entries[1].binding  = 2;
+	m->entries[1].samplers = m->samplers;
+	m->desc.base.type      = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_IMMUTABLE_SAMPLERS_DESC;
+	m->desc.entry_count    = 2;
+	m->desc.entries        = m->entries;
+}
+
+// Only the images and the buffer written: the combined write's sampler
+// NULL.
+static void is_fill_immutable(is_run *r, crgpu_descriptor_set set) {
+	if (!set)
+		return;
+	crgpu_descriptor_image_info image   = {r->texture_view, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY};
+	crgpu_descriptor_buffer_info buffer = {r->out, 0, IS_OUT_BYTES};
+	crgpu_write_descriptor_set writes[3];
+	writes[0]             = is_write(set, 0, CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+	writes[0].image_info  = &image;
+	writes[1]             = is_write(set, 1, CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+	writes[1].buffer_info = &buffer;
+	writes[2]             = is_write(set, 4, CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+	writes[2].image_info  = &image;
+	crgpu_device_update_descriptor_sets(r->device, writes, 3);
+}
+
+static void is_expect_immutable(is_run *r, const float got[16], const char *what) {
+	is_expect_value(r, got, 0, IS_LEFT, what);
+	is_expect_value(r, got, 4, IS_LINEAR, what);
+	is_expect(r, got, 8, is_colours[CRGPU_BORDER_COLOR_OPAQUE_WHITE], what);
+}
+
+// Tests 3 and 4: the layout's samplers read back through two pipelines,
+// a set made again, then in set 1 beside a set 0 with a sampler written;
+// last, a SAMPLER write to the listed binding refused with the valid write
+// after it.
+static void is_test_immutable(is_run *r) {
+	is_immutable m;
+	is_immutable_init(&m);
+	crgpu_descriptor_set_layout layout = is_layout(r->device, m.bindings, 4, &m.desc.base, CR_SUCCESS, "immutable samplers");
+	// The descs are read during the call only.
+	memset(&m, 0xcd, sizeof(m));
+	crgpu_compute_pipeline first  = is_pipeline(r->device, r->immutable, &layout, 1, "immutable samplers, first");
+	crgpu_compute_pipeline second = is_pipeline(r->device, r->immutable, &layout, 1, "immutable samplers, second");
+	float got[16], other[16];
+
+	crgpu_descriptor_pool_reset(r->pool);
+	crgpu_descriptor_set set = is_set(r, layout);
+	is_fill_immutable(r, set);
+	is_dispatch(r, first, &set, 1, got, NULL);
+	is_expect_immutable(r, got, "immutable samplers, first pipeline");
+	is_dispatch(r, second, &set, 1, got, NULL);
+	is_expect_immutable(r, got, "immutable samplers, second pipeline");
+	crgpu_descriptor_pool_reset(r->pool);
+	set = is_set(r, layout);
+	is_fill_immutable(r, set);
+	is_dispatch(r, first, &set, 1, got, NULL);
+	is_expect_immutable(r, got, "immutable samplers, a set made again");
+
+	// Set 1, beside a set 0 whose point sampler is written.
+	crgpu_sampler_desc point_desc = is_sampler_desc(CRGPU_FILTER_NEAREST, CRGPU_ADDRESS_MODE_CLAMP_TO_EDGE, 0);
+	crgpu_sampler point           = NULL;
+	CHECK(crgpu_sampler_create(r->device, &point_desc, &point) == CR_SUCCESS);
+	const crgpu_descriptor_set_layout both[2] = {r->written, layout};
+	crgpu_compute_pipeline in_set1            = is_pipeline(r->device, r->set1, both, 2, "immutable samplers in set 1");
+	crgpu_descriptor_pool_reset(r->pool);
+	crgpu_descriptor_set sets[2] = {is_set(r, r->written), is_set(r, layout)};
+	is_fill(r, sets[0], r->texture_view, point);
+	is_fill_immutable(r, sets[1]);
+	is_dispatch(r, in_set1, sets, 2, got, NULL);
+	is_expect_value(r, got, 0, IS_LEFT, "set 0's written sampler beside set 1's");
+	is_expect_value(r, got, 4, IS_LINEAR, "set 1's linear sampler");
+	is_expect(r, got, 8, is_colours[CRGPU_BORDER_COLOR_OPAQUE_WHITE], "set 1's combined sampler");
+	is_expect_value(r, got, 12, IS_LEFT, "set 1's point sampler");
+
+	// A SAMPLER write to binding 2, then a valid write of the buffer to
+	// [other]: neither made, so the dispatch still writes [out] and
+	// [other] keeps the zeros is_prepare_images() wrote.
+	crgpu_descriptor_pool_reset(r->pool);
+	set = is_set(r, layout);
+	is_fill_immutable(r, set);
+	crgpu_descriptor_buffer_info to_other = {r->other, 0, IS_OUT_BYTES};
+	crgpu_write_descriptor_set refused[2];
+	refused[0]             = is_write(set, 2, CRGPU_DESCRIPTOR_TYPE_SAMPLER);
+	refused[0].sampler     = point;
+	refused[1]             = is_write(set, 1, CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+	refused[1].buffer_info = &to_other;
+	crgpu_device_update_descriptor_sets(r->device, refused, 2);
+	memset(other, 0xff, sizeof(other));
+	is_dispatch(r, first, &set, 1, got, other);
+	is_expect_immutable(r, got, "after a refused SAMPLER write");
+	is_expect_value(r, other, 0, 0.0f, "the write after a refused SAMPLER write");
+	is_expect_value(r, other, 8, 0.0f, "the write after a refused SAMPLER write");
+
+	crgpu_descriptor_pool_reset(r->pool);
+	crgpu_compute_pipeline_destroy(in_set1);
+	crgpu_sampler_destroy(point);
+	crgpu_compute_pipeline_destroy(second);
+	crgpu_compute_pipeline_destroy(first);
+	crgpu_descriptor_set_layout_destroy(layout);
+}
+
+static void is_expect_sampler(crgpu_device device, const crgpu_sampler_desc *desc, bool with_out, CR_RESULT want, const char *what) {
+	crgpu_sampler sampler = NULL;
+	const CR_RESULT got   = crgpu_sampler_create(device, desc, with_out ? &sampler : NULL);
+	if (got != want) {
+		fprintf(stderr, "  %s: %s, expected %s\n", what, cr_result_str(got), cr_result_str(want));
+		++failures;
+	}
+	if (want != CR_SUCCESS)
+		CHECK(sampler == NULL);
+	crgpu_sampler_destroy(sampler);
+}
+
+// Test 5: the refusals, each in the header's order, nothing made.
+static void is_test_refusals(is_run *r) {
+	const uint32_t failures_before = (uint32_t)failures;
+	is_immutable m;
+	is_immutable_init(&m);
+	crgpu_device device = r->device;
+
+	// The chain.
+	crgpu_sampler_desc stray = is_sampler_desc(CRGPU_FILTER_NEAREST, CRGPU_ADDRESS_MODE_CLAMP_TO_EDGE, 0);
+	m.desc.base.next         = &stray.base;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "a sampler desc chained after the immutable desc");
+	crgpu_descriptor_set_layout_immutable_samplers_desc twice = m.desc;
+	twice.base.next                                           = NULL;
+	m.desc.base.next                                          = &twice.base;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "the immutable desc twice");
+	m.desc.base.next = NULL;
+
+	// Earlier checks first: the output, the binding count, a binding's type.
+	{
+		crgpu_descriptor_set_layout_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type     = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC;
+		desc.base.next     = &m.desc.base;
+		desc.binding_count = 4;
+		for (uint32_t i = 0; i < 4; ++i)
+			desc.bindings[i] = m.bindings[i];
+		m.desc.entry_count = 0;
+		if (crgpu_descriptor_set_layout_create(device, &desc, NULL) != CR_RESULT_NULL_OUTPUT_PARAMETER)
+			CHECK(!"a NULL out_layout before entry_count 0");
+		m.desc.entry_count = 2;
+	}
+	crgpu_descriptor_binding_desc bad_type[4];
+	memcpy(bad_type, m.bindings, sizeof(bad_type));
+	bad_type[3].descriptor_type = 99;
+	m.entries[1].samplers       = NULL;
+	is_layout(device, bad_type, 4, &m.desc.base, CR_RESULT_GPU_CANNOT_RESOLVE_API_SPECIFIC_DESCRIPTOR_TYPE, "a bad binding type before the entries");
+	m.entries[1].samplers = m.samplers;
+
+	// The desc's own fields.
+	m.desc.entry_count = 0;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_DESC_INVALID_PARAMETERS, "entry_count 0");
+	m.desc.entry_count = 5;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_DESC_INVALID_PARAMETERS, "entry_count past binding_count");
+	m.desc.entry_count = 2;
+	m.desc.entries     = NULL;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_DESC_INVALID_PARAMETERS, "entries NULL");
+	m.desc.entries = m.entries;
+
+	// Each entry's binding, in order, before any sampler desc.
+	m.entries[0].binding = 3;
+	m.combined.border_color = 0;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING, "a binding not declared");
+	m.combined.border_color = CRGPU_BORDER_COLOR_OPAQUE_WHITE;
+	crgpu_descriptor_binding_desc with_uniform[5];
+	memcpy(with_uniform, m.bindings, sizeof(m.bindings));
+	with_uniform[4]      = is_binding(3, CRGPU_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1);
+	is_layout(device, with_uniform, 5, &m.desc.base, CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING, "a UNIFORM_BUFFER binding");
+	m.entries[0].binding = 0;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING, "a SAMPLED_IMAGE binding");
+	m.entries[0].binding = 2;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING, "a binding listed twice");
+	m.entries[0].binding  = 4;
+	m.entries[0].samplers = NULL;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_GPU_INVALID_IMMUTABLE_SAMPLER_BINDING, "samplers NULL");
+	m.entries[0].samplers = &m.combined;
+
+	// Each sampler desc, entry by entry and element by element: its base,
+	// then its fields.
+	m.samplers[1].base.type = 0;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_STRUCT_WRONG_TYPE, "a sampler desc of type 0");
+	m.samplers[1].base.type = CR_STRUCT_TYPE_GPU_SAMPLER_DESC;
+	m.samplers[1].base.next = &stray.base;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_STRUCT_UNKNOWN_IN_CHAIN, "a sampler desc with a chain");
+	m.samplers[1].base.next = NULL;
+	m.combined.border_color = 0;
+	m.samplers[1].base.type = 0;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_GPU_INVALID_BORDER_COLOR, "border colour 0 in entry 0 before entry 1's type");
+	m.samplers[1].base.type = CR_STRUCT_TYPE_GPU_SAMPLER_DESC;
+	m.combined.border_color = 4;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_GPU_INVALID_BORDER_COLOR, "border colour 4");
+	m.combined.border_color = CRGPU_BORDER_COLOR_OPAQUE_WHITE;
+	m.samplers[0].address_mode_w = CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER;
+	is_layout(device, m.bindings, 4, &m.desc.base, CR_RESULT_GPU_INVALID_BORDER_COLOR, "the border along W alone, colour 0");
+	m.samplers[0].address_mode_w = CRGPU_ADDRESS_MODE_CLAMP_TO_EDGE;
+	// And the layout made right, so each refusal above was its own.
+	crgpu_descriptor_set_layout made = is_layout(device, m.bindings, 4, &m.desc.base, CR_SUCCESS, "the refusals' layout made right");
+	crgpu_descriptor_set_layout_destroy(made);
+
+	// crgpu_sampler_create(): the output first, then the colour where an
+	// address mode asks for the border, and only there.
+	crgpu_sampler_desc s = is_sampler_desc(CRGPU_FILTER_NEAREST, CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER, 0);
+	is_expect_sampler(device, &s, false, CR_RESULT_NULL_OUTPUT_PARAMETER, "a NULL out_sampler before border colour 0");
+	is_expect_sampler(device, &s, true, CR_RESULT_GPU_INVALID_BORDER_COLOR, "a sampler, border colour 0");
+	s.border_color = 4;
+	is_expect_sampler(device, &s, true, CR_RESULT_GPU_INVALID_BORDER_COLOR, "a sampler, border colour 4");
+	s = is_sampler_desc(CRGPU_FILTER_NEAREST, CRGPU_ADDRESS_MODE_REPEAT, 0);
+	s.address_mode_v = CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER;
+	is_expect_sampler(device, &s, true, CR_RESULT_GPU_INVALID_BORDER_COLOR, "a sampler, the border along V alone, colour 0");
+	s.address_mode_v = CRGPU_ADDRESS_MODE_CLAMP_TO_EDGE;
+	s.border_color   = 99;
+	is_expect_sampler(device, &s, true, CR_SUCCESS, "a sampler with no border, its colour not read");
+	printf("crgpu_objects_test: immutable samplers: refusals, %u wrong\n", (unsigned)failures - failures_before);
+}
+
+static crgpu_image is_make_depth(crgpu_device device) {
+	crgpu_image_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type                       = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	desc.usage                           = CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT | CRGPU_IMAGE_USAGE_SAMPLED;
+	desc.type                            = CRGPU_IMAGE_TYPE_2D;
+	desc.format                          = CRGPU_FORMAT_D32_FLOAT;
+	desc.clear_value.format              = CRGPU_FORMAT_D32_FLOAT;
+	desc.clear_value.depth_stencil.depth = 0.25f;
+	desc.width                           = 2;
+	desc.height                          = 2;
+	desc.depth                           = 1;
+	desc.array_layers                    = 1;
+	desc.mip_levels                      = 1;
+	desc.debug_name                      = "immutable samplers' depth";
+	crgpu_image image                    = NULL;
+	CHECK(crgpu_image_create(device, &desc, &image) == CR_SUCCESS);
+	return image;
+}
+
+// The texture's texels uploaded and the depth cleared, both left in
+// SHADER_READ_ONLY; [other] filled with zeros (a new buffer's contents are
+// undefined).
+static void is_prepare_images(is_run *r) {
+	uint64_t row_pitch = 0, total = 0;
+	crgpu_image_get_buffer_copy_size(r->texture, 0, &row_pitch, &total);
+	uint8_t texels[1024];
+	if (!row_pitch || total > sizeof(texels)) {
+		CHECK(!"the immutable samplers' texture fits its upload");
+		return;
+	}
+	memset(texels, 0, sizeof(texels));
+	for (uint32_t y = 0; y < 2; ++y)
+		for (uint32_t x = 0; x < 2; ++x)
+			memset(texels + y * row_pitch + x * 4, x == 0 ? 51 : 153, 4);
+	crgpu_buffer upload = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, total, texels);
+	if (!upload)
+		return;
+	CHECK(crgpu_command_allocator_reset(r->allocator) == CR_SUCCESS);
+	crgpu_command_list_begin(r->cmd);
+	crgpu_command_list_image_barrier(r->cmd, r->texture, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+	crgpu_image_buffer_copy_desc copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.buffer_row_length = (uint32_t)(row_pitch / 4);
+	copy.array_layer_count = 1;
+	copy.width             = 2;
+	copy.height            = 2;
+	copy.depth             = 1;
+	CHECK(crgpu_command_list_copy_buffer_to_image(r->cmd, upload, r->texture, &copy) == CR_SUCCESS);
+	crgpu_command_list_image_barrier(r->cmd, r->texture, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
+	crgpu_command_list_image_barrier(r->cmd, r->depth, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                         = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.depth_attachment.image_view       = r->depth_view;
+	pass.depth_attachment.depth_load_op    = CRGPU_LOAD_OP_CLEAR;
+	pass.depth_attachment.depth_store_op   = CRGPU_STORE_OP_STORE;
+	pass.depth_attachment.stencil_load_op  = CRGPU_LOAD_OP_DONT_CARE;
+	pass.depth_attachment.stencil_store_op = CRGPU_STORE_OP_DONT_CARE;
+	pass.depth_attachment.clear_depth      = 0.25f;
+	pass.width                             = 2;
+	pass.height                            = 2;
+	crgpu_command_list_begin_rendering(r->cmd, &pass);
+	crgpu_command_list_end_rendering(r->cmd);
+	crgpu_command_list_image_barrier(r->cmd, r->depth, CRGPU_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
+	is_buffer_barrier(r->cmd, r->other, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+	crgpu_command_list_copy_buffer(r->cmd, r->zeros, r->other, 0, 0, IS_OUT_BYTES);
+	is_buffer_barrier(r->cmd, r->other, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_COMMON);
+	crgpu_command_list_end(r->cmd);
+	CHECK(crgpu_command_queue_submit_lists(r->queue, &r->cmd, 1) == CR_SUCCESS);
+	crgpu_command_queue_wait_idle(r->queue);
+	crgpu_buffer_destroy(upload);
+}
+
+// Card S90 on one adapter: the border colours, a comparison at the border,
+// a layout's own samplers in set 0 and set 1, and the refusals.
+static void test_immutable_samplers(crgpu_adapter adapter) {
+	is_run r;
+	memset(&r, 0, sizeof(r));
+	crgpu_device_desc device_desc;
+	memset(&device_desc, 0, sizeof(device_desc));
+	device_desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	device_desc.direct_queue_count = 1;
+	device_desc.max_descriptors    = 64;
+	device_desc.max_samplers       = 32;
+	device_desc.debug_name         = "crgpu_objects_test immutable samplers";
+	CHECK(crgpu_device_create(adapter, &device_desc, &r.device) == CR_SUCCESS);
+	if (!r.device)
+		return;
+	CHECK(crgpu_command_queue_get(r.device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &r.queue) == CR_SUCCESS);
+	crgpu_command_allocator_desc allocator_desc;
+	memset(&allocator_desc, 0, sizeof(allocator_desc));
+	allocator_desc.base.type = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	allocator_desc.type      = CRGPU_COMMAND_LIST_TYPE_DIRECT;
+	CHECK(crgpu_command_allocator_create(r.device, &allocator_desc, &r.allocator) == CR_SUCCESS);
+	if (r.allocator)
+		CHECK(crgpu_command_list_create(r.allocator, &r.cmd) == CR_SUCCESS);
+	r.border    = make_module(r.device, &crgpu_test_objects_border_comp, "border");
+	r.compare   = make_module(r.device, &crgpu_test_objects_border_compare_comp, "border compare");
+	r.immutable = make_module(r.device, &crgpu_test_objects_immutable_comp, "immutable samplers");
+	r.set1      = make_module(r.device, &crgpu_test_objects_immutable_set1_comp, "immutable samplers in set 1");
+	r.texture   = make_image(r.device, NULL, CRGPU_IMAGE_USAGE_SAMPLED | CRGPU_IMAGE_USAGE_TRANSFER_DST, CRGPU_FORMAT_R8G8B8A8_UNORM, 2, 2,
+	                         "immutable samplers' texture");
+	r.texture_view = make_image_view(r.texture, CRGPU_IMAGE_ASPECT_COLOR);
+	r.depth        = is_make_depth(r.device);
+	r.depth_view   = make_image_view(r.depth, CRGPU_IMAGE_ASPECT_DEPTH);
+	static const uint8_t zeros[2 * IS_OUT_BYTES] = {0};
+	r.out      = make_buffer(r.device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE | CRGPU_BUFFER_USAGE_TRANSFER_SRC | CRGPU_BUFFER_USAGE_TRANSFER_DST,
+	                         IS_OUT_BYTES, NULL);
+	r.other    = make_buffer(r.device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE | CRGPU_BUFFER_USAGE_TRANSFER_SRC | CRGPU_BUFFER_USAGE_TRANSFER_DST,
+	                         IS_OUT_BYTES, NULL);
+	r.zeros    = make_buffer(r.device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, IS_OUT_BYTES, zeros);
+	r.readback = make_buffer(r.device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, 2 * IS_OUT_BYTES, NULL);
+	crgpu_descriptor_pool_desc pool_desc;
+	memset(&pool_desc, 0, sizeof(pool_desc));
+	pool_desc.base.type                     = CR_STRUCT_TYPE_GPU_DESCRIPTOR_POOL_DESC;
+	pool_desc.max_sets                      = 2;
+	pool_desc.pool_sizes[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	pool_desc.pool_sizes[0].count           = 2;
+	pool_desc.pool_sizes[1].descriptor_type = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	pool_desc.pool_sizes[1].count           = 2;
+	pool_desc.pool_sizes[2].descriptor_type = CRGPU_DESCRIPTOR_TYPE_SAMPLER;
+	pool_desc.pool_sizes[2].count           = 3;
+	pool_desc.pool_sizes[3].descriptor_type = CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	pool_desc.pool_sizes[3].count           = 1;
+	pool_desc.pool_size_count               = 4;
+	pool_desc.debug_name                    = "immutable samplers";
+	CHECK(crgpu_descriptor_pool_create(r.device, &pool_desc, &r.pool) == CR_SUCCESS);
+	crgpu_descriptor_binding_desc written[3];
+	is_written_bindings(written);
+	r.written = is_layout(r.device, written, 3, NULL, CR_SUCCESS, "a written sampler");
+
+	if (r.cmd && r.border && r.compare && r.immutable && r.set1 && r.texture_view && r.depth_view && r.out && r.other && r.zeros && r.readback &&
+	    r.pool && r.written) {
+		is_prepare_images(&r);
+		is_test_border_colours(&r);
+		is_test_border_compare(&r);
+		is_test_immutable(&r);
+		CHECK(r.wrong == 0);
+		printf("crgpu_objects_test: immutable samplers: border colours, a comparison at the border, a layout's own samplers in set 0 and 1, "
+		       "%u wrong\n",
+		       r.wrong);
+		is_test_refusals(&r);
+	} else {
+		CHECK(!"the immutable samplers' objects were made");
+	}
+
+	crgpu_descriptor_set_layout_destroy(r.written);
+	crgpu_descriptor_pool_destroy(r.pool);
+	crgpu_buffer_destroy(r.readback);
+	crgpu_buffer_destroy(r.zeros);
+	crgpu_buffer_destroy(r.other);
+	crgpu_buffer_destroy(r.out);
+	crgpu_image_view_destroy(r.depth_view);
+	crgpu_image_destroy(r.depth);
+	crgpu_image_view_destroy(r.texture_view);
+	crgpu_image_destroy(r.texture);
+	crgpu_shader_module_destroy(r.set1);
+	crgpu_shader_module_destroy(r.immutable);
+	crgpu_shader_module_destroy(r.compare);
+	crgpu_shader_module_destroy(r.border);
+	crgpu_command_list_destroy(r.cmd);
+	crgpu_command_allocator_destroy(r.allocator);
+	crgpu_device_destroy(r.device);
 }
 
 // ---- Vertex and index binds by buffer, offset and size (card S97) ----------
@@ -12621,6 +14810,1469 @@ done:
 
 #endif // CRGPU_EXT_RAY_QUERY
 
+// ---- Draws and dispatches checked (cards S55 and S56) -----------------------
+//
+// crgpu_draw_dispatch_checks_draft.h's tests 1 to 8 and 12, each case by the
+// draft's name: objects_draw_refusals, objects_draw_events,
+// objects_dispatch_refusals, objects_dispatch_events,
+// objects_dispatch_indirect_pipeline, objects_mesh_refusals,
+// objects_draw_indirect_refusals, objects_zero_counts and
+// objects_clear_record (test 10, objects_record_measure, is
+// tests/crgpu_record_measure.c, by hand). A 4 x 4 target cleared to 0 in
+// every pass; a refused draw is the full quad, which would cover every
+// pixel, and what a case draws after it to show the list still records is
+// pixel 0's quad alone. A refused dispatch is the group counter's (2, 1, 1),
+// and what follows it one group, so the counter reads 1. A call that isn't
+// refused as the case expects leaves its list unsubmitted: what it recorded
+// is invalid, and the case has already failed.
+
+#define DD_SIZE 4u
+#define DD_PIXELS (DD_SIZE * DD_SIZE)
+#define DD_QUAD 6u
+#define DD_ALL 0xFFFFu
+#define DD_ARGS_BYTES 64u
+#define DD_BIG_ARGS_BYTES 128u
+#define DD_VERTICES_FLOATS (DD_QUAD * (1u + DD_PIXELS) * 4u)
+
+typedef enum dd_kind {
+	DD_DRAW,
+	DD_DRAW_INDEXED,
+	DD_DRAW_INSTANCED,
+	DD_DRAW_INDEXED_INSTANCED,
+	DD_DRAW_INDIRECT,
+	DD_DRAW_INDEXED_INDIRECT,
+	DD_KINDS,
+} dd_kind;
+
+static const char *const dd_kind_names[DD_KINDS] = {"draw", "draw_indexed", "draw_instanced", "draw_indexed_instanced", "draw_indirect",
+                                                    "draw_indexed_indirect"};
+
+static bool dd_indexed(dd_kind kind) {
+	return kind == DD_DRAW_INDEXED || kind == DD_DRAW_INDEXED_INSTANCED || kind == DD_DRAW_INDEXED_INDIRECT;
+}
+
+typedef struct dd_run {
+	crgpu_device device;
+	CRGPU_FEATURES features;
+	uint32_t max_draw_count; // 1 without CRGPU_FEATURE_MULTI_DRAW_INDIRECT
+	crgpu_command_queue queue;
+	crgpu_command_allocator allocator, compute_allocator, copy_allocator, bundle_allocator;
+	crgpu_command_list cmd, compute_cmd, copy_cmd, bundle;
+	crgpu_graphics_pipeline vertex, meshed;
+	crgpu_compute_pipeline count;
+	crgpu_descriptor_set_layout layout;
+	crgpu_descriptor_pool pool;
+	crgpu_descriptor_set set;
+	crgpu_shader_module modules[4]; // clip vertex, clip fragment, clip mesh, the counter
+	// vertices: the full quad, then pixel k's quad at 6 + 6k. indices: 0 to
+	// 5. args: four full-quad draws at 0, 16, 32, 48. iargs: three indexed
+	// full-quad draws at 0, 20, 40. big_args: pixels 1, 6 and 11 at
+	// stride 32. dargs: dispatches {2, 1, 1} at 0, {0, 1, 1} at 12.
+	// storage: of usage STORAGE alone. start: the counter's 0.
+	crgpu_buffer vertices, indices, args, iargs, big_args, dargs, storage, start, words, words_readback, pixels_readback, copy_src,
+	    copy_dst;
+	// The count draws' (card S91). cargs: pixels 0 to 3 at stride 16.
+	// icargs: the same, indexed, at stride 20. cargs32: pixels 0 to 3 at
+	// stride 32, the caller's bytes between, then a count of 3 at 128.
+	// counts: 9 at 0, 0 at 4, 2 at 8, in 14 bytes. words (above) also
+	// takes CRGPU_BUFFER_USAGE_INDIRECT, the counter read as a count.
+	crgpu_buffer cargs, icargs, cargs32, counts;
+	crgpu_image target, blit_src;
+	crgpu_image_view target_view, blit_src_view;
+	crgpu_vertex_buffer_binding binding;
+	uint64_t row_pitch, total;
+#if CRGPU_EXT_RAY_QUERY
+	crgpu_buffer rq_vertices, rq_scratch;
+	crgpu_acceleration_structure rq_bottom;
+	crgpu_acceleration_structure_geometry rq_geometry;
+	crgpu_acceleration_structure_inputs rq_inputs;
+#endif
+	const char *name;
+	uint32_t cases;
+} dd_run;
+
+static const float dd_white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+// Begins [list] after resetting [allocator]; the counter's word to 0 and in
+// UNORDERED_ACCESS, the target in COLOR_ATTACHMENT_OPTIMAL.
+static crgpu_command_list dd_open(dd_run *r, crgpu_command_allocator allocator, crgpu_command_list list) {
+	CHECK(crgpu_command_allocator_reset(allocator) == CR_SUCCESS);
+	crgpu_command_list_begin(list);
+	di_buffer_barrier(list, r->words, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+	crgpu_command_list_copy_buffer(list, r->start, r->words, 0, 0, sizeof(uint32_t));
+	di_buffer_barrier(list, r->words, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+	crgpu_command_list_image_barrier_view(list, r->target_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	return list;
+}
+
+static void dd_viewport(crgpu_command_list cmd) {
+	CRGPU_VIEWPORT v     = {0.0f, 0.0f, (float)DD_SIZE, (float)DD_SIZE, 0.0f, 1.0f};
+	CRGPU_SCISSOR_RECT s = {0.0f, 0.0f, (float)DD_SIZE, (float)DD_SIZE};
+	crgpu_command_list_set_viewports(cmd, 0, 1, &v);
+	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &s);
+}
+
+// A pass over the target, cleared to 0 or loaded, its viewport and scissor
+// rectangle set unless it executes bundles (the caller sets them then).
+static void dd_pass(dd_run *r, crgpu_command_list cmd, bool clear, bool bundles) {
+	crgpu_rendering_begin_desc pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.base.type                       = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+	pass.color_attachments[0].image_view = r->target_view;
+	pass.color_attachments[0].load_op    = clear ? CRGPU_LOAD_OP_CLEAR : CRGPU_LOAD_OP_LOAD;
+	pass.color_attachments[0].store_op   = CRGPU_STORE_OP_STORE;
+	pass.color_attachment_count          = 1;
+	pass.width                           = DD_SIZE;
+	pass.height                          = DD_SIZE;
+	pass.will_execute_bundles            = bundles;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	dd_viewport(cmd);
+}
+
+// The vertex pipeline, its vertices and its colour.
+static void dd_bind(dd_run *r, crgpu_command_list cmd) {
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->vertex);
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &r->binding);
+	crgpu_command_list_push_graphics_constants(cmd, r->vertex, 0, sizeof(dd_white), dd_white);
+}
+
+static void dd_bind_count(dd_run *r, crgpu_command_list cmd) {
+	crgpu_command_list_bind_compute_pipeline(cmd, r->count);
+	crgpu_command_list_bind_compute_descriptor_sets(cmd, r->count, 0, &r->set, 1);
+}
+
+// Pixel 0's quad, by a direct draw: accepted.
+static void dd_draw_pixel0(crgpu_command_list cmd) { CHECK(crgpu_command_list_draw(cmd, DD_QUAD, DD_QUAD) == CR_SUCCESS); }
+
+// One draw of [kind] over the full quad: the arguments at 0 for an indirect
+// kind, one draw at the tight stride.
+static CR_RESULT dd_draw(dd_run *r, crgpu_command_list cmd, dd_kind kind) {
+	switch (kind) {
+	case DD_DRAW:
+		return crgpu_command_list_draw(cmd, DD_QUAD, 0);
+	case DD_DRAW_INDEXED:
+		return crgpu_command_list_draw_indexed(cmd, DD_QUAD, 0, 0);
+	case DD_DRAW_INSTANCED:
+		return crgpu_command_list_draw_instanced(cmd, DD_QUAD, 1, 0, 0);
+	case DD_DRAW_INDEXED_INSTANCED:
+		return crgpu_command_list_draw_indexed_instanced(cmd, DD_QUAD, 1, 0, 0, 0);
+	case DD_DRAW_INDIRECT:
+		return crgpu_command_list_draw_indirect(cmd, r->args, 0, 1, sizeof(crgpu_draw_indirect_args));
+	case DD_DRAW_INDEXED_INDIRECT:
+		return crgpu_command_list_draw_indexed_indirect(cmd, r->iargs, 0, 1, sizeof(crgpu_draw_indexed_indirect_args));
+	default:
+		return CR_RESULT_GPU_INVALID_COMMAND_LIST;
+	}
+}
+
+// Ends [cmd], submits it on [queue] and waits; the counter and the target's
+// pixels copied out first ([pixels]: only after a pass cleared it).
+static void dd_close(dd_run *r, crgpu_command_list cmd, bool pixels) {
+	di_buffer_barrier(cmd, r->words, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+	crgpu_command_list_copy_buffer(cmd, r->words, r->words_readback, 0, 0, sizeof(uint32_t));
+	if (pixels) {
+		crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		crgpu_image_buffer_copy_desc copy;
+		memset(&copy, 0, sizeof(copy));
+		copy.buffer_row_length = (uint32_t)(r->row_pitch / 4);
+		copy.array_layer_count = 1;
+		copy.width             = DD_SIZE;
+		copy.height            = DD_SIZE;
+		copy.depth             = 1;
+		CHECK(crgpu_command_list_copy_image_to_buffer(cmd, r->target, r->pixels_readback, &copy) == CR_SUCCESS);
+	}
+	crgpu_command_list_end(cmd);
+	CHECK(crgpu_command_queue_submit_lists(r->queue, &cmd, 1) == CR_SUCCESS);
+	crgpu_command_queue_wait_idle(r->queue);
+}
+
+// A list left unsubmitted: what it recorded is not to be run.
+static void dd_drop(crgpu_command_list cmd) { crgpu_command_list_end(cmd); }
+
+// The pixels drawn, a bit each (pixel k at (k % 4, k / 4)).
+static uint32_t dd_mask(dd_run *r) {
+	void *mapped = NULL;
+	CHECK(crgpu_buffer_map(r->pixels_readback, 0, r->total, &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return 0xFFFFFFFFu;
+	CHECK(crgpu_buffer_invalidate(r->pixels_readback, 0, r->total) == CR_SUCCESS);
+	uint32_t mask = 0;
+	for (uint32_t k = 0; k < DD_PIXELS; ++k) {
+		const uint8_t *p = (const uint8_t *)mapped + (size_t)(k / DD_SIZE) * r->row_pitch + (size_t)(k % DD_SIZE) * 4;
+		if (p[3] >= 128)
+			mask |= 1u << k;
+	}
+	crgpu_buffer_unmap(r->pixels_readback);
+	return mask;
+}
+
+static uint32_t dd_counter(dd_run *r) {
+	void *mapped   = NULL;
+	uint32_t value = 0xFFFFFFFFu;
+	CHECK(crgpu_buffer_map(r->words_readback, 0, sizeof(uint32_t), &mapped) == CR_SUCCESS);
+	if (!mapped)
+		return value;
+	CHECK(crgpu_buffer_invalidate(r->words_readback, 0, sizeof(uint32_t)) == CR_SUCCESS);
+	memcpy(&value, mapped, sizeof(value));
+	crgpu_buffer_unmap(r->words_readback);
+	return value;
+}
+
+// [got] is [want]; false (and said) when it isn't.
+static bool dd_is(CR_RESULT got, CR_RESULT want, const char *test, const char *what) {
+	if (got == want)
+		return true;
+	fprintf(stderr, "  %s: %s: %s, expected %s\n", test, what, cr_result_str(got), cr_result_str(want));
+	++failures;
+	return false;
+}
+
+static bool dd_mask_is(dd_run *r, uint32_t want, const char *test, const char *what) {
+	const uint32_t got = dd_mask(r);
+	if (got == want)
+		return true;
+	fprintf(stderr, "  %s: %s: pixels 0x%04X drawn, expected 0x%04X\n", test, what, got, want);
+	++failures;
+	return false;
+}
+
+static bool dd_counter_is(dd_run *r, uint32_t want, const char *test, const char *what) {
+	const uint32_t got = dd_counter(r);
+	if (got == want)
+		return true;
+	fprintf(stderr, "  %s: %s: the counter is %u, expected %u\n", test, what, got, want);
+	++failures;
+	return false;
+}
+
+// What a refused draw finds bound.
+typedef enum dd_bound {
+	DD_NULL_LIST,   // all bound, the call given NULL
+	DD_OUTSIDE,     // all bound in a pass, then the pass ended
+	DD_NO_PIPELINE, // vertices, index buffer, no pipeline
+	DD_MESH,        // the mesh pipeline bound
+	DD_NO_INDEX,    // the pipeline, no index buffer since the list began
+	DD_BAD_INDEX,   // the pipeline, an index buffer call that recorded nothing (R8_UINT)
+	DD_ALL_BOUND,   // everything: accepted
+} dd_bound;
+
+// One draw of [kind] in the DIRECT list with what [setup] leaves bound.
+static void dd_draw_case(dd_run *r, dd_kind kind, dd_bound setup, CR_RESULT want, const char *what) {
+	const char *test       = "objects_draw_refusals";
+	crgpu_command_list cmd = dd_open(r, r->allocator, r->cmd);
+	if (setup != DD_NO_INDEX && setup != DD_BAD_INDEX)
+		crgpu_command_list_set_index_buffer(cmd, r->indices, 0, DD_QUAD * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT);
+	if (setup == DD_BAD_INDEX)
+		crgpu_command_list_set_index_buffer(cmd, r->indices, 0, DD_QUAD * sizeof(uint16_t), CRGPU_FORMAT_R8_UINT);
+	dd_pass(r, cmd, true, false);
+	if (setup == DD_MESH) {
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->meshed);
+	} else if (setup == DD_NO_PIPELINE) {
+		crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &r->binding);
+	} else {
+		dd_bind(r, cmd);
+	}
+	if (setup == DD_OUTSIDE)
+		crgpu_command_list_end_rendering(cmd);
+	const CR_RESULT got = dd_draw(r, setup == DD_NULL_LIST ? NULL : cmd, kind);
+	if (setup != DD_OUTSIDE)
+		crgpu_command_list_end_rendering(cmd);
+	++r->cases;
+	char label[160];
+	snprintf(label, sizeof(label), "%s, %s (%s)", dd_kind_names[kind], what, r->name);
+	if (!dd_is(got, want, test, label)) {
+		dd_drop(cmd);
+		return;
+	}
+	dd_close(r, cmd, true);
+	dd_mask_is(r, want == CR_SUCCESS ? DD_ALL : 0u, test, label);
+}
+
+// A call on a list of the wrong type, its code alone: nothing there can draw
+// or dispatch, so there is nothing to read back.
+static void dd_list_type(dd_run *r, crgpu_command_allocator allocator, crgpu_command_list list, bool bundle, const char *what) {
+	if (!list)
+		return;
+	CHECK(crgpu_command_allocator_reset(allocator) == CR_SUCCESS);
+	if (bundle) {
+		crgpu_bundle_inheritance_desc inherit;
+		memset(&inherit, 0, sizeof(inherit));
+		inherit.base.type                   = CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC;
+		inherit.color_attachment_formats[0] = CRGPU_FORMAT_R8G8B8A8_UNORM;
+		inherit.color_attachment_count      = 1;
+		inherit.depth_format                = CRGPU_FORMAT_UNKNOWN;
+		inherit.viewport                    = (CRGPU_VIEWPORT){0.0f, 0.0f, (float)DD_SIZE, (float)DD_SIZE, 0.0f, 1.0f};
+		inherit.scissor_rect                = (CRGPU_SCISSOR_RECT){0.0f, 0.0f, (float)DD_SIZE, (float)DD_SIZE};
+		crgpu_command_list_begin_bundle(list, &inherit);
+	} else {
+		crgpu_command_list_begin(list);
+	}
+	const CR_RESULT type = CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE;
+	char label[160];
+	if (!bundle) {
+		for (uint32_t k = 0; k < DD_KINDS; ++k) {
+			snprintf(label, sizeof(label), "%s on %s (%s)", dd_kind_names[k], what, r->name);
+			dd_is(dd_draw(r, list, (dd_kind)k), type, "objects_draw_refusals", label);
+			++r->cases;
+		}
+	}
+	if (allocator != r->compute_allocator) {
+		snprintf(label, sizeof(label), "dispatch on %s (%s)", what, r->name);
+		dd_is(crgpu_command_list_dispatch(list, 2, 1, 1), type, "objects_dispatch_refusals", label);
+		++r->cases;
+	}
+#if CRGPU_EXT_MESH_SHADING
+	if (r->features & CRGPU_FEATURE_MESH_SHADING) {
+		snprintf(label, sizeof(label), "dispatch_mesh on %s (%s)", what, r->name);
+		dd_is(crgpu_command_list_dispatch_mesh(list, 1, 1, 1), type, "objects_mesh_refusals", label);
+		++r->cases;
+	}
+#endif
+	crgpu_command_list_end(list);
+}
+
+// Test 1.
+static void dd_test_draw_refusals(dd_run *r) {
+	for (uint32_t k = 0; k < DD_KINDS; ++k) {
+		const dd_kind kind = (dd_kind)k;
+		dd_draw_case(r, kind, DD_NULL_LIST, CR_RESULT_GPU_INVALID_COMMAND_LIST, "cmd NULL");
+		dd_draw_case(r, kind, DD_OUTSIDE, CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING, "outside a pass");
+		dd_draw_case(r, kind, DD_NO_PIPELINE, CR_RESULT_GPU_NO_GRAPHICS_PIPELINE, "no pipeline");
+		if (r->meshed)
+			dd_draw_case(r, kind, DD_MESH, CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND, "a mesh pipeline bound");
+		if (dd_indexed(kind)) {
+			dd_draw_case(r, kind, DD_NO_INDEX, CR_RESULT_GPU_NO_INDEX_BUFFER, "no index buffer");
+			dd_draw_case(r, kind, DD_BAD_INDEX, CR_RESULT_GPU_NO_INDEX_BUFFER, "an R8_UINT index buffer, which records nothing");
+		}
+		dd_draw_case(r, kind, DD_ALL_BOUND, CR_SUCCESS, "everything bound");
+	}
+	dd_list_type(r, r->copy_allocator, r->copy_cmd, false, "a COPY list");
+	dd_list_type(r, r->compute_allocator, r->compute_cmd, false, "a COMPUTE list");
+	if (!r->copy_cmd)
+		printf("crgpu_objects_test: draw checks: no room for a compute and a copy queue, their list types' cases skipped (%s)\n", r->name);
+	printf("crgpu_objects_test: objects_draw_refusals: every draw refused in order, nothing drawn, and accepted with all bound (%s)\n", r->name);
+}
+
+// Test 2: the events a draw's state ends at.
+static void dd_test_draw_events(dd_run *r) {
+	const char *test = "objects_draw_events";
+	char label[160];
+	// A pipeline bound in an earlier pass.
+	crgpu_command_list cmd = dd_open(r, r->allocator, r->cmd);
+	dd_pass(r, cmd, true, false);
+	dd_bind(r, cmd);
+	crgpu_command_list_end_rendering(cmd);
+	dd_pass(r, cmd, true, false);
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &r->binding);
+	snprintf(label, sizeof(label), "a pipeline bound in an earlier pass (%s)", r->name);
+	if (dd_is(crgpu_command_list_draw(cmd, DD_QUAD, 0), CR_RESULT_GPU_NO_GRAPHICS_PIPELINE, test, label)) {
+		dd_bind(r, cmd);
+		dd_draw_pixel0(cmd);
+		crgpu_command_list_end_rendering(cmd);
+		dd_close(r, cmd, true);
+		dd_mask_is(r, 1u, test, label);
+	} else {
+		crgpu_command_list_end_rendering(cmd);
+		dd_drop(cmd);
+	}
+	// A pipeline bound outside any pass, then a pass.
+	cmd = dd_open(r, r->allocator, r->cmd);
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->vertex);
+	dd_pass(r, cmd, true, false);
+	crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &r->binding);
+	snprintf(label, sizeof(label), "a pipeline bound outside any pass (%s)", r->name);
+	if (dd_is(crgpu_command_list_draw(cmd, DD_QUAD, 0), CR_RESULT_GPU_NO_GRAPHICS_PIPELINE, test, label)) {
+		dd_bind(r, cmd);
+		dd_draw_pixel0(cmd);
+		crgpu_command_list_end_rendering(cmd);
+		dd_close(r, cmd, true);
+		dd_mask_is(r, 1u, test, label);
+	} else {
+		crgpu_command_list_end_rendering(cmd);
+		dd_drop(cmd);
+	}
+	// A compute bind inside the pass records nothing: the draw after it is
+	// accepted and draws with the graphics pipeline.
+	cmd = dd_open(r, r->allocator, r->cmd);
+	dd_pass(r, cmd, true, false);
+	dd_bind(r, cmd);
+	crgpu_command_list_bind_compute_pipeline(cmd, r->count);
+	snprintf(label, sizeof(label), "a compute bind inside the pass (%s)", r->name);
+	if (dd_is(crgpu_command_list_draw(cmd, DD_QUAD, 0), CR_SUCCESS, test, label)) {
+		crgpu_command_list_end_rendering(cmd);
+		dd_close(r, cmd, true);
+		dd_mask_is(r, DD_ALL, test, label);
+	} else {
+		crgpu_command_list_end_rendering(cmd);
+		dd_drop(cmd);
+	}
+#if CRGPU_EXT_BUNDLES
+	// A bundle executed: the pipeline and the index buffer end. The bundle
+	// draws pixel 15; the refused draws would cover every pixel; a later
+	// pass draws pixel 0 by index once both are bound again.
+	if (r->bundle) {
+		CHECK(crgpu_command_allocator_reset(r->bundle_allocator) == CR_SUCCESS);
+		crgpu_bundle_inheritance_desc inherit;
+		memset(&inherit, 0, sizeof(inherit));
+		inherit.base.type                   = CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC;
+		inherit.color_attachment_formats[0] = CRGPU_FORMAT_R8G8B8A8_UNORM;
+		inherit.color_attachment_count      = 1;
+		inherit.depth_format                = CRGPU_FORMAT_UNKNOWN;
+		inherit.viewport                    = (CRGPU_VIEWPORT){0.0f, 0.0f, (float)DD_SIZE, (float)DD_SIZE, 0.0f, 1.0f};
+		inherit.scissor_rect                = (CRGPU_SCISSOR_RECT){0.0f, 0.0f, (float)DD_SIZE, (float)DD_SIZE};
+		crgpu_command_list_begin_bundle(r->bundle, &inherit);
+		dd_bind(r, r->bundle);
+		CHECK(crgpu_command_list_draw(r->bundle, DD_QUAD, DD_QUAD * (1 + 15)) == CR_SUCCESS);
+		crgpu_command_list_end(r->bundle);
+		cmd = dd_open(r, r->allocator, r->cmd);
+		crgpu_command_list_set_index_buffer(cmd, r->indices, 0, DD_QUAD * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT);
+		dd_pass(r, cmd, true, true);
+		dd_bind(r, cmd);
+		crgpu_command_list_execute_bundle(cmd, r->bundle);
+		snprintf(label, sizeof(label), "a draw after a bundle (%s)", r->name);
+		bool refused = dd_is(crgpu_command_list_draw(cmd, DD_QUAD, 0), CR_RESULT_GPU_NO_GRAPHICS_PIPELINE, test, label);
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->vertex);
+		snprintf(label, sizeof(label), "an indexed draw after a bundle, the pipeline bound again (%s)", r->name);
+		refused = dd_is(crgpu_command_list_draw_indexed(cmd, DD_QUAD, 0, 0), CR_RESULT_GPU_NO_INDEX_BUFFER, test, label) && refused;
+		crgpu_command_list_end_rendering(cmd);
+		if (refused) {
+			dd_pass(r, cmd, false, false);
+			dd_bind(r, cmd);
+			snprintf(label, sizeof(label), "an indexed draw in the next pass, the index buffer not bound again (%s)", r->name);
+			refused = dd_is(crgpu_command_list_draw_indexed(cmd, DD_QUAD, 0, 0), CR_RESULT_GPU_NO_INDEX_BUFFER, test, label);
+			crgpu_command_list_set_index_buffer(cmd, r->indices, 0, DD_QUAD * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT);
+			CHECK(crgpu_command_list_draw_indexed(cmd, DD_QUAD, 0, (int32_t)DD_QUAD) == CR_SUCCESS);
+			crgpu_command_list_end_rendering(cmd);
+		}
+		if (refused) {
+			dd_close(r, cmd, true);
+			dd_mask_is(r, 1u | 1u << 15, test, "a bundle executed");
+		} else {
+			dd_drop(cmd);
+		}
+	}
+#endif
+	printf("crgpu_objects_test: objects_draw_events: an earlier pass, a bind outside a pass, a compute bind in the pass%s (%s)\n",
+	       CRGPU_EXT_BUNDLES ? ", a bundle" : "", r->name);
+}
+
+// Test 3.
+typedef enum dd_where {
+	DD_LIST,      // the DIRECT list, the counter bound
+	DD_NULL,      // NULL for the list, the counter bound
+	DD_IN_PASS,   // the counter bound, then inside a pass
+	DD_UNBOUND,   // nothing bound
+} dd_where;
+
+static void dd_dispatch_case(dd_run *r, dd_where where, uint32_t x, uint32_t y, uint32_t z, CR_RESULT want, const char *what) {
+	const char *test       = "objects_dispatch_refusals";
+	crgpu_command_list cmd = dd_open(r, r->allocator, r->cmd);
+	if (where != DD_UNBOUND)
+		dd_bind_count(r, cmd);
+	if (where == DD_IN_PASS)
+		dd_pass(r, cmd, true, false);
+	const CR_RESULT got = crgpu_command_list_dispatch(where == DD_NULL ? NULL : cmd, x, y, z);
+	if (where == DD_IN_PASS)
+		crgpu_command_list_end_rendering(cmd);
+	++r->cases;
+	char label[160];
+	snprintf(label, sizeof(label), "%s (%s)", what, r->name);
+	if (!dd_is(got, want, test, label)) {
+		dd_drop(cmd);
+		return;
+	}
+	dd_bind_count(r, cmd);
+	CHECK(crgpu_command_list_dispatch(cmd, 1, 1, 1) == CR_SUCCESS);
+	dd_close(r, cmd, false);
+	dd_counter_is(r, want == CR_SUCCESS ? x * y * z + 1u : 1u, test, label);
+}
+
+static void dd_test_dispatch_refusals(dd_run *r) {
+	dd_dispatch_case(r, DD_NULL, 2, 1, 1, CR_RESULT_GPU_INVALID_COMMAND_LIST, "cmd NULL");
+	dd_dispatch_case(r, DD_IN_PASS, 2, 1, 1, CR_RESULT_GPU_COMMAND_INSIDE_RENDERING, "inside a pass");
+	dd_dispatch_case(r, DD_UNBOUND, 2, 1, 1, CR_RESULT_GPU_NO_COMPUTE_PIPELINE, "no compute pipeline");
+	dd_dispatch_case(r, DD_LIST, 65536, 1, 1, CR_RESULT_GPU_DISPATCH_GROUP_COUNT, "x 65536");
+	dd_dispatch_case(r, DD_LIST, 1, 65536, 1, CR_RESULT_GPU_DISPATCH_GROUP_COUNT, "y 65536");
+	dd_dispatch_case(r, DD_LIST, 1, 1, 65536, CR_RESULT_GPU_DISPATCH_GROUP_COUNT, "z 65536");
+	dd_dispatch_case(r, DD_LIST, 65535, 1, 1, CR_SUCCESS, "x 65535");
+	// Two wrong at once: the earlier check's code.
+	dd_dispatch_case(r, DD_IN_PASS, 65536, 1, 1, CR_RESULT_GPU_COMMAND_INSIDE_RENDERING, "inside a pass, x 65536");
+	dd_dispatch_case(r, DD_UNBOUND, 65536, 1, 1, CR_RESULT_GPU_NO_COMPUTE_PIPELINE, "no pipeline, x 65536");
+	dd_list_type(r, r->copy_allocator, r->copy_cmd, false, "a COPY list");
+#if CRGPU_EXT_BUNDLES
+	dd_list_type(r, r->bundle_allocator, r->bundle, true, "a bundle");
+#endif
+	printf("crgpu_objects_test: objects_dispatch_refusals: every dispatch refused in order, nothing counted; 65535 accepted (%s)\n", r->name);
+}
+
+// Test 4 (and 12): what ends a compute pipeline's binding.
+typedef enum dd_event {
+	DD_EVENT_COPY,
+	DD_EVENT_BLIT,
+	DD_EVENT_CLEAR,
+	DD_EVENT_LABEL_BEGUN,
+	DD_EVENT_LABEL_ENDED,
+	DD_EVENT_BUILD,
+	DD_EVENT_PASS,
+	DD_EVENT_GRAPHICS_BIND,
+	DD_EVENT_BEGIN,
+	DD_EVENTS,
+} dd_event;
+
+static const char *const dd_event_names[DD_EVENTS] = {"a copy", "a blit", "a clear outside a pass", "a label begun", "a label ended",
+                                                      "an acceleration structure build", "a pass", "a graphics bind in a pass",
+                                                      "crgpu_command_list_begin()"};
+
+static void dd_event_case(dd_run *r, dd_event event, const char *test) {
+	crgpu_command_list cmd = r->cmd;
+	if (event == DD_EVENT_BEGIN) {
+		// Bound in a recording begun again: the second begin drops it.
+		CHECK(crgpu_command_allocator_reset(r->allocator) == CR_SUCCESS);
+		crgpu_command_list_begin(cmd);
+		dd_bind_count(r, cmd);
+		crgpu_command_list_end(cmd);
+		crgpu_command_list_begin(cmd);
+		di_buffer_barrier(cmd, r->words, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(cmd, r->start, r->words, 0, 0, sizeof(uint32_t));
+		di_buffer_barrier(cmd, r->words, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+		crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	} else {
+		cmd = dd_open(r, r->allocator, r->cmd);
+		if (event == DD_EVENT_LABEL_ENDED)
+			crgpu_command_list_begin_debug_label(cmd, "draw dispatch checks");
+		dd_bind_count(r, cmd);
+	}
+	switch (event) {
+	case DD_EVENT_COPY:
+		crgpu_command_list_copy_buffer(cmd, r->copy_src, r->copy_dst, 0, 0, 16);
+		break;
+	case DD_EVENT_BLIT: {
+		crgpu_command_list_image_barrier_view(cmd, r->blit_src_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		crgpu_image_blit_desc blit;
+		memset(&blit, 0, sizeof(blit));
+		blit.src_array_layer_count = 1;
+		blit.src_x1                = DD_SIZE;
+		blit.src_y1                = DD_SIZE;
+		blit.src_z1                = 1;
+		blit.dst_array_layer_count = 1;
+		blit.dst_x1                = DD_SIZE;
+		blit.dst_y1                = DD_SIZE;
+		blit.dst_z1                = 1;
+		blit.filter                = CRGPU_FILTER_NEAREST;
+		crgpu_command_list_blit_image(cmd, r->blit_src, r->target, &blit);
+		crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		break;
+	}
+	case DD_EVENT_CLEAR:
+		crgpu_command_list_clear_color_attachment(cmd, r->target_view, 0.0f, 0.0f, 0.0f, 0.0f, DD_SIZE, DD_SIZE);
+		break;
+	case DD_EVENT_LABEL_BEGUN:
+		crgpu_command_list_begin_debug_label(cmd, "draw dispatch checks");
+		break;
+	case DD_EVENT_LABEL_ENDED:
+		crgpu_command_list_end_debug_label(cmd);
+		break;
+	case DD_EVENT_BUILD: {
+#if CRGPU_EXT_RAY_QUERY
+		const crgpu_acceleration_structure_build build =
+		    rq_build(CRGPU_ACCELERATION_STRUCTURE_BUILD_MODE_BUILD, &r->rq_inputs, NULL, r->rq_bottom, r->rq_scratch, 0);
+		CHECK(crgpu_command_list_build_acceleration_structures(cmd, &build, 1) == CR_SUCCESS);
+#endif
+		break;
+	}
+	case DD_EVENT_PASS:
+		dd_pass(r, cmd, true, false);
+		crgpu_command_list_end_rendering(cmd);
+		break;
+	case DD_EVENT_GRAPHICS_BIND:
+		dd_pass(r, cmd, true, false);
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->vertex);
+		crgpu_command_list_end_rendering(cmd);
+		break;
+	default:
+		break;
+	}
+	char label[160];
+	snprintf(label, sizeof(label), "a dispatch after %s (%s)", dd_event_names[event], r->name);
+	const CR_RESULT got = crgpu_command_list_dispatch(cmd, 2, 1, 1);
+	if (event == DD_EVENT_LABEL_BEGUN)
+		crgpu_command_list_end_debug_label(cmd);
+	++r->cases;
+	if (!dd_is(got, CR_RESULT_GPU_NO_COMPUTE_PIPELINE, test, label)) {
+		dd_drop(cmd);
+		return;
+	}
+	dd_bind_count(r, cmd);
+	CHECK(crgpu_command_list_dispatch(cmd, 1, 1, 1) == CR_SUCCESS);
+	dd_close(r, cmd, false);
+	dd_counter_is(r, 1u, test, label);
+}
+
+static void dd_test_dispatch_events(dd_run *r) {
+	for (uint32_t e = 0; e < DD_EVENTS; ++e) {
+		if (e == DD_EVENT_BUILD) {
+#if CRGPU_EXT_RAY_QUERY
+			if (!r->rq_bottom)
+				continue;
+#else
+			continue;
+#endif
+		}
+		dd_event_case(r, (dd_event)e, "objects_dispatch_events");
+	}
+	printf("crgpu_objects_test: objects_dispatch_events: each event ended the compute pipeline's binding%s (%s)\n",
+	       (r->features & CRGPU_FEATURE_RAY_QUERY) ? ", a build included" : "; no ray queries, the build's case skipped", r->name);
+}
+
+// Test 12.
+static void dd_test_clear_record(dd_run *r) {
+	dd_event_case(r, DD_EVENT_CLEAR, "objects_clear_record");
+	printf("crgpu_objects_test: objects_clear_record: a clear outside a pass ended the compute pipeline's binding (%s)\n", r->name);
+}
+
+// Test 5: the indirect dispatch's pipeline check, in its place.
+static void dd_indirect_dispatch_case(dd_run *r, dd_where where, crgpu_buffer buffer, CR_RESULT want, const char *what) {
+	const char *test       = "objects_dispatch_indirect_pipeline";
+	crgpu_command_list cmd = dd_open(r, r->allocator, r->cmd);
+	if (where != DD_UNBOUND)
+		dd_bind_count(r, cmd);
+	if (where == DD_IN_PASS)
+		dd_pass(r, cmd, true, false);
+	const CR_RESULT got = crgpu_command_list_dispatch_indirect(cmd, buffer, 0);
+	if (where == DD_IN_PASS)
+		crgpu_command_list_end_rendering(cmd);
+	++r->cases;
+	char label[160];
+	snprintf(label, sizeof(label), "%s (%s)", what, r->name);
+	if (!dd_is(got, want, test, label)) {
+		dd_drop(cmd);
+		return;
+	}
+	dd_bind_count(r, cmd);
+	CHECK(crgpu_command_list_dispatch(cmd, 1, 1, 1) == CR_SUCCESS);
+	dd_close(r, cmd, false);
+	dd_counter_is(r, want == CR_SUCCESS ? 3u : 1u, test, label);
+}
+
+static void dd_test_dispatch_indirect_pipeline(dd_run *r) {
+	dd_indirect_dispatch_case(r, DD_UNBOUND, r->dargs, CR_RESULT_GPU_NO_COMPUTE_PIPELINE, "no compute pipeline");
+	dd_indirect_dispatch_case(r, DD_IN_PASS, r->dargs, CR_RESULT_GPU_COMMAND_INSIDE_RENDERING, "inside a pass, before the pipeline");
+	dd_indirect_dispatch_case(r, DD_UNBOUND, r->storage, CR_RESULT_GPU_NO_COMPUTE_PIPELINE, "no pipeline, before the usage");
+	dd_indirect_dispatch_case(r, DD_LIST, r->dargs, CR_SUCCESS, "the counter bound: {2, 1, 1}");
+	printf("crgpu_objects_test: objects_dispatch_indirect_pipeline: no compute pipeline refused after the pass, before the usage (%s)\n",
+	       r->name);
+}
+
+#if CRGPU_EXT_MESH_SHADING
+// Test 6.
+static void dd_mesh_case(dd_run *r, dd_bound setup, bool pass, uint32_t x, uint32_t y, uint32_t z, CR_RESULT want, const char *what) {
+	const char *test       = "objects_mesh_refusals";
+	crgpu_command_list cmd = dd_open(r, r->allocator, r->cmd);
+	dd_pass(r, cmd, true, false);
+	if (setup == DD_MESH) {
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->meshed);
+		crgpu_command_list_push_graphics_constants(cmd, r->meshed, 0, sizeof(dd_white), dd_white);
+	} else if (setup == DD_ALL_BOUND) {
+		dd_bind(r, cmd);
+	}
+	if (!pass)
+		crgpu_command_list_end_rendering(cmd);
+	const CR_RESULT got = crgpu_command_list_dispatch_mesh(cmd, x, y, z);
+	if (pass)
+		crgpu_command_list_end_rendering(cmd);
+	++r->cases;
+	char label[160];
+	snprintf(label, sizeof(label), "%s (%s)", what, r->name);
+	if (!dd_is(got, want, test, label)) {
+		dd_drop(cmd);
+		return;
+	}
+	dd_close(r, cmd, true);
+	dd_mask_is(r, want == CR_SUCCESS && x * y * z ? DD_ALL : 0u, test, label);
+}
+
+static void dd_test_mesh_refusals(dd_run *r) {
+	if (!(r->features & CRGPU_FEATURE_MESH_SHADING)) {
+		crgpu_command_list cmd = dd_open(r, r->allocator, r->cmd);
+		dd_pass(r, cmd, true, false);
+		dd_bind(r, cmd);
+		char label[160];
+		snprintf(label, sizeof(label), "a device without mesh shading (%s)", r->name);
+		dd_is(crgpu_command_list_dispatch_mesh(cmd, 1, 1, 1), CR_RESULT_GPU_EXT_MESH_SHADING_NOT_SUPPORTED, "objects_mesh_refusals", label);
+		crgpu_command_list_end_rendering(cmd);
+		dd_drop(cmd);
+		++r->cases;
+		printf("crgpu_objects_test: objects_mesh_refusals: refused on a device without mesh shading (%s)\n", r->name);
+		return;
+	}
+	if (!r->meshed)
+		return;
+	dd_mesh_case(r, DD_MESH, false, 1, 1, 1, CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING, "outside a pass");
+	dd_mesh_case(r, DD_NO_PIPELINE, true, 1, 1, 1, CR_RESULT_GPU_NO_GRAPHICS_PIPELINE, "no pipeline");
+	dd_mesh_case(r, DD_ALL_BOUND, true, 1, 1, 1, CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND, "a vertex pipeline bound");
+	dd_mesh_case(r, DD_MESH, true, 65536, 1, 1, CR_RESULT_GPU_DISPATCH_GROUP_COUNT, "x 65536");
+	dd_mesh_case(r, DD_MESH, true, 1, 1, 65536, CR_RESULT_GPU_DISPATCH_GROUP_COUNT, "z 65536");
+	dd_mesh_case(r, DD_MESH, true, 1025, 1, 1, CR_RESULT_GPU_DISPATCH_GROUP_COUNT, "a product of 1025");
+	dd_mesh_case(r, DD_MESH, true, 5, 205, 1, CR_RESULT_GPU_DISPATCH_GROUP_COUNT, "5 x 205, a product of 1025");
+	dd_mesh_case(r, DD_MESH, true, 1024, 1, 1, CR_SUCCESS, "a product of 1024");
+	dd_mesh_case(r, DD_NO_PIPELINE, false, 65536, 1, 1, CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING, "outside a pass, x 65536");
+	dd_list_type(r, r->compute_allocator, r->compute_cmd, false, "a COMPUTE list");
+#if CRGPU_EXT_BUNDLES
+	dd_list_type(r, r->bundle_allocator, r->bundle, true, "a bundle");
+#endif
+	printf("crgpu_objects_test: objects_mesh_refusals: every mesh dispatch refused in order, nothing drawn; 1024 accepted (%s)\n", r->name);
+}
+#endif
+
+// Test 7: one indirect draw of [kind] in a pass with everything bound
+// (unless [setup] says otherwise), from [buffer] at [offset].
+static void dd_indirect_case(dd_run *r, dd_kind kind, dd_bound setup, crgpu_buffer buffer, uint64_t offset, uint32_t count, uint32_t stride,
+                             CR_RESULT want, uint32_t drawn, const char *what) {
+	const char *test       = "objects_draw_indirect_refusals";
+	crgpu_command_list cmd = dd_open(r, r->allocator, r->cmd);
+	if (setup != DD_NO_INDEX)
+		crgpu_command_list_set_index_buffer(cmd, r->indices, 0, DD_QUAD * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT);
+	dd_pass(r, cmd, true, false);
+	if (setup == DD_NO_PIPELINE)
+		crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &r->binding);
+	else
+		dd_bind(r, cmd);
+	if (setup == DD_OUTSIDE)
+		crgpu_command_list_end_rendering(cmd);
+	crgpu_command_list list = setup == DD_NULL_LIST ? NULL : cmd;
+	const CR_RESULT got     = kind == DD_DRAW_INDIRECT ? crgpu_command_list_draw_indirect(list, buffer, offset, count, stride)
+	                                                   : crgpu_command_list_draw_indexed_indirect(list, buffer, offset, count, stride);
+	if (setup != DD_OUTSIDE)
+		crgpu_command_list_end_rendering(cmd);
+	++r->cases;
+	char label[200];
+	snprintf(label, sizeof(label), "%s, %s (%s)", dd_kind_names[kind], what, r->name);
+	if (!dd_is(got, want, test, label)) {
+		dd_drop(cmd);
+		return;
+	}
+	dd_close(r, cmd, true);
+	dd_mask_is(r, want == CR_SUCCESS ? drawn : 0u, test, label);
+}
+
+static void dd_test_draw_indirect_refusals(dd_run *r) {
+	const CR_RESULT stride_code = CR_RESULT_GPU_INDIRECT_STRIDE, range = CR_RESULT_GPU_INDIRECT_RANGE;
+	for (uint32_t k = DD_DRAW_INDIRECT; k <= DD_DRAW_INDEXED_INDIRECT; ++k) {
+		const dd_kind kind      = (dd_kind)k;
+		const bool indexed      = kind == DD_DRAW_INDEXED_INDIRECT;
+		crgpu_buffer args       = indexed ? r->iargs : r->args;
+		const uint32_t entry    = indexed ? (uint32_t)sizeof(crgpu_draw_indexed_indirect_args) : (uint32_t)sizeof(crgpu_draw_indirect_args);
+		dd_indirect_case(r, kind, DD_NULL_LIST, args, 0, 1, entry, CR_RESULT_GPU_INVALID_COMMAND_LIST, 0, "cmd NULL");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, NULL, 0, 1, entry, CR_RESULT_GPU_INVALID_BUFFER, 0, "buffer NULL");
+		dd_indirect_case(r, kind, DD_OUTSIDE, args, 0, 1, entry, CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING, 0, "outside a pass");
+		dd_indirect_case(r, kind, DD_NO_PIPELINE, args, 0, 1, entry, CR_RESULT_GPU_NO_GRAPHICS_PIPELINE, 0, "no pipeline");
+		if (indexed)
+			dd_indirect_case(r, kind, DD_NO_INDEX, args, 0, 1, entry, CR_RESULT_GPU_NO_INDEX_BUFFER, 0, "no index buffer");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, r->storage, 0, 1, entry, CR_RESULT_GPU_INVALID_BUFFER_USAGE, 0, "usage STORAGE alone");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, 2, 1, entry, CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT, 0, "offset 2");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, 6, 1, entry, CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT, 0, "offset 6");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, 0, 1, 0, stride_code, 0, "stride 0");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, 0, 1, 2, stride_code, 0, "stride 2");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, 0, 1, 12, stride_code, 0, "stride 12");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, 0, 1, entry + 2, stride_code, 0, "stride the entry + 2");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, 0, 1, entry, CR_SUCCESS, DD_ALL, "the tight stride");
+		if (r->max_draw_count == 1) {
+			dd_indirect_case(r, kind, DD_ALL_BOUND, args, 0, 2, entry, CR_RESULT_GPU_INDIRECT_DRAW_COUNT, 0,
+			                 "2 draws without CRGPU_FEATURE_MULTI_DRAW_INDIRECT");
+		} else if (r->max_draw_count != UINT32_MAX) {
+			dd_indirect_case(r, kind, DD_ALL_BOUND, args, 0, r->max_draw_count + 1, entry, CR_RESULT_GPU_INDIRECT_DRAW_COUNT, 0,
+			                 "max_draw_indirect_count + 1");
+		} else {
+			printf("crgpu_objects_test: objects_draw_indirect_refusals: max_draw_indirect_count is UINT32_MAX, its + 1 not run (%s)\n", r->name);
+		}
+		// The range: a 64-byte buffer.
+		if (indexed) {
+			dd_indirect_case(r, kind, DD_ALL_BOUND, args, 40, 1, entry, CR_SUCCESS, DD_ALL, "offset 40, the last whole entry");
+			dd_indirect_case(r, kind, DD_ALL_BOUND, args, 48, 1, entry, range, 0, "offset 48, 4 bytes past the end");
+		} else {
+			dd_indirect_case(r, kind, DD_ALL_BOUND, args, 48, 1, entry, CR_SUCCESS, DD_ALL, "offset 48, the last whole entry");
+			dd_indirect_case(r, kind, DD_ALL_BOUND, args, 52, 1, entry, range, 0, "offset 52, 4 bytes past the end");
+		}
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, 64, 1, entry, range, 0, "offset 64");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, UINT64_MAX - 3, 1, entry, range, 0, "offset UINT64_MAX - 3, no wrap");
+		if (r->max_draw_count >= 3) {
+			dd_indirect_case(r, kind, DD_ALL_BOUND, args, 0, 3, 32, range, 0, "3 draws at stride 32 from 0, past 64 bytes");
+			dd_indirect_case(r, kind, DD_ALL_BOUND, args, 0, 3, UINT32_MAX - 3, range, 0, "3 draws at stride 2^32 - 4, no wrap");
+		}
+		// Two wrong at once, each adjacent pair: the earlier check's code.
+		dd_indirect_case(r, kind, DD_NULL_LIST, NULL, 0, 1, entry, CR_RESULT_GPU_INVALID_COMMAND_LIST, 0, "cmd and buffer NULL");
+		dd_indirect_case(r, kind, DD_OUTSIDE, NULL, 0, 1, entry, CR_RESULT_GPU_INVALID_BUFFER, 0, "buffer NULL, outside a pass");
+		dd_indirect_case(r, kind, DD_OUTSIDE, args, 0, 1, entry, CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING, 0, "outside a pass");
+		dd_indirect_case(r, kind, DD_NO_PIPELINE, r->storage, 0, 1, entry, CR_RESULT_GPU_NO_GRAPHICS_PIPELINE, 0, "no pipeline, usage missing");
+		if (indexed)
+			dd_indirect_case(r, kind, DD_NO_INDEX, r->storage, 0, 1, entry, CR_RESULT_GPU_NO_INDEX_BUFFER, 0, "no index buffer, usage missing");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, r->storage, 2, 1, entry, CR_RESULT_GPU_INVALID_BUFFER_USAGE, 0, "usage missing, offset 2");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, 2, 1, 2, CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT, 0, "offset 2, stride 2");
+		dd_indirect_case(r, kind, DD_ALL_BOUND, args, 0, r->max_draw_count == 1 ? 2 : 1, 2, stride_code, 0, "stride 2, the count too");
+		if (r->max_draw_count == 1)
+			dd_indirect_case(r, kind, DD_ALL_BOUND, args, 64, 2, entry, CR_RESULT_GPU_INDIRECT_DRAW_COUNT, 0, "2 draws, past the end");
+	}
+	if (r->max_draw_count >= 3) {
+		// Accepted: three draws at stride 32 writing pixels 1, 6 and 11.
+		dd_indirect_case(r, DD_DRAW_INDIRECT, DD_ALL_BOUND, r->big_args, 0, 3, 32, CR_SUCCESS, 1u << 1 | 1u << 6 | 1u << 11,
+		                 "3 draws at stride 32");
+	} else {
+		printf("crgpu_objects_test: objects_draw_indirect_refusals: one draw a call on this device, the three at stride 32 not run (%s)\n",
+		       r->name);
+	}
+	printf("crgpu_objects_test: objects_draw_indirect_refusals: both indirect draws refused in the header's order, nothing drawn (%s)\n",
+	       r->name);
+}
+
+// Test 8: a count of 0 in each call.
+static void dd_test_zero_counts(dd_run *r) {
+	const char *test       = "objects_zero_counts";
+	crgpu_command_list cmd = dd_open(r, r->allocator, r->cmd);
+	crgpu_command_list_set_index_buffer(cmd, r->indices, 0, DD_QUAD * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT);
+	dd_pass(r, cmd, true, false);
+	dd_bind(r, cmd);
+	CHECK(crgpu_command_list_draw(cmd, 0, 0) == CR_SUCCESS);
+	CHECK(crgpu_command_list_draw_indexed(cmd, 0, 0, 0) == CR_SUCCESS);
+	CHECK(crgpu_command_list_draw_instanced(cmd, 0, 1, 0, 0) == CR_SUCCESS);
+	CHECK(crgpu_command_list_draw_instanced(cmd, DD_QUAD, 0, 0, 0) == CR_SUCCESS);
+	CHECK(crgpu_command_list_draw_indexed_instanced(cmd, 0, 1, 0, 0, 0) == CR_SUCCESS);
+	CHECK(crgpu_command_list_draw_indexed_instanced(cmd, DD_QUAD, 0, 0, 0, 0) == CR_SUCCESS);
+	CHECK(crgpu_command_list_draw_indirect(cmd, r->args, 0, 0, sizeof(crgpu_draw_indirect_args)) == CR_SUCCESS);
+	CHECK(crgpu_command_list_draw_indexed_indirect(cmd, r->iargs, 0, 0, sizeof(crgpu_draw_indexed_indirect_args)) == CR_SUCCESS);
+	// Every check still runs at 0: a bad stride with no draws is refused.
+	CHECK(crgpu_command_list_draw_indirect(cmd, r->args, 0, 0, 2) == CR_RESULT_GPU_INDIRECT_STRIDE);
+	crgpu_command_list_end_rendering(cmd);
+#if CRGPU_EXT_MESH_SHADING
+	if (r->meshed) {
+		dd_pass(r, cmd, false, false);
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->meshed);
+		crgpu_command_list_push_graphics_constants(cmd, r->meshed, 0, sizeof(dd_white), dd_white);
+		CHECK(crgpu_command_list_dispatch_mesh(cmd, 0, 1, 1) == CR_SUCCESS);
+		CHECK(crgpu_command_list_dispatch_mesh(cmd, 1, 0, 1) == CR_SUCCESS);
+		CHECK(crgpu_command_list_dispatch_mesh(cmd, 1, 1, 0) == CR_SUCCESS);
+		CHECK(crgpu_command_list_dispatch_mesh(cmd, 0, 65536, 1) == CR_RESULT_GPU_DISPATCH_GROUP_COUNT);
+		crgpu_command_list_end_rendering(cmd);
+	}
+#endif
+	dd_bind_count(r, cmd);
+	CHECK(crgpu_command_list_dispatch(cmd, 0, 1, 1) == CR_SUCCESS);
+	CHECK(crgpu_command_list_dispatch(cmd, 1, 0, 1) == CR_SUCCESS);
+	CHECK(crgpu_command_list_dispatch(cmd, 1, 1, 0) == CR_SUCCESS);
+	CHECK(crgpu_command_list_dispatch(cmd, 0, 65536, 1) == CR_RESULT_GPU_DISPATCH_GROUP_COUNT);
+	CHECK(crgpu_command_list_dispatch_indirect(cmd, r->dargs, 12) == CR_SUCCESS);
+	dd_close(r, cmd, true);
+	r->cases += 14;
+	char label[160];
+	snprintf(label, sizeof(label), "a 0 in each call (%s)", r->name);
+	dd_mask_is(r, 0u, test, label);
+	dd_counter_is(r, 0u, test, label);
+	printf("crgpu_objects_test: objects_zero_counts: a 0 in each of the calls recorded nothing and succeeded (%s)\n", r->name);
+}
+
+#if CRGPU_EXT_DRAW_INDIRECT_COUNT
+// ---- Indirect draws with a count from the GPU (card S91) --------------------
+//
+// crgpu_draw_indirect_count_draft.h's tests 2 to 8, on the draw checks'
+// device and target: entry i draws pixel i's quad (pixels 0 to 3, the top
+// row), so the pixels drawn say how many draws ran. A count the compute
+// pass writes is the group counter's word (r->words), moved to
+// INDIRECT_ARGUMENT before the pass and back after it.
+
+typedef struct dc_call {
+	bool indexed;
+	crgpu_buffer buffer;
+	uint64_t offset;
+	crgpu_buffer count_buffer;
+	uint64_t count_offset;
+	uint32_t max;
+	uint32_t stride;
+} dc_call;
+
+static CR_RESULT dc_record(crgpu_command_list cmd, const dc_call *c) {
+	if (c->indexed)
+		return crgpu_command_list_draw_indexed_indirect_count(cmd, c->buffer, c->offset, c->count_buffer, c->count_offset, c->max, c->stride);
+	return crgpu_command_list_draw_indirect_count(cmd, c->buffer, c->offset, c->count_buffer, c->count_offset, c->max, c->stride);
+}
+
+// The tight entries of [indexed]'s kind from 0, the count at [count_offset]
+// in [count_buffer], at most [max].
+static dc_call dc_tight(dd_run *r, bool indexed, crgpu_buffer count_buffer, uint64_t count_offset, uint32_t max) {
+	dc_call c = {indexed,
+	             indexed ? r->icargs : r->cargs,
+	             0,
+	             count_buffer,
+	             count_offset,
+	             max,
+	             indexed ? (uint32_t)sizeof(crgpu_draw_indexed_indirect_args) : (uint32_t)sizeof(crgpu_draw_indirect_args)};
+	return c;
+}
+
+// Pixels 0 to n - 1, n the smaller of [count] and [max].
+static uint32_t dc_first(uint32_t count, uint32_t max) {
+	const uint32_t n = count < max ? count : max;
+	return n >= 4 ? 0xFu : (1u << n) - 1u;
+}
+
+static uint32_t dc_max(dd_run *r, uint32_t want) { return want < r->max_draw_count ? want : r->max_draw_count; }
+
+// One count draw in the DIRECT list with what [setup] leaves bound, the
+// counter first counted to [groups] by the compute pass.
+static void dc_case(dd_run *r, dd_bound setup, const dc_call *call, uint32_t groups, CR_RESULT want, uint32_t drawn, const char *what) {
+	const char *test       = "objects_draw_indirect_count";
+	crgpu_command_list cmd = dd_open(r, r->allocator, r->cmd);
+	if (groups) {
+		dd_bind_count(r, cmd);
+		CHECK(crgpu_command_list_dispatch(cmd, groups, 1, 1) == CR_SUCCESS);
+	}
+	di_buffer_barrier(cmd, r->words, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT);
+	if (setup != DD_NO_INDEX)
+		crgpu_command_list_set_index_buffer(cmd, r->indices, 0, DD_QUAD * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT);
+	dd_pass(r, cmd, true, false);
+	if (setup == DD_MESH)
+		crgpu_command_list_bind_graphics_pipeline(cmd, r->meshed);
+	else if (setup == DD_NO_PIPELINE)
+		crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &r->binding);
+	else
+		dd_bind(r, cmd);
+	if (setup == DD_OUTSIDE)
+		crgpu_command_list_end_rendering(cmd);
+	const CR_RESULT got = dc_record(setup == DD_NULL_LIST ? NULL : cmd, call);
+	if (setup != DD_OUTSIDE)
+		crgpu_command_list_end_rendering(cmd);
+	di_buffer_barrier(cmd, r->words, CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+	++r->cases;
+	char label[200];
+	snprintf(label, sizeof(label), "%s, %s (%s)", call->indexed ? "draw_indexed_indirect_count" : "draw_indirect_count", what, r->name);
+	if (!dd_is(got, want, test, label)) {
+		dd_drop(cmd);
+		return;
+	}
+	dd_close(r, cmd, true);
+	dd_mask_is(r, want == CR_SUCCESS ? drawn : 0u, test, label);
+	if (groups)
+		dd_counter_is(r, groups, test, label);
+}
+
+// Both calls on a COPY and a COMPUTE list: the type's code, and a NULL
+// buffer's before it.
+static void dc_list_types(dd_run *r) {
+	crgpu_command_allocator allocators[2] = {r->copy_allocator, r->compute_allocator};
+	crgpu_command_list lists[2]           = {r->copy_cmd, r->compute_cmd};
+	static const char *const names[2]     = {"a COPY list", "a COMPUTE list"};
+	char label[200];
+	for (uint32_t l = 0; l < 2; ++l) {
+		if (!lists[l])
+			continue;
+		CHECK(crgpu_command_allocator_reset(allocators[l]) == CR_SUCCESS);
+		crgpu_command_list_begin(lists[l]);
+		for (uint32_t k = 0; k < 2; ++k) {
+			dc_call c = dc_tight(r, k == 1, r->counts, 0, 1);
+			snprintf(label, sizeof(label), "%s on %s (%s)", k ? "draw_indexed_indirect_count" : "draw_indirect_count", names[l], r->name);
+			dd_is(dc_record(lists[l], &c), CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE, "objects_draw_indirect_count", label);
+			c.count_buffer = NULL;
+			snprintf(label, sizeof(label), "%s on %s, the count buffer NULL (%s)", k ? "draw_indexed_indirect_count" : "draw_indirect_count",
+			         names[l], r->name);
+			dd_is(dc_record(lists[l], &c), CR_RESULT_GPU_INVALID_BUFFER, "objects_draw_indirect_count", label);
+			r->cases += 2;
+		}
+		crgpu_command_list_end(lists[l]);
+	}
+}
+
+// Test 1's refusal, on a device created without the feature: after the
+// handles and the list's type, before the pass.
+static void dc_test_no_feature(dd_run *r) {
+	const CR_RESULT none = CR_RESULT_GPU_EXT_DRAW_INDIRECT_COUNT_NOT_SUPPORTED;
+	for (uint32_t k = 0; k < 2; ++k) {
+		const dc_call c = dc_tight(r, k == 1, r->counts, 8, 1);
+		dc_case(r, DD_ALL_BOUND, &c, 0, none, 0, "a device without CRGPU_FEATURE_DRAW_INDIRECT_COUNT");
+		dc_case(r, DD_OUTSIDE, &c, 0, none, 0, "no feature, outside a pass");
+		dc_case(r, DD_NO_PIPELINE, &c, 0, none, 0, "no feature, no pipeline");
+		dc_call n = c;
+		n.count_buffer = NULL;
+		dc_case(r, DD_ALL_BOUND, &n, 0, CR_RESULT_GPU_INVALID_BUFFER, 0, "no feature, the count buffer NULL");
+	}
+	dc_list_types(r);
+	printf("crgpu_objects_test: objects_draw_indirect_count: both count draws refused without the feature, nothing drawn (%s)\n", r->name);
+}
+
+static void dc_test_draws(dd_run *r) {
+	for (uint32_t k = 0; k < 2; ++k) {
+		const bool indexed = k == 1;
+		// Test 2: a count of 2 from the compute pass, at most 4.
+		dc_call c = dc_tight(r, indexed, r->words, 0, dc_max(r, 4));
+		dc_case(r, DD_ALL_BOUND, &c, 2, CR_SUCCESS, dc_first(2, c.max), "a count of 2 from a compute pass, at most 4");
+		// Test 3: a count of 9, at most 3: the GPU's clamp.
+		c = dc_tight(r, indexed, r->counts, 0, dc_max(r, 3));
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_SUCCESS, dc_first(9, c.max), "a count of 9, at most 3");
+		if (indexed)
+			continue;
+		// Test 4: a count of 0; a maximum of 0.
+		c = dc_tight(r, false, r->counts, 4, dc_max(r, 4));
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_SUCCESS, 0, "a count of 0");
+		c = dc_tight(r, false, r->counts, 0, 0);
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_SUCCESS, 0, "a maximum of 0");
+		c.offset = 64;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_SUCCESS, 0, "a maximum of 0, no entry within the buffer");
+		c.offset       = 0;
+		c.count_offset = 12;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INDIRECT_RANGE, 0, "a maximum of 0, the count at size - 2");
+		c.count_offset = 2;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT, 0, "a maximum of 0, the count at 2");
+		// Test 5: the count in the entries' buffer after them, stride 32.
+		const dc_call shared = {false, r->cargs32, 0, r->cargs32, 128, dc_max(r, 4), 32};
+		dc_case(r, DD_ALL_BOUND, &shared, 0, CR_SUCCESS, dc_first(3, shared.max), "the count after the entries, stride 32");
+	}
+	printf("crgpu_objects_test: objects_draw_indirect_count: counts from a compute pass and from the CPU, clamped to the maximum (%s)\n",
+	       r->name);
+}
+
+// Test 7: every refusal in the contract's order, the arguments before each
+// valid.
+static void dc_test_refusals(dd_run *r) {
+	const CR_RESULT range = CR_RESULT_GPU_INDIRECT_RANGE, stride_code = CR_RESULT_GPU_INDIRECT_STRIDE;
+	for (uint32_t k = 0; k < 2; ++k) {
+		const bool indexed    = k == 1;
+		const dc_call good    = dc_tight(r, indexed, r->counts, 8, 1);
+		const uint64_t size   = indexed ? 80 : 64;
+		dc_call c             = good;
+		dc_case(r, DD_NULL_LIST, &c, 0, CR_RESULT_GPU_INVALID_COMMAND_LIST, 0, "cmd NULL");
+		c.buffer = NULL;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INVALID_BUFFER, 0, "buffer NULL");
+		c              = good;
+		c.count_buffer = NULL;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INVALID_BUFFER, 0, "count buffer NULL");
+		c = good;
+		dc_case(r, DD_OUTSIDE, &c, 0, CR_RESULT_GPU_COMMAND_OUTSIDE_RENDERING, 0, "outside a pass");
+		dc_case(r, DD_NO_PIPELINE, &c, 0, CR_RESULT_GPU_NO_GRAPHICS_PIPELINE, 0, "no pipeline");
+		if (r->meshed)
+			dc_case(r, DD_MESH, &c, 0, CR_RESULT_GPU_GRAPHICS_PIPELINE_KIND, 0, "a mesh pipeline bound");
+		if (indexed)
+			dc_case(r, DD_NO_INDEX, &c, 0, CR_RESULT_GPU_NO_INDEX_BUFFER, 0, "no index buffer");
+		c.buffer = r->storage;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INVALID_BUFFER_USAGE, 0, "the entries' buffer of usage STORAGE alone");
+		c              = good;
+		c.count_buffer = r->storage;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INVALID_BUFFER_USAGE, 0, "the count buffer of usage STORAGE alone");
+		c        = good;
+		c.offset = 2;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT, 0, "offset 2");
+		c              = good;
+		c.count_offset = 2;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT, 0, "count offset 2");
+		c        = good;
+		c.stride = 12;
+		dc_case(r, DD_ALL_BOUND, &c, 0, stride_code, 0, "stride 12");
+		c.stride = 18;
+		dc_case(r, DD_ALL_BOUND, &c, 0, stride_code, 0, "stride 18");
+		c = good;
+		if (r->max_draw_count == 1) {
+			c.max = 2;
+			dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INDIRECT_DRAW_COUNT, 0, "at most 2 without CRGPU_FEATURE_MULTI_DRAW_INDIRECT");
+		} else if (r->max_draw_count != UINT32_MAX) {
+			c.max = r->max_draw_count + 1;
+			dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INDIRECT_DRAW_COUNT, 0, "at most max_draw_indirect_count + 1");
+		} else {
+			printf("crgpu_objects_test: objects_draw_indirect_count: max_draw_indirect_count is UINT32_MAX, its + 1 not run (%s)\n", r->name);
+		}
+		// The entries' range.
+		c        = good;
+		c.offset = size;
+		dc_case(r, DD_ALL_BOUND, &c, 0, range, 0, "the entry at the buffer's end");
+		c.offset = size - c.stride;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_SUCCESS, 1u << 3, "the last whole entry, pixel 3");
+		c.offset = UINT64_MAX - 3;
+		dc_case(r, DD_ALL_BOUND, &c, 0, range, 0, "offset UINT64_MAX - 3, no wrap");
+		if (r->max_draw_count >= 4) {
+			c        = good;
+			c.offset = 4;
+			c.max    = 4;
+			dc_case(r, DD_ALL_BOUND, &c, 0, range, 0, "4 entries from 4, 4 bytes past the end");
+		}
+		// The count's range: a 14-byte buffer.
+		c              = good;
+		c.count_offset = 12;
+		dc_case(r, DD_ALL_BOUND, &c, 0, range, 0, "the count at size - 2");
+		c.count_offset = 16;
+		dc_case(r, DD_ALL_BOUND, &c, 0, range, 0, "the count past the end");
+		c.count_offset = UINT64_MAX - 3;
+		dc_case(r, DD_ALL_BOUND, &c, 0, range, 0, "the count at UINT64_MAX - 3, no wrap");
+		// Two wrong at once: the earlier check's code.
+		c              = good;
+		c.buffer       = NULL;
+		c.count_buffer = r->storage;
+		dc_case(r, DD_OUTSIDE, &c, 0, CR_RESULT_GPU_INVALID_BUFFER, 0, "buffer NULL, outside a pass");
+		c              = good;
+		c.count_buffer = r->storage;
+		dc_case(r, DD_NO_PIPELINE, &c, 0, CR_RESULT_GPU_NO_GRAPHICS_PIPELINE, 0, "no pipeline, count usage missing");
+		c.count_offset = 2;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INVALID_BUFFER_USAGE, 0, "count usage missing, count offset 2");
+		c              = good;
+		c.count_offset = 2;
+		c.stride       = 2;
+		dc_case(r, DD_ALL_BOUND, &c, 0, CR_RESULT_GPU_INDIRECT_OFFSET_ALIGNMENT, 0, "count offset 2, stride 2");
+		c              = good;
+		c.stride       = 2;
+		c.count_offset = 16;
+		dc_case(r, DD_ALL_BOUND, &c, 0, stride_code, 0, "stride 2, the count past the end");
+	}
+	dc_list_types(r);
+	printf("crgpu_objects_test: objects_draw_indirect_count: both count draws refused in the header's order, nothing drawn (%s)\n", r->name);
+}
+
+#if CRGPU_EXT_BUNDLES
+// Test 8: test 2 recorded in a bundle, executed in a pass.
+static void dc_test_bundle(dd_run *r) {
+	if (!r->bundle)
+		return;
+	const char *test = "objects_draw_indirect_count";
+	CHECK(crgpu_command_allocator_reset(r->bundle_allocator) == CR_SUCCESS);
+	crgpu_bundle_inheritance_desc inherit;
+	memset(&inherit, 0, sizeof(inherit));
+	inherit.base.type                   = CR_STRUCT_TYPE_GPU_BUNDLE_INHERITANCE_DESC;
+	inherit.color_attachment_formats[0] = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	inherit.color_attachment_count      = 1;
+	inherit.depth_format                = CRGPU_FORMAT_UNKNOWN;
+	inherit.viewport                    = (CRGPU_VIEWPORT){0.0f, 0.0f, (float)DD_SIZE, (float)DD_SIZE, 0.0f, 1.0f};
+	inherit.scissor_rect                = (CRGPU_SCISSOR_RECT){0.0f, 0.0f, (float)DD_SIZE, (float)DD_SIZE};
+	crgpu_command_list_begin_bundle(r->bundle, &inherit);
+	dd_bind(r, r->bundle);
+	const dc_call c = dc_tight(r, false, r->words, 0, dc_max(r, 4));
+	char label[200];
+	snprintf(label, sizeof(label), "draw_indirect_count in a bundle, a count of 2 from a compute pass (%s)", r->name);
+	const bool recorded = dd_is(dc_record(r->bundle, &c), CR_SUCCESS, test, label);
+	crgpu_command_list_end(r->bundle);
+	++r->cases;
+	if (!recorded)
+		return;
+	crgpu_command_list cmd = dd_open(r, r->allocator, r->cmd);
+	dd_bind_count(r, cmd);
+	CHECK(crgpu_command_list_dispatch(cmd, 2, 1, 1) == CR_SUCCESS);
+	di_buffer_barrier(cmd, r->words, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT);
+	dd_pass(r, cmd, true, true);
+	crgpu_command_list_execute_bundle(cmd, r->bundle);
+	crgpu_command_list_end_rendering(cmd);
+	di_buffer_barrier(cmd, r->words, CRGPU_RESOURCE_STATE_INDIRECT_ARGUMENT, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+	dd_close(r, cmd, true);
+	dd_mask_is(r, dc_first(2, c.max), test, label);
+	printf("crgpu_objects_test: objects_draw_indirect_count: a count draw in a bundle (%s)\n", r->name);
+}
+#endif
+
+static void dc_run_all(dd_run *r) {
+	if (!(r->features & CRGPU_FEATURE_DRAW_INDIRECT_COUNT)) {
+		dc_test_no_feature(r);
+		return;
+	}
+	dc_test_draws(r);
+	dc_test_refusals(r);
+#if CRGPU_EXT_BUNDLES
+	dc_test_bundle(r);
+#endif
+}
+#endif // CRGPU_EXT_DRAW_INDIRECT_COUNT
+
+static void dd_teardown(dd_run *r) {
+#if CRGPU_EXT_RAY_QUERY
+	crgpu_acceleration_structure_destroy(r->rq_bottom);
+	crgpu_buffer_destroy(r->rq_scratch);
+	crgpu_buffer_destroy(r->rq_vertices);
+#endif
+	crgpu_image_view_destroy(r->blit_src_view);
+	crgpu_image_destroy(r->blit_src);
+	crgpu_image_view_destroy(r->target_view);
+	crgpu_image_destroy(r->target);
+	crgpu_buffer *buffers[] = {&r->vertices, &r->indices, &r->args, &r->iargs, &r->big_args, &r->dargs, &r->storage, &r->start,
+	                           &r->words, &r->words_readback, &r->pixels_readback, &r->copy_src, &r->copy_dst, &r->cargs, &r->icargs,
+	                           &r->cargs32, &r->counts};
+	for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i)
+		crgpu_buffer_destroy(*buffers[i]);
+	crgpu_descriptor_pool_destroy(r->pool);
+	crgpu_compute_pipeline_destroy(r->count);
+	crgpu_graphics_pipeline_destroy(r->meshed);
+	crgpu_graphics_pipeline_destroy(r->vertex);
+	crgpu_descriptor_set_layout_destroy(r->layout);
+	for (uint32_t i = 0; i < 4; ++i)
+		crgpu_shader_module_destroy(r->modules[i]);
+	crgpu_command_list_destroy(r->bundle);
+	crgpu_command_allocator_destroy(r->bundle_allocator);
+	crgpu_command_list_destroy(r->copy_cmd);
+	crgpu_command_allocator_destroy(r->copy_allocator);
+	crgpu_command_list_destroy(r->compute_cmd);
+	crgpu_command_allocator_destroy(r->compute_allocator);
+	crgpu_command_list_destroy(r->cmd);
+	crgpu_command_allocator_destroy(r->allocator);
+	crgpu_device_destroy(r->device);
+}
+
+// Everything a run needs on a device of [features]; true when all of it
+// was made.
+static bool dd_setup(dd_run *r, crgpu_adapter adapter, CRGPU_FEATURES features, const char *name) {
+	memset(r, 0, sizeof(*r));
+	r->name = name;
+	CRGPU_ADAPTER_PROPERTIES properties;
+	memset(&properties, 0, sizeof(properties));
+	properties.base.type = CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES;
+	CHECK(crgpu_adapter_get_properties(adapter, &properties) == CR_SUCCESS);
+	bool fits = true;
+	for (uint32_t i = 0; i < properties.queue_pool_count; ++i) {
+		const CRGPU_QUEUE_POOL *pool = &properties.queue_pools[i];
+		uint64_t asked               = 0;
+		if (pool->kinds & CRGPU_QUEUE_KIND_DIRECT)
+			asked += 1;
+		if (pool->kinds & CRGPU_QUEUE_KIND_COMPUTE)
+			asked += 1;
+		if (pool->kinds & CRGPU_QUEUE_KIND_COPY)
+			asked += 1;
+		fits = fits && asked <= pool->max_queues;
+	}
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type           = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.direct_queue_count  = 1;
+	desc.compute_queue_count = fits ? 1 : 0;
+	desc.copy_queue_count    = fits ? 1 : 0;
+	desc.max_descriptors     = 16;
+	desc.max_samplers        = 4;
+	desc.required_features   = features;
+	desc.debug_name          = name;
+	CHECK(crgpu_device_create(adapter, &desc, &r->device) == CR_SUCCESS);
+	if (!r->device)
+		return false;
+	r->features       = crgpu_device_get_features(r->device);
+	r->max_draw_count = (r->features & CRGPU_FEATURE_MULTI_DRAW_INDIRECT) ? properties.max_draw_indirect_count : 1u;
+	CHECK(crgpu_command_queue_get(r->device, CRGPU_COMMAND_LIST_TYPE_DIRECT, 0, &r->queue) == CR_SUCCESS);
+	di_make_list(r->device, CRGPU_COMMAND_LIST_TYPE_DIRECT, &r->allocator, &r->cmd);
+	if (fits) {
+		di_make_list(r->device, CRGPU_COMMAND_LIST_TYPE_COMPUTE, &r->compute_allocator, &r->compute_cmd);
+		di_make_list(r->device, CRGPU_COMMAND_LIST_TYPE_COPY, &r->copy_allocator, &r->copy_cmd);
+	}
+#if CRGPU_EXT_BUNDLES
+	di_make_list(r->device, CRGPU_COMMAND_LIST_TYPE_BUNDLE, &r->bundle_allocator, &r->bundle);
+#endif
+
+	r->modules[0] = make_module(r->device, &crgpu_test_objects_clip_vert, "draw checks vertex");
+	r->modules[1] = make_module(r->device, &crgpu_test_objects_clip_frag, "draw checks fragment");
+#if CRGPU_EXT_MESH_SHADING
+	if (r->features & CRGPU_FEATURE_MESH_SHADING)
+		r->modules[2] = make_module(r->device, &crgpu_test_objects_clip_mesh, "draw checks mesh");
+#endif
+	r->modules[3] = make_module(r->device, &crgpu_test_objects_dispatch_count_comp, "draw checks counter");
+	if (r->modules[0] && r->modules[1])
+		r->vertex = vs_pipeline(r->device, r->modules[0], NULL, r->modules[1]);
+	if (r->modules[2] && r->modules[1])
+		r->meshed = vs_pipeline(r->device, NULL, r->modules[2], r->modules[1]);
+
+	crgpu_descriptor_set_layout_desc layout_desc;
+	memset(&layout_desc, 0, sizeof(layout_desc));
+	layout_desc.base.type                   = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC;
+	layout_desc.bindings[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	layout_desc.bindings[0].count           = 1;
+	layout_desc.bindings[0].stage_flags     = CRGPU_SHADER_STAGE_COMPUTE;
+	layout_desc.binding_count               = 1;
+	CHECK(crgpu_descriptor_set_layout_create(r->device, &layout_desc, &r->layout) == CR_SUCCESS);
+	r->count = di_pipeline(r->device, r->modules[3], r->layout, 0, "draw checks counter");
+	crgpu_descriptor_pool_desc pool_desc;
+	memset(&pool_desc, 0, sizeof(pool_desc));
+	pool_desc.base.type                     = CR_STRUCT_TYPE_GPU_DESCRIPTOR_POOL_DESC;
+	pool_desc.max_sets                      = 1;
+	pool_desc.pool_sizes[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	pool_desc.pool_sizes[0].count           = 1;
+	pool_desc.pool_size_count               = 1;
+	CHECK(crgpu_descriptor_pool_create(r->device, &pool_desc, &r->pool) == CR_SUCCESS);
+
+	// The full quad, then each pixel's (clip space +Y up, pixel row 0 at the
+	// top).
+	float vertices[DD_VERTICES_FLOATS];
+	static const float corners[DD_QUAD][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+	for (uint32_t q = 0; q < 1 + DD_PIXELS; ++q) {
+		const float x0 = q == 0 ? -1.0f : -1.0f + 0.5f * (float)((q - 1) % DD_SIZE);
+		const float y0 = q == 0 ? -1.0f : 1.0f - 0.5f * (float)((q - 1) / DD_SIZE + 1);
+		const float w  = q == 0 ? 2.0f : 0.5f;
+		for (uint32_t c = 0; c < DD_QUAD; ++c) {
+			float *v = vertices + (q * DD_QUAD + c) * 4;
+			v[0]     = x0 + corners[c][0] * w;
+			v[1]     = y0 + corners[c][1] * w;
+			v[2]     = 0.5f;
+			v[3]     = 1.0f;
+		}
+	}
+	static const uint16_t indices[DD_QUAD] = {0, 1, 2, 3, 4, 5};
+	uint32_t args[DD_ARGS_BYTES / 4], iargs[DD_ARGS_BYTES / 4], big_args[DD_BIG_ARGS_BYTES / 4];
+	memset(args, 0, sizeof(args));
+	memset(iargs, 0, sizeof(iargs));
+	memset(big_args, 0, sizeof(big_args));
+	for (uint32_t i = 0; i < 4; ++i) {
+		args[i * 4]     = DD_QUAD;
+		args[i * 4 + 1] = 1;
+	}
+	for (uint32_t i = 0; i < 3; ++i) {
+		iargs[i * 5]     = DD_QUAD;
+		iargs[i * 5 + 1] = 1;
+	}
+	static const uint32_t pixels[3] = {1, 6, 11};
+	for (uint32_t i = 0; i < 3; ++i) {
+		big_args[i * 8]     = DD_QUAD;
+		big_args[i * 8 + 1] = 1;
+		big_args[i * 8 + 2] = DD_QUAD * (1 + pixels[i]);
+	}
+	static const uint32_t dargs[6] = {2, 1, 1, 0, 1, 1};
+	const uint32_t zero            = 0;
+	const CRGPU_BUFFER_USAGE indirect = CRGPU_BUFFER_USAGE_INDIRECT;
+	r->vertices        = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_VERTEX, sizeof(vertices), vertices);
+	r->binding         = make_binding(r->vertices, 0, sizeof(vertices));
+	r->indices         = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_INDEX, sizeof(indices), indices);
+	r->args            = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, indirect, sizeof(args), args);
+	r->iargs           = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, indirect, sizeof(iargs), iargs);
+	r->big_args        = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, indirect, sizeof(big_args), big_args);
+	r->dargs           = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, indirect, sizeof(dargs), dargs);
+	r->storage         = make_buffer(r->device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE, DD_ARGS_BYTES, NULL);
+	r->start           = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, sizeof(zero), &zero);
+	r->words           = make_buffer(r->device, CRGPU_MEMORY_KIND_DEVICE,
+	                                 CRGPU_BUFFER_USAGE_STORAGE | CRGPU_BUFFER_USAGE_TRANSFER_SRC | CRGPU_BUFFER_USAGE_TRANSFER_DST | indirect, 16,
+	                                 NULL);
+	uint32_t cargs[16], icargs[20], cargs32[33];
+	memset(cargs, 0, sizeof(cargs));
+	memset(icargs, 0, sizeof(icargs));
+	for (uint32_t i = 0; i < 33; ++i)
+		cargs32[i] = 0xA5A5A5A5u; // the caller's own bytes between entries
+	for (uint32_t i = 0; i < 4; ++i) {
+		cargs[i * 4]          = DD_QUAD;
+		cargs[i * 4 + 1]      = 1;
+		cargs[i * 4 + 2]      = DD_QUAD * (1 + i);
+		icargs[i * 5]         = DD_QUAD;
+		icargs[i * 5 + 1]     = 1;
+		icargs[i * 5 + 3]     = DD_QUAD * (1 + i);
+		cargs32[i * 8]        = DD_QUAD;
+		cargs32[i * 8 + 1]    = 1;
+		cargs32[i * 8 + 2]    = DD_QUAD * (1 + i);
+		cargs32[i * 8 + 3]    = 0;
+	}
+	cargs32[32]                   = 3;
+	static const uint32_t counts[4] = {9, 0, 2, 0};
+	r->cargs           = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, indirect, sizeof(cargs), cargs);
+	r->icargs          = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, indirect, sizeof(icargs), icargs);
+	r->cargs32         = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, indirect, sizeof(cargs32), cargs32);
+	r->counts          = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, indirect, 14, counts);
+	r->words_readback  = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, 16, NULL);
+	r->copy_src        = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, 16, NULL);
+	r->copy_dst        = make_buffer(r->device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_TRANSFER_DST, 16, NULL);
+	r->target          = make_image(r->device, NULL,
+	                                CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC | CRGPU_IMAGE_USAGE_TRANSFER_DST,
+	                                CRGPU_FORMAT_R8G8B8A8_UNORM, DD_SIZE, DD_SIZE, "draw checks target");
+	r->target_view     = make_image_view(r->target, CRGPU_IMAGE_ASPECT_COLOR);
+	r->blit_src        = make_image(r->device, NULL, CRGPU_IMAGE_USAGE_TRANSFER_SRC, CRGPU_FORMAT_R8G8B8A8_UNORM, DD_SIZE, DD_SIZE,
+	                                "draw checks blit source");
+	r->blit_src_view   = make_image_view(r->blit_src, CRGPU_IMAGE_ASPECT_COLOR);
+	if (r->target) {
+		crgpu_image_get_buffer_copy_size(r->target, 0, &r->row_pitch, &r->total);
+		r->pixels_readback = make_buffer(r->device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, r->total, NULL);
+	}
+	if (r->pool && r->layout && r->words) {
+		crgpu_descriptor_set_desc set_desc;
+		memset(&set_desc, 0, sizeof(set_desc));
+		set_desc.base.type      = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_DESC;
+		set_desc.pool           = r->pool;
+		set_desc.set_layouts[0] = r->layout;
+		set_desc.set_count      = 1;
+		CHECK(crgpu_descriptor_set_create(r->device, &set_desc, &r->set) == CR_SUCCESS);
+		if (r->set) {
+			crgpu_descriptor_buffer_info info = {r->words, 0, 16};
+			crgpu_write_descriptor_set write;
+			memset(&write, 0, sizeof(write));
+			write.base.type        = CR_STRUCT_TYPE_GPU_WRITE_DESCRIPTOR_SET;
+			write.dst_set          = r->set;
+			write.descriptor_count = 1;
+			write.descriptor_type  = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			write.buffer_info      = &info;
+			crgpu_device_update_descriptor_sets(r->device, &write, 1);
+		}
+	}
+#if CRGPU_EXT_RAY_QUERY
+	if (r->features & CRGPU_FEATURE_RAY_QUERY) {
+		static const float triangle[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+		r->rq_vertices = make_buffer(r->device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT, sizeof(triangle),
+		                             triangle);
+		r->rq_geometry = rq_triangles(r->rq_vertices);
+		r->rq_inputs   = rq_bottom_inputs(&r->rq_geometry, CRGPU_ACCELERATION_STRUCTURE_BUILD_PREFER_FAST_BUILD);
+		crgpu_acceleration_structure_sizes sizes = rq_sizes_out();
+		CHECK(crgpu_device_get_acceleration_structure_build_sizes(r->device, &r->rq_inputs, &sizes) == CR_SUCCESS);
+		const crgpu_acceleration_structure_desc as_desc =
+		    rq_desc(CRGPU_ACCELERATION_STRUCTURE_LEVEL_BOTTOM, sizes.storage_size, 0, false, "draw checks bottom level");
+		if (sizes.storage_size)
+			CHECK(crgpu_acceleration_structure_create(r->device, &as_desc, &r->rq_bottom) == CR_SUCCESS);
+		r->rq_scratch = make_buffer(r->device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE, sizes.build_scratch_size + 256, NULL);
+		if (!r->rq_scratch) {
+			crgpu_acceleration_structure_destroy(r->rq_bottom);
+			r->rq_bottom = NULL;
+		}
+	}
+#endif
+	return r->cmd && r->vertex && r->count && r->set && r->vertices && r->indices && r->args && r->iargs && r->big_args && r->dargs &&
+	       r->storage && r->start && r->words && r->words_readback && r->pixels_readback && r->copy_src && r->copy_dst && r->target_view &&
+	       r->blit_src_view && r->cargs && r->icargs && r->cargs32 && r->counts;
+}
+
+static void dd_run_all(dd_run *r, bool every) {
+	if (every) {
+		dd_test_draw_refusals(r);
+		dd_test_draw_events(r);
+		dd_test_dispatch_refusals(r);
+		dd_test_dispatch_events(r);
+		dd_test_dispatch_indirect_pipeline(r);
+		dd_test_clear_record(r);
+	}
+#if CRGPU_EXT_MESH_SHADING
+	dd_test_mesh_refusals(r);
+#endif
+	dd_test_draw_indirect_refusals(r);
+	dd_test_zero_counts(r);
+#if CRGPU_EXT_DRAW_INDIRECT_COUNT
+	dc_run_all(r);
+#endif
+	printf("crgpu_objects_test: draw and dispatch checks: %u cases (%s)\n", r->cases, r->name);
+}
+
+/* crgpu_draw_dispatch_checks_draft.h's tests (cards S55 and S56): every case
+ * on a device with no features, then the mesh, indirect-draw and zero-count
+ * cases again, with the events' acceleration structure build, on one with
+ * every feature of mesh shading, multi-draw indirect, ray queries and draw
+ * indirect count the adapter has. crgpu_draw_indirect_count_draft.h's
+ * (card S91) run on each of those, and on a device with draw indirect
+ * count alone (one draw a call at most). */
+static void test_draw_dispatch_checks(crgpu_adapter adapter, CRGPU_FEATURES supported) {
+	dd_run r;
+	if (dd_setup(&r, adapter, 0, "no features"))
+		dd_run_all(&r, true);
+	dd_teardown(&r);
+#if CRGPU_EXT_DRAW_INDIRECT_COUNT
+	// The count draws (card S91) with one draw a call at most: the maximum's
+	// refusal without CRGPU_FEATURE_MULTI_DRAW_INDIRECT.
+	if (supported & CRGPU_FEATURE_DRAW_INDIRECT_COUNT) {
+		if (dd_setup(&r, adapter, CRGPU_FEATURE_DRAW_INDIRECT_COUNT, "draw indirect count without multi-draw indirect")) {
+			dc_run_all(&r);
+			printf("crgpu_objects_test: draw and dispatch checks: %u cases (%s)\n", r.cases, r.name);
+		}
+		dd_teardown(&r);
+	} else {
+		printf("crgpu_objects_test: objects_draw_indirect_count: the adapter has no CRGPU_FEATURE_DRAW_INDIRECT_COUNT\n");
+	}
+#endif
+	const CRGPU_FEATURES wanted = supported & (CRGPU_FEATURE_MESH_SHADING | CRGPU_FEATURE_MULTI_DRAW_INDIRECT | CRGPU_FEATURE_RAY_QUERY |
+	                                           CRGPU_FEATURE_DRAW_INDIRECT_COUNT);
+	if (!wanted) {
+		printf("crgpu_objects_test: draw and dispatch checks: the adapter has neither mesh shading, multi-draw indirect nor ray queries\n");
+		return;
+	}
+	if (dd_setup(&r, adapter, wanted, "mesh shading, multi-draw indirect, ray queries and draw indirect count where the adapter has them")) {
+		dd_run_all(&r, false);
+		if (r.features & CRGPU_FEATURE_RAY_QUERY)
+			dd_event_case(&r, DD_EVENT_BUILD, "objects_dispatch_events");
+	}
+	dd_teardown(&r);
+}
+
 // ---- Fence waits between queues (card S11 f) ------------------------------
 //
 // A submission waits on fence values: a copy queue's submission writes a
@@ -12729,8 +16381,21 @@ static void test_fence_waits(crgpu_adapter adapter) {
 		pattern[i] = fw_byte(i);
 	crgpu_buffer source = pattern ? make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, FW_BYTES, pattern) : NULL;
 	crgpu_buffer cleared = zeros ? make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, FW_BYTES, zeros) : NULL;
-	crgpu_buffer target =
-	    make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_TRANSFER_DST | CRGPU_BUFFER_USAGE_TRANSFER_SRC, FW_BYTES, NULL);
+	// Written on the copy queue, read on the direct one: shared between the
+	// two kinds (card S94).
+	crgpu_resource_queue_kinds_desc kinds;
+	memset(&kinds, 0, sizeof(kinds));
+	kinds.base.type = CR_STRUCT_TYPE_GPU_RESOURCE_QUEUE_KINDS_DESC;
+	kinds.kinds     = CRGPU_QUEUE_KIND_DIRECT | CRGPU_QUEUE_KIND_COPY;
+	crgpu_buffer_desc target_desc;
+	memset(&target_desc, 0, sizeof(target_desc));
+	target_desc.base.type   = CR_STRUCT_TYPE_GPU_BUFFER_DESC;
+	target_desc.base.next   = &kinds.base;
+	target_desc.usage       = CRGPU_BUFFER_USAGE_TRANSFER_DST | CRGPU_BUFFER_USAGE_TRANSFER_SRC;
+	target_desc.memory_kind = CRGPU_MEMORY_KIND_DEVICE;
+	target_desc.size        = FW_BYTES;
+	crgpu_buffer target     = NULL;
+	CHECK(crgpu_buffer_create(device, &target_desc, &target) == CR_SUCCESS);
 	crgpu_buffer back = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, FW_BYTES, NULL);
 
 	if (direct && copy && direct_cmd && copy_cmd && fence && source && cleared && target && back) {
@@ -12807,6 +16472,752 @@ static void test_fence_waits(crgpu_adapter adapter) {
 	crgpu_command_allocator_destroy(copy_alloc);
 	crgpu_command_allocator_destroy(direct_alloc);
 	crgpu_device_destroy(device);
+}
+
+// ---- A resource shared between queue kinds (card S94) ------------------------
+//
+// crgpu_resource_queue_kinds_desc on the buffer and image creates and the
+// heap's placement queries: the refusals in the contract's order, then the
+// use it exists for, on a device of a DIRECT, a COMPUTE and a COPY queue
+// where the adapter's pools hold them: (1) a storage buffer written by a
+// dispatch on COMPUTE and drawn from as vertices on DIRECT; (2) an image
+// filled by a copy on COPY and sampled on DIRECT; (3) a buffer written on
+// DIRECT and read back by a copy on COPY. Each later submission waits on a
+// fence value the earlier one signals.
+#define QS_SIZE 16u     // the draw's target, square
+#define QS_TEXELS 4u    // the sampled image, square
+#define QS_BYTES 4096u  // case (3)'s buffer
+
+typedef struct qs_run {
+	crgpu_device device;
+	CRGPU_QUEUE_KINDS has; // the kinds the device has a queue of
+	crgpu_heap buffers, images, attachments;
+	uint32_t n; // refusals and acceptances seen as the contract orders
+} qs_run;
+
+static crgpu_resource_queue_kinds_desc qs_kinds(CRGPU_QUEUE_KINDS kinds) {
+	crgpu_resource_queue_kinds_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type = CR_STRUCT_TYPE_GPU_RESOURCE_QUEUE_KINDS_DESC;
+	desc.kinds     = kinds;
+	return desc;
+}
+
+static crgpu_buffer_desc qs_buffer_desc(const void *next, CRGPU_BUFFER_USAGE usage, uint64_t size) {
+	crgpu_buffer_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type   = CR_STRUCT_TYPE_GPU_BUFFER_DESC;
+	desc.base.next   = (const CR_STRUCT_BASE *)next;
+	desc.usage       = usage;
+	desc.memory_kind = CRGPU_MEMORY_KIND_DEVICE;
+	desc.size        = size;
+	desc.debug_name  = "crgpu_objects_test shared buffer";
+	return desc;
+}
+
+static crgpu_image_desc qs_image_desc(const void *next, CRGPU_IMAGE_USAGE usage, CRGPU_FORMAT format, uint32_t size) {
+	crgpu_image_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+	desc.base.next    = (const CR_STRUCT_BASE *)next;
+	desc.usage        = usage;
+	desc.type         = CRGPU_IMAGE_TYPE_2D;
+	desc.format       = format;
+	desc.width        = size;
+	desc.height       = size;
+	desc.depth        = 1;
+	desc.array_layers = 1;
+	desc.mip_levels   = 1;
+	desc.debug_name   = "crgpu_objects_test shared image";
+	return desc;
+}
+
+static void qs_seen(qs_run *r, CR_RESULT got, CR_RESULT want, const char *call, const char *what) {
+	if (got != want)
+		fprintf(stderr, "  %s, %s: %s, expected %s\n", call, what, cr_result_str(got), cr_result_str(want));
+	CHECK(got == want);
+	r->n += got == want;
+}
+
+// [desc] through the three buffer calls: each returns [want], and where it
+// is CR_SUCCESS the buffer's desc comes back without its chain (Q4).
+static void qs_buffer_expect(qs_run *r, const crgpu_buffer_desc *desc, CR_RESULT want, const char *what) {
+	crgpu_buffer buffer = NULL;
+	qs_seen(r, crgpu_buffer_create(r->device, desc, &buffer), want, "crgpu_buffer_create", what);
+	CHECK((buffer != NULL) == (want == CR_SUCCESS));
+	if (buffer) {
+		crgpu_buffer_desc read;
+		memset(&read, 0xA5, sizeof(read));
+		CHECK(crgpu_buffer_get_desc(buffer, &read) == CR_SUCCESS);
+		CHECK(read.base.type == CR_STRUCT_TYPE_GPU_BUFFER_DESC && read.base.next == NULL);
+		CHECK(read.size == desc->size && read.usage == desc->usage);
+		crgpu_buffer_destroy(buffer);
+	}
+	if (!r->buffers)
+		return;
+	crgpu_placement_requirements needs;
+	memset(&needs, 0, sizeof(needs));
+	needs.base.type = CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS;
+	qs_seen(r, crgpu_heap_get_buffer_placement_requirements(r->buffers, desc, &needs), want, "crgpu_heap_get_buffer_placement_requirements", what);
+	buffer = NULL;
+	qs_seen(r, crgpu_buffer_create_placed(r->buffers, 0, desc, &buffer), want, "crgpu_buffer_create_placed", what);
+	CHECK((buffer != NULL) == (want == CR_SUCCESS));
+	crgpu_buffer_destroy(buffer);
+}
+
+// The same for the three image calls; placed in the heap of the image's
+// class.
+static void qs_image_expect(qs_run *r, const crgpu_image_desc *desc, CR_RESULT want, const char *what) {
+	crgpu_image image = NULL;
+	qs_seen(r, crgpu_image_create(r->device, desc, &image), want, "crgpu_image_create", what);
+	CHECK((image != NULL) == (want == CR_SUCCESS));
+	if (image) {
+		crgpu_image_desc read;
+		memset(&read, 0xA5, sizeof(read));
+		CHECK(crgpu_image_get_desc(image, &read) == CR_SUCCESS);
+		CHECK(read.base.type == CR_STRUCT_TYPE_GPU_IMAGE_DESC && read.base.next == NULL);
+		CHECK(read.width == desc->width && read.usage == desc->usage);
+		crgpu_image_destroy(image);
+	}
+	const crgpu_heap heap =
+	    (desc->usage & (CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT)) ? r->attachments : r->images;
+	if (!heap)
+		return;
+	crgpu_placement_requirements needs;
+	memset(&needs, 0, sizeof(needs));
+	needs.base.type = CR_STRUCT_TYPE_GPU_PLACEMENT_REQUIREMENTS;
+	qs_seen(r, crgpu_heap_get_image_placement_requirements(heap, desc, &needs), want, "crgpu_heap_get_image_placement_requirements", what);
+	image = NULL;
+	qs_seen(r, crgpu_image_create_placed(heap, 0, desc, &image), want, "crgpu_image_create_placed", what);
+	CHECK((image != NULL) == (want == CR_SUCCESS));
+	crgpu_image_destroy(image);
+}
+
+// A kind of [r]'s device's, and one it has no queue of; 0 where there is
+// none.
+static CRGPU_QUEUE_KINDS qs_first(CRGPU_QUEUE_KINDS kinds) { return kinds & (~kinds + 1u); }
+
+// The refusals and acceptances on [r]'s device, in the contract's order.
+static void qs_refusals(qs_run *r) {
+	const CRGPU_QUEUE_KINDS all     = CRGPU_QUEUE_KIND_DIRECT | CRGPU_QUEUE_KIND_COMPUTE | CRGPU_QUEUE_KIND_COPY;
+	const CRGPU_QUEUE_KINDS one     = qs_first(r->has);
+	const CRGPU_QUEUE_KINDS missing = qs_first(all & ~r->has);
+	const CRGPU_QUEUE_KINDS two     = (r->has & ~one) ? one | qs_first(r->has & ~one) : 0;
+	const CRGPU_BUFFER_USAGE bu     = CRGPU_BUFFER_USAGE_STORAGE | CRGPU_BUFFER_USAGE_TRANSFER_SRC | CRGPU_BUFFER_USAGE_TRANSFER_DST;
+	const CRGPU_IMAGE_USAGE iu      = CRGPU_IMAGE_USAGE_SAMPLED | CRGPU_IMAGE_USAGE_TRANSFER_DST;
+	crgpu_resource_queue_kinds_desc k, k2;
+	crgpu_buffer_desc b;
+	crgpu_image_desc i;
+
+	// The struct's own field: 0, one kind, a bit past COPY; each before the
+	// buffer's size and the image's usage are read.
+	k = qs_kinds(0);
+	b = qs_buffer_desc(&k, bu, 256);
+	qs_buffer_expect(r, &b, CR_RESULT_GPU_INVALID_QUEUE_KINDS, "kinds 0");
+	b.size = 0;
+	qs_buffer_expect(r, &b, CR_RESULT_GPU_INVALID_QUEUE_KINDS, "kinds 0 before a size of 0");
+	k = qs_kinds(one);
+	b = qs_buffer_desc(&k, bu, 256);
+	qs_buffer_expect(r, &b, CR_RESULT_GPU_INVALID_QUEUE_KINDS, "one kind");
+	k = qs_kinds(r->has | (CRGPU_QUEUE_KIND_COPY << 1));
+	b = qs_buffer_desc(&k, bu, 256);
+	qs_buffer_expect(r, &b, CR_RESULT_GPU_INVALID_QUEUE_KINDS, "a bit past COPY");
+	k = qs_kinds(0);
+	i = qs_image_desc(&k, iu, CRGPU_FORMAT_R8G8B8A8_UNORM, QS_TEXELS);
+	qs_image_expect(r, &i, CR_RESULT_GPU_INVALID_QUEUE_KINDS, "kinds 0");
+	i.usage = CRGPU_IMAGE_USAGE_NONE;
+	qs_image_expect(r, &i, CR_RESULT_GPU_INVALID_QUEUE_KINDS, "kinds 0 before no usage");
+	k = qs_kinds(one);
+	i = qs_image_desc(&k, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, CRGPU_FORMAT_D32_FLOAT, QS_TEXELS);
+	qs_image_expect(r, &i, CR_RESULT_GPU_INVALID_QUEUE_KINDS, "one kind, on a depth image");
+
+	// A kind the device has no queue of, before the image's own refusal.
+	if (missing) {
+		k = qs_kinds(one | missing);
+		b = qs_buffer_desc(&k, bu, 256);
+		qs_buffer_expect(r, &b, CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE, "a kind with no queue");
+		i = qs_image_desc(&k, iu, CRGPU_FORMAT_R8G8B8A8_UNORM, QS_TEXELS);
+		qs_image_expect(r, &i, CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE, "a kind with no queue");
+		i = qs_image_desc(&k, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, CRGPU_FORMAT_D32_FLOAT, QS_TEXELS);
+		qs_image_expect(r, &i, CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE, "a kind with no queue, on a depth image");
+	}
+
+	// The struct twice in the chain.
+	k  = qs_kinds(two ? two : all);
+	k2 = qs_kinds(two ? two : all);
+	k.base.next = &k2.base;
+	b = qs_buffer_desc(&k, bu, 256);
+	qs_buffer_expect(r, &b, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "the struct twice");
+	i = qs_image_desc(&k, iu, CRGPU_FORMAT_R8G8B8A8_UNORM, QS_TEXELS);
+	qs_image_expect(r, &i, CR_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "the struct twice");
+
+	if (!two) {
+		printf("crgpu_objects_test: queue kinds: the device has one kind of queue, nothing to share; %u refusals as the contract orders\n", r->n);
+		return;
+	}
+
+	// Two kinds the device has: accepted.
+	k = qs_kinds(two);
+	b = qs_buffer_desc(&k, bu, 256);
+	qs_buffer_expect(r, &b, CR_SUCCESS, "two kinds");
+	if (r->has == all) {
+		k = qs_kinds(all);
+		b = qs_buffer_desc(&k, bu, 256);
+		qs_buffer_expect(r, &b, CR_SUCCESS, "three kinds");
+	}
+	k = qs_kinds(two);
+	i = qs_image_desc(&k, iu, CRGPU_FORMAT_R8G8B8A8_UNORM, QS_TEXELS);
+	qs_image_expect(r, &i, CR_SUCCESS, "two kinds");
+
+	// Images that can't be shared (Q3): a depth-stencil attachment, and a
+	// 4x multisampled one.
+	i = qs_image_desc(&k, CRGPU_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT, CRGPU_FORMAT_D32_FLOAT, QS_TEXELS);
+	qs_image_expect(r, &i, CR_RESULT_GPU_INVALID_IMAGE_USAGE, "a depth-stencil attachment");
+	crgpu_image_multisample_desc ms;
+	memset(&ms, 0, sizeof(ms));
+	ms.base.type    = CR_STRUCT_TYPE_GPU_IMAGE_MULTISAMPLE_DESC;
+	ms.sample_count = 4;
+	k               = qs_kinds(two);
+	k.base.next     = &ms.base;
+	i = qs_image_desc(&k, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT, CRGPU_FORMAT_R8G8B8A8_UNORM, QS_TEXELS);
+	qs_image_expect(r, &i, CR_RESULT_GPU_INVALID_IMAGE_USAGE, "4x multisampled, the kinds first");
+	// Beside a multisample desc of count 1, in either order: accepted.
+	ms.sample_count = 1;
+	qs_image_expect(r, &i, CR_SUCCESS, "beside a count of 1, the kinds first");
+	k           = qs_kinds(two);
+	ms.base.next = &k.base;
+	i = qs_image_desc(&ms, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT, CRGPU_FORMAT_R8G8B8A8_UNORM, QS_TEXELS);
+	qs_image_expect(r, &i, CR_SUCCESS, "beside a count of 1, the count first");
+	ms.sample_count = 4;
+	qs_image_expect(r, &i, CR_RESULT_GPU_INVALID_IMAGE_USAGE, "4x multisampled, the count first");
+	ms.base.next = NULL;
+	printf("crgpu_objects_test: queue kinds: %u refusals and acceptances as the contract orders\n", r->n);
+}
+
+// A device of a DIRECT queue and, where given, a COMPUTE and a COPY queue,
+// with the heaps the placement calls need.
+static bool qs_setup(qs_run *r, crgpu_adapter adapter, uint32_t compute, uint32_t copy) {
+	memset(r, 0, sizeof(*r));
+	crgpu_device_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type           = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	desc.direct_queue_count  = 1;
+	desc.compute_queue_count = compute;
+	desc.copy_queue_count    = copy;
+	desc.max_descriptors     = 16;
+	desc.max_samplers        = 4;
+	desc.debug_name          = "crgpu_objects_test queue kinds";
+	CHECK(crgpu_device_create(adapter, &desc, &r->device) == CR_SUCCESS);
+	if (!r->device)
+		return false;
+	r->has         = CRGPU_QUEUE_KIND_DIRECT | (compute ? CRGPU_QUEUE_KIND_COMPUTE : 0) | (copy ? CRGPU_QUEUE_KIND_COPY : 0);
+	r->buffers     = make_heap(r->device, CRGPU_HEAP_RESOURCE_CLASS_BUFFERS, "queue kinds buffers");
+	r->images      = make_heap(r->device, CRGPU_HEAP_RESOURCE_CLASS_IMAGES, "queue kinds images");
+	r->attachments = make_heap(r->device, CRGPU_HEAP_RESOURCE_CLASS_ATTACHMENT_IMAGES, "queue kinds attachments");
+	return r->buffers && r->images && r->attachments;
+}
+
+static void qs_teardown(qs_run *r) {
+	crgpu_heap_destroy(r->attachments);
+	crgpu_heap_destroy(r->images);
+	crgpu_heap_destroy(r->buffers);
+	crgpu_device_destroy(r->device);
+	memset(r, 0, sizeof(*r));
+}
+
+// One queue's list, its allocator and the queue.
+typedef struct qs_lane {
+	crgpu_command_queue queue;
+	crgpu_command_allocator allocator;
+	crgpu_command_list cmd;
+} qs_lane;
+
+static bool qs_lane_make(crgpu_device device, CRGPU_COMMAND_LIST_TYPE type, qs_lane *lane) {
+	memset(lane, 0, sizeof(*lane));
+	CHECK(crgpu_command_queue_get(device, type, 0, &lane->queue) == CR_SUCCESS);
+	crgpu_command_allocator_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type = CR_STRUCT_TYPE_GPU_COMMAND_ALLOCATOR_DESC;
+	desc.type      = type;
+	CHECK(crgpu_command_allocator_create(device, &desc, &lane->allocator) == CR_SUCCESS);
+	if (lane->allocator)
+		CHECK(crgpu_command_list_create(lane->allocator, &lane->cmd) == CR_SUCCESS);
+	return lane->queue && lane->cmd;
+}
+
+static void qs_lane_destroy(qs_lane *lane) {
+	if (lane->queue)
+		crgpu_command_queue_wait_idle(lane->queue);
+	crgpu_command_list_destroy(lane->cmd);
+	crgpu_command_allocator_destroy(lane->allocator);
+}
+
+static void qs_begin(qs_lane *lane) {
+	CHECK(crgpu_command_allocator_reset(lane->allocator) == CR_SUCCESS);
+	crgpu_command_list_begin(lane->cmd);
+}
+
+// [lane]'s list ended and submitted, waiting on [fence] at [wait] where that
+// isn't 0, signalling it to [signal].
+static void qs_submit(qs_lane *lane, crgpu_fence fence, uint64_t wait, uint64_t signal) {
+	crgpu_command_list_end(lane->cmd);
+	crgpu_submit_desc submit;
+	memset(&submit, 0, sizeof(submit));
+	submit.base.type          = CR_STRUCT_TYPE_GPU_SUBMIT_DESC;
+	submit.cmd_lists          = &lane->cmd;
+	submit.cmd_list_count     = 1;
+	submit.wait_fences        = wait ? &fence : NULL;
+	submit.wait_fence_values  = wait ? &wait : NULL;
+	submit.wait_fence_count   = wait ? 1 : 0;
+	submit.signal_fence       = fence;
+	submit.signal_fence_value = signal;
+	CHECK(crgpu_command_queue_submit(lane->queue, &submit) == CR_SUCCESS);
+}
+
+static void qs_fence_reaches(crgpu_device device, crgpu_fence fence, uint64_t value) {
+	CHECK(crgpu_fence_wait(device, &fence, &value, 1, true, UINT64_C(10000000000)) == CR_SUCCESS);
+}
+
+static crgpu_buffer qs_shared_buffer(crgpu_device device, CRGPU_QUEUE_KINDS kinds, CRGPU_BUFFER_USAGE usage, uint64_t size) {
+	crgpu_resource_queue_kinds_desc k = qs_kinds(kinds);
+	crgpu_buffer_desc desc            = qs_buffer_desc(&k, usage, size);
+	crgpu_buffer buffer               = NULL;
+	CHECK(crgpu_buffer_create(device, &desc, &buffer) == CR_SUCCESS);
+	return buffer;
+}
+
+static void qs_buffer_state(crgpu_command_list cmd, crgpu_buffer buffer, CRGPU_RESOURCE_STATE before, CRGPU_RESOURCE_STATE after) {
+	crgpu_buffer_barrier barrier;
+	memset(&barrier, 0, sizeof(barrier));
+	barrier.base.type    = CR_STRUCT_TYPE_GPU_BUFFER_BARRIER;
+	barrier.buffer       = buffer;
+	barrier.state_before = before;
+	barrier.state_after  = after;
+	crgpu_command_list_pipeline_barrier(cmd, &barrier, 1, NULL, 0);
+}
+
+// (1) Six vertices of a quad over the target's left half, as float bits
+// halved, doubled by objects_double_comp on COMPUTE into a buffer shared
+// with DIRECT, which draws them. Returns the pixels wrong.
+static uint32_t qs_compute_to_vertices(crgpu_device device, qs_lane *compute, qs_lane *direct, crgpu_fence fence) {
+	uint32_t wrong = 0;
+	float quad[6][4];
+	ds_quad(quad, -1.0f, -1.0f, 0.0f, 1.0f, 0.5f, false);
+	uint32_t halves[24];
+	memcpy(halves, quad, sizeof(halves));
+	for (int v = 0; v < 24; ++v)
+		halves[v] /= 2u; // every bit pattern here is even: -1, 0, 0.5 and 1
+	const uint64_t bytes = sizeof(halves);
+
+	crgpu_shader_module module = make_module(device, &crgpu_test_objects_double_comp, "queue kinds double");
+	crgpu_shader_module vertex = make_module(device, &crgpu_test_objects_clip_vert, "queue kinds vertex");
+	crgpu_shader_module frag   = make_module(device, &crgpu_test_objects_clip_frag, "queue kinds fragment");
+	const CRGPU_DESCRIPTOR_TYPE types[2] = {CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER, CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+	crgpu_descriptor_set_layout layout   = caps_layout_of(device, types, 2);
+	crgpu_compute_pipeline doubler       = caps_compute(device, module, layout, 2 * sizeof(uint32_t), "queue kinds double");
+
+	crgpu_graphics_pipeline_desc gd;
+	memset(&gd, 0, sizeof(gd));
+	gd.base.type                             = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC;
+	gd.vertex_module                         = vertex;
+	gd.fragment_module                       = frag;
+	gd.vertex_attributes[0].format           = CRGPU_FORMAT_R32G32B32A32_FLOAT;
+	gd.vertex_attribute_count                = 1;
+	gd.vertex_bindings[0].stride             = 4 * sizeof(float);
+	gd.vertex_binding_count                  = 1;
+	gd.primitive_topology                    = CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	gd.cull_mode                             = CRGPU_CULL_MODE_NONE;
+	gd.front_face_ccw                        = true;
+	gd.color_attachment_formats[0]           = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	gd.color_attachment_count                = 1;
+	gd.push_constant_ranges[0].stage_flags   = CRGPU_SHADER_STAGE_FRAGMENT;
+	gd.push_constant_ranges[0].size          = 4 * sizeof(float);
+	gd.push_constant_range_count             = 1;
+	gd.debug_name                            = "queue kinds draw";
+	crgpu_graphics_pipeline draw             = NULL;
+	if (vertex && frag)
+		CHECK(crgpu_graphics_pipeline_create(device, &gd, &draw) == CR_SUCCESS);
+
+	crgpu_descriptor_pool_desc pool_desc;
+	memset(&pool_desc, 0, sizeof(pool_desc));
+	pool_desc.base.type                     = CR_STRUCT_TYPE_GPU_DESCRIPTOR_POOL_DESC;
+	pool_desc.max_sets                      = 1;
+	pool_desc.pool_sizes[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	pool_desc.pool_sizes[0].count           = 2;
+	pool_desc.pool_size_count               = 1;
+	crgpu_descriptor_pool pool              = NULL;
+	CHECK(crgpu_descriptor_pool_create(device, &pool_desc, &pool) == CR_SUCCESS);
+	crgpu_descriptor_set set = NULL;
+	if (pool && layout) {
+		crgpu_descriptor_set_desc set_desc;
+		memset(&set_desc, 0, sizeof(set_desc));
+		set_desc.base.type      = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_DESC;
+		set_desc.pool           = pool;
+		set_desc.set_layouts[0] = layout;
+		set_desc.set_count      = 1;
+		CHECK(crgpu_descriptor_set_create(device, &set_desc, &set) == CR_SUCCESS);
+	}
+
+	crgpu_buffer upload = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, bytes, halves);
+	crgpu_buffer source = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE | CRGPU_BUFFER_USAGE_TRANSFER_DST, bytes, NULL);
+	crgpu_buffer shared = qs_shared_buffer(device, CRGPU_QUEUE_KIND_COMPUTE | CRGPU_QUEUE_KIND_DIRECT,
+	                                       CRGPU_BUFFER_USAGE_STORAGE | CRGPU_BUFFER_USAGE_VERTEX, bytes);
+	crgpu_image target  = make_image(device, NULL, CRGPU_IMAGE_USAGE_COLOR_ATTACHMENT | CRGPU_IMAGE_USAGE_TRANSFER_SRC,
+	                                 CRGPU_FORMAT_R8G8B8A8_UNORM, QS_SIZE, QS_SIZE, "queue kinds target");
+	crgpu_image_view view = make_image_view(target, CRGPU_IMAGE_ASPECT_COLOR);
+	uint64_t pitch = 0, total = 0;
+	crgpu_image_get_buffer_copy_size(target, 0, &pitch, &total);
+	crgpu_buffer readback = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, total, NULL);
+
+	if (!(doubler && draw && set && upload && source && shared && view && readback)) {
+		CHECK(!"case (1)'s objects were made");
+		++wrong;
+	} else {
+		crgpu_descriptor_buffer_info infos[2] = {{source, 0, bytes}, {shared, 0, bytes}};
+		crgpu_write_descriptor_set writes[2];
+		memset(writes, 0, sizeof(writes));
+		for (uint32_t w = 0; w < 2; ++w) {
+			writes[w].base.type        = CR_STRUCT_TYPE_GPU_WRITE_DESCRIPTOR_SET;
+			writes[w].dst_set          = set;
+			writes[w].dst_binding      = w;
+			writes[w].descriptor_count = 1;
+			writes[w].descriptor_type  = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			writes[w].buffer_info      = &infos[w];
+		}
+		crgpu_device_update_descriptor_sets(device, writes, 2);
+
+		// COMPUTE: the halves copied in, doubled into the shared buffer;
+		// signals 1.
+		qs_begin(compute);
+		qs_buffer_state(compute->cmd, source, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(compute->cmd, upload, source, 0, 0, bytes);
+		qs_buffer_state(compute->cmd, source, CRGPU_RESOURCE_STATE_COPY_DEST, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+		qs_buffer_state(compute->cmd, shared, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+		crgpu_command_list_bind_compute_pipeline(compute->cmd, doubler);
+		crgpu_command_list_bind_compute_descriptor_sets(compute->cmd, doubler, 0, &set, 1);
+		const uint32_t push[2] = {0u, 24u};
+		crgpu_command_list_push_compute_constants(compute->cmd, doubler, 0, sizeof(push), push);
+		CHECK(crgpu_command_list_dispatch(compute->cmd, 1, 1, 1) == CR_SUCCESS);
+		qs_submit(compute, fence, 0, 1);
+
+		// DIRECT: waits on 1, draws from the shared buffer from COMMON (the
+		// rule for every buffer at a submission's start), reads back; 2.
+		qs_begin(direct);
+		qs_buffer_state(direct->cmd, shared, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_VERTEX_BUFFER);
+		crgpu_command_list_image_barrier(direct->cmd, target, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		crgpu_rendering_begin_desc pass;
+		memset(&pass, 0, sizeof(pass));
+		pass.base.type                        = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
+		pass.color_attachments[0].image_view  = view;
+		pass.color_attachments[0].load_op     = CRGPU_LOAD_OP_CLEAR;
+		pass.color_attachments[0].store_op    = CRGPU_STORE_OP_STORE;
+		pass.color_attachments[0].clear_color[0] = 0.4f;
+		pass.color_attachments[0].clear_color[1] = 0.4f;
+		pass.color_attachments[0].clear_color[2] = 0.4f;
+		pass.color_attachments[0].clear_color[3] = 1.0f;
+		pass.color_attachment_count           = 1;
+		pass.width                            = QS_SIZE;
+		pass.height                           = QS_SIZE;
+		crgpu_command_list_begin_rendering(direct->cmd, &pass);
+		CRGPU_VIEWPORT viewport = {0.0f, 0.0f, (float)QS_SIZE, (float)QS_SIZE, 0.0f, 1.0f};
+		crgpu_command_list_set_viewports(direct->cmd, 0, 1, &viewport);
+		CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)QS_SIZE, (float)QS_SIZE};
+		crgpu_command_list_set_scissor_rects(direct->cmd, 0, 1, &scissor);
+		const crgpu_vertex_buffer_binding vertices = make_binding(shared, 0, bytes);
+		crgpu_command_list_set_vertex_buffers(direct->cmd, 0, 1, &vertices);
+		crgpu_command_list_bind_graphics_pipeline(direct->cmd, draw);
+		const float color[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+		crgpu_command_list_push_graphics_constants(direct->cmd, draw, 0, sizeof(color), color);
+		CHECK(crgpu_command_list_draw(direct->cmd, 6, 0) == CR_SUCCESS);
+		crgpu_command_list_end_rendering(direct->cmd);
+		crgpu_command_list_image_barrier(direct->cmd, target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
+		crgpu_image_buffer_copy_desc copy;
+		memset(&copy, 0, sizeof(copy));
+		copy.buffer_row_length = (uint32_t)(pitch / 4);
+		copy.array_layer_count = 1;
+		copy.width             = QS_SIZE;
+		copy.height            = QS_SIZE;
+		copy.depth             = 1;
+		CHECK(crgpu_command_list_copy_image_to_buffer(direct->cmd, target, readback, &copy) == CR_SUCCESS);
+		qs_submit(direct, fence, 1, 2);
+		qs_fence_reaches(device, fence, 2);
+
+		void *mapped = NULL;
+		CHECK(crgpu_buffer_map(readback, 0, total, &mapped) == CR_SUCCESS);
+		if (mapped) {
+			CHECK(crgpu_buffer_invalidate(readback, 0, total) == CR_SUCCESS);
+			for (uint32_t y = 0; y < QS_SIZE; ++y)
+				for (uint32_t x = 0; x < QS_SIZE; ++x)
+					wrong += x < QS_SIZE / 2 ? !pixel_is((const uint8_t *)mapped, (uint32_t)pitch, x, y, 0, 255, 0, 255)
+					                         : !pixel_is((const uint8_t *)mapped, (uint32_t)pitch, x, y, 102, 102, 102, 255);
+			crgpu_buffer_unmap(readback);
+		} else {
+			++wrong;
+		}
+	}
+	crgpu_buffer_destroy(readback);
+	crgpu_image_view_destroy(view);
+	crgpu_image_destroy(target);
+	crgpu_buffer_destroy(shared);
+	crgpu_buffer_destroy(source);
+	crgpu_buffer_destroy(upload);
+	crgpu_descriptor_pool_destroy(pool);
+	crgpu_graphics_pipeline_destroy(draw);
+	crgpu_compute_pipeline_destroy(doubler);
+	crgpu_descriptor_set_layout_destroy(layout);
+	crgpu_shader_module_destroy(frag);
+	crgpu_shader_module_destroy(vertex);
+	crgpu_shader_module_destroy(module);
+	return wrong;
+}
+
+// (2) A 4 x 4 image filled with (51, 102, 153, 204) by a copy on COPY,
+// moved to SHADER_READ_ONLY on DIRECT and sampled there at its middle by
+// objects_caps_sample_comp. Returns the channels wrong.
+static uint32_t qs_copy_to_sampled(crgpu_device device, qs_lane *copy, qs_lane *direct, crgpu_fence fence) {
+	uint32_t wrong = 0;
+	crgpu_resource_queue_kinds_desc k = qs_kinds(CRGPU_QUEUE_KIND_COPY | CRGPU_QUEUE_KIND_DIRECT);
+	crgpu_image_desc desc = qs_image_desc(&k, CRGPU_IMAGE_USAGE_SAMPLED | CRGPU_IMAGE_USAGE_TRANSFER_DST, CRGPU_FORMAT_R8G8B8A8_UNORM, QS_TEXELS);
+	crgpu_image image     = NULL;
+	CHECK(crgpu_image_create(device, &desc, &image) == CR_SUCCESS);
+	crgpu_image_view view = make_image_view(image, CRGPU_IMAGE_ASPECT_COLOR);
+	uint64_t pitch = 0, total = 0;
+	crgpu_image_get_buffer_copy_size(image, 0, &pitch, &total);
+	uint8_t *texels = (uint8_t *)calloc(1, (size_t)(total ? total : 1));
+	for (uint32_t y = 0; texels && y < QS_TEXELS; ++y)
+		for (uint32_t x = 0; x < QS_TEXELS; ++x) {
+			uint8_t *p = texels + y * pitch + x * 4;
+			p[0]       = 51;
+			p[1]       = 102;
+			p[2]       = 153;
+			p[3]       = 204;
+		}
+	crgpu_buffer upload  = texels ? make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, total, texels) : NULL;
+	crgpu_buffer out     = make_buffer(device, CRGPU_MEMORY_KIND_DEVICE, CRGPU_BUFFER_USAGE_STORAGE | CRGPU_BUFFER_USAGE_TRANSFER_SRC, 256, NULL);
+	crgpu_buffer back    = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, 256, NULL);
+	crgpu_shader_module module = make_module(device, &crgpu_test_objects_caps_sample_comp, "queue kinds sample");
+	const CRGPU_DESCRIPTOR_TYPE types[3] = {CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE, CRGPU_DESCRIPTOR_TYPE_SAMPLER,
+	                                        CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+	crgpu_descriptor_set_layout layout = caps_layout_of(device, types, 3);
+	crgpu_compute_pipeline sampler_pipeline = caps_compute(device, module, layout, 0, "queue kinds sample");
+	crgpu_descriptor_pool_desc pool_desc;
+	memset(&pool_desc, 0, sizeof(pool_desc));
+	pool_desc.base.type = CR_STRUCT_TYPE_GPU_DESCRIPTOR_POOL_DESC;
+	pool_desc.max_sets  = 1;
+	for (uint32_t t = 0; t < 3; ++t) {
+		pool_desc.pool_sizes[t].descriptor_type = types[t];
+		pool_desc.pool_sizes[t].count           = 1;
+	}
+	pool_desc.pool_size_count  = 3;
+	crgpu_descriptor_pool pool = NULL;
+	CHECK(crgpu_descriptor_pool_create(device, &pool_desc, &pool) == CR_SUCCESS);
+	crgpu_sampler_desc sampler_desc;
+	memset(&sampler_desc, 0, sizeof(sampler_desc));
+	sampler_desc.base.type      = CR_STRUCT_TYPE_GPU_SAMPLER_DESC;
+	sampler_desc.mag_filter     = CRGPU_FILTER_LINEAR;
+	sampler_desc.min_filter     = CRGPU_FILTER_LINEAR;
+	sampler_desc.mipmap_filter  = CRGPU_FILTER_NEAREST;
+	sampler_desc.address_mode_u = CRGPU_ADDRESS_MODE_CLAMP_TO_EDGE;
+	sampler_desc.address_mode_v = CRGPU_ADDRESS_MODE_CLAMP_TO_EDGE;
+	sampler_desc.address_mode_w = CRGPU_ADDRESS_MODE_CLAMP_TO_EDGE;
+	sampler_desc.max_anisotropy = 1.0f;
+	crgpu_sampler sampler       = NULL;
+	CHECK(crgpu_sampler_create(device, &sampler_desc, &sampler) == CR_SUCCESS);
+	crgpu_descriptor_set set = NULL;
+	if (pool && layout) {
+		crgpu_descriptor_set_desc set_desc;
+		memset(&set_desc, 0, sizeof(set_desc));
+		set_desc.base.type      = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_DESC;
+		set_desc.pool           = pool;
+		set_desc.set_layouts[0] = layout;
+		set_desc.set_count      = 1;
+		CHECK(crgpu_descriptor_set_create(device, &set_desc, &set) == CR_SUCCESS);
+	}
+
+	if (!(view && upload && out && back && sampler_pipeline && sampler && set)) {
+		CHECK(!"case (2)'s objects were made");
+		++wrong;
+	} else {
+		crgpu_descriptor_image_info image_info = {view, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY};
+		crgpu_descriptor_buffer_info out_info  = {out, 0, 256};
+		crgpu_write_descriptor_set writes[3];
+		memset(writes, 0, sizeof(writes));
+		writes[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+		writes[0].image_info      = &image_info;
+		writes[1].descriptor_type = CRGPU_DESCRIPTOR_TYPE_SAMPLER;
+		writes[1].sampler         = sampler;
+		writes[2].descriptor_type = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[2].buffer_info     = &out_info;
+		for (uint32_t w = 0; w < 3; ++w) {
+			writes[w].base.type        = CR_STRUCT_TYPE_GPU_WRITE_DESCRIPTOR_SET;
+			writes[w].dst_set          = set;
+			writes[w].dst_binding      = w;
+			writes[w].descriptor_count = 1;
+		}
+		crgpu_device_update_descriptor_sets(device, writes, 3);
+
+		// COPY: the texels copied in, left in TRANSFER_DST; signals 3.
+		qs_begin(copy);
+		crgpu_command_list_image_barrier(copy->cmd, image, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_TRANSFER_DST);
+		crgpu_image_buffer_copy_desc region;
+		memset(&region, 0, sizeof(region));
+		region.buffer_row_length = (uint32_t)(pitch / 4);
+		region.array_layer_count = 1;
+		region.width             = QS_TEXELS;
+		region.height            = QS_TEXELS;
+		region.depth             = 1;
+		CHECK(crgpu_command_list_copy_buffer_to_image(copy->cmd, upload, image, &region) == CR_SUCCESS);
+		qs_submit(copy, fence, 0, 3);
+
+		// DIRECT: waits on 3; the image's first barrier here is from the
+		// layout COPY left it in.
+		qs_begin(direct);
+		crgpu_command_list_image_barrier(direct->cmd, image, CRGPU_IMAGE_LAYOUT_TRANSFER_DST, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
+		qs_buffer_state(direct->cmd, out, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+		crgpu_command_list_bind_compute_pipeline(direct->cmd, sampler_pipeline);
+		crgpu_command_list_bind_compute_descriptor_sets(direct->cmd, sampler_pipeline, 0, &set, 1);
+		CHECK(crgpu_command_list_dispatch(direct->cmd, 1, 1, 1) == CR_SUCCESS);
+		qs_buffer_state(direct->cmd, out, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+		crgpu_command_list_copy_buffer(direct->cmd, out, back, 0, 0, 16);
+		qs_submit(direct, fence, 3, 4);
+		qs_fence_reaches(device, fence, 4);
+
+		void *mapped = NULL;
+		CHECK(crgpu_buffer_map(back, 0, 16, &mapped) == CR_SUCCESS);
+		if (mapped) {
+			CHECK(crgpu_buffer_invalidate(back, 0, 16) == CR_SUCCESS);
+			float got[4];
+			memcpy(got, mapped, sizeof(got));
+			const float want[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+			for (int c = 0; c < 4; ++c) {
+				const float d = got[c] - want[c];
+				if (d < -0.01f || d > 0.01f) {
+					fprintf(stderr, "  case (2): channel %d is %f, expected %f\n", c, (double)got[c], (double)want[c]);
+					++wrong;
+				}
+			}
+			crgpu_buffer_unmap(back);
+		} else {
+			++wrong;
+		}
+	}
+	crgpu_descriptor_pool_destroy(pool);
+	crgpu_sampler_destroy(sampler);
+	crgpu_compute_pipeline_destroy(sampler_pipeline);
+	crgpu_descriptor_set_layout_destroy(layout);
+	crgpu_shader_module_destroy(module);
+	crgpu_buffer_destroy(back);
+	crgpu_buffer_destroy(out);
+	crgpu_buffer_destroy(upload);
+	free(texels);
+	crgpu_image_view_destroy(view);
+	crgpu_image_destroy(image);
+	return wrong;
+}
+
+// (3) A buffer written by a copy on DIRECT and read back by a copy on COPY.
+// Returns the bytes wrong.
+static uint32_t qs_direct_to_copy(crgpu_device device, qs_lane *direct, qs_lane *copy, crgpu_fence fence) {
+	uint32_t wrong = 0;
+	uint8_t pattern[QS_BYTES];
+	for (uint32_t b = 0; b < QS_BYTES; ++b)
+		pattern[b] = (uint8_t)(b * 7u + 3u);
+	crgpu_buffer upload = make_buffer(device, CRGPU_MEMORY_KIND_UPLOAD, CRGPU_BUFFER_USAGE_TRANSFER_SRC, QS_BYTES, pattern);
+	crgpu_buffer shared = qs_shared_buffer(device, CRGPU_QUEUE_KIND_DIRECT | CRGPU_QUEUE_KIND_COPY,
+	                                       CRGPU_BUFFER_USAGE_TRANSFER_SRC | CRGPU_BUFFER_USAGE_TRANSFER_DST, QS_BYTES);
+	crgpu_buffer back   = make_buffer(device, CRGPU_MEMORY_KIND_READBACK, CRGPU_BUFFER_USAGE_TRANSFER_DST, QS_BYTES, NULL);
+	if (!(upload && shared && back)) {
+		CHECK(!"case (3)'s objects were made");
+		++wrong;
+	} else {
+		qs_begin(direct);
+		qs_buffer_state(direct->cmd, shared, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
+		crgpu_command_list_copy_buffer(direct->cmd, upload, shared, 0, 0, QS_BYTES);
+		qs_submit(direct, fence, 0, 5);
+		qs_begin(copy);
+		qs_buffer_state(copy->cmd, shared, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+		crgpu_command_list_copy_buffer(copy->cmd, shared, back, 0, 0, QS_BYTES);
+		qs_submit(copy, fence, 5, 6);
+		qs_fence_reaches(device, fence, 6);
+		void *mapped = NULL;
+		CHECK(crgpu_buffer_map(back, 0, QS_BYTES, &mapped) == CR_SUCCESS);
+		if (mapped) {
+			CHECK(crgpu_buffer_invalidate(back, 0, QS_BYTES) == CR_SUCCESS);
+			for (uint32_t b = 0; b < QS_BYTES; ++b)
+				wrong += ((const uint8_t *)mapped)[b] != pattern[b];
+			crgpu_buffer_unmap(back);
+		} else {
+			++wrong;
+		}
+	}
+	crgpu_buffer_destroy(back);
+	crgpu_buffer_destroy(shared);
+	crgpu_buffer_destroy(upload);
+	return wrong;
+}
+
+// Whether the adapter's pools hold a DIRECT, a COMPUTE and a COPY queue
+// together.
+static bool qs_pools_fit(crgpu_adapter adapter) {
+	CRGPU_ADAPTER_PROPERTIES properties;
+	memset(&properties, 0, sizeof(properties));
+	properties.base.type = CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES;
+	CHECK(crgpu_adapter_get_properties(adapter, &properties) == CR_SUCCESS);
+	bool fits = properties.queue_pools != NULL;
+	for (uint32_t p = 0; fits && p < properties.queue_pool_count; ++p) {
+		const CRGPU_QUEUE_POOL *pool = &properties.queue_pools[p];
+		uint32_t asked               = 0;
+		for (CRGPU_QUEUE_KINDS kind = CRGPU_QUEUE_KIND_DIRECT; kind <= CRGPU_QUEUE_KIND_COPY; kind <<= 1)
+			asked += (pool->kinds & kind) != 0;
+		fits = asked <= pool->max_queues;
+	}
+	return fits;
+}
+
+static void test_queue_kinds(crgpu_adapter adapter) {
+	qs_run r;
+	const bool fits = qs_pools_fit(adapter);
+	// Refusals on a device without a COPY queue (with a COMPUTE one where
+	// it fits beside DIRECT), then on one with all three.
+	if (qs_setup(&r, adapter, fits ? 1 : 0, 0))
+		qs_refusals(&r);
+	else
+		CHECK(!"the queue kinds' first device was made");
+	qs_teardown(&r);
+	if (!fits) {
+		printf("crgpu_objects_test: queue kinds: the adapter's pools can't hold a direct, a compute and a copy queue, the uses skipped\n");
+		return;
+	}
+	if (!qs_setup(&r, adapter, 1, 1)) {
+		CHECK(!"the queue kinds' second device was made");
+		qs_teardown(&r);
+		return;
+	}
+	qs_refusals(&r);
+	qs_lane direct, compute, copy;
+	const bool lanes = qs_lane_make(r.device, CRGPU_COMMAND_LIST_TYPE_DIRECT, &direct) &
+	                   qs_lane_make(r.device, CRGPU_COMMAND_LIST_TYPE_COMPUTE, &compute) &
+	                   qs_lane_make(r.device, CRGPU_COMMAND_LIST_TYPE_COPY, &copy);
+	crgpu_fence fence = NULL;
+	CHECK(crgpu_fence_create(r.device, CRGPU_FENCE_FLAG_NONE, 0, &fence) == CR_SUCCESS);
+	if (lanes && fence) {
+		const uint32_t one   = qs_compute_to_vertices(r.device, &compute, &direct, fence);
+		const uint32_t two   = qs_copy_to_sampled(r.device, &copy, &direct, fence);
+		const uint32_t three = qs_direct_to_copy(r.device, &direct, &copy, fence);
+		CHECK(one == 0);
+		CHECK(two == 0);
+		CHECK(three == 0);
+		printf("crgpu_objects_test: queue kinds: compute to vertices %u pixels wrong, copy to sampled %u channels wrong, "
+		       "direct to copy %u bytes wrong\n",
+		       one, two, three);
+	} else {
+		CHECK(!"the queue kinds' lanes were made");
+	}
+	crgpu_fence_destroy(fence);
+	qs_lane_destroy(&copy);
+	qs_lane_destroy(&compute);
+	qs_lane_destroy(&direct);
+	qs_teardown(&r);
 }
 
 // ---- A swap chain's frames -----------------------------------------------------
@@ -13743,6 +18154,7 @@ int main(int argc, char **argv) {
 	}
 	test_format_from_string();
 	test_texel_blocks();
+	test_const_arrays();
 
 	crtest_allocator tracker;
 	CR_ALLOCATOR allocator = crtest_allocator_make(&tracker);
@@ -13844,14 +18256,19 @@ int main(int argc, char **argv) {
 	test_drawing(adapter, properties.supported_features);
 	test_block_formats(adapter, properties.supported_features, &properties);
 	test_dual_source(adapter, properties.supported_features);
+	test_depth_only(adapter, properties.supported_features);
+	test_task_shaders(adapter, properties.supported_features);
+	test_immutable_samplers(adapter);
 	test_bind_ranges(adapter);
 	test_format_capabilities(adapter, properties.supported_features);
 	test_copy_rows(adapter, properties.supported_features);
 	test_dispatch_indirect(adapter);
+	test_draw_dispatch_checks(adapter, properties.supported_features);
 	test_barrier_old_layout(adapter);
 	test_transfer_order(adapter);
 	test_clear_value(adapter, true);
 	test_fence_waits(adapter);
+	test_queue_kinds(adapter);
 #if CRGPU_COMPILE_METAL_API && _DEBUG
 	test_lost_device(adapter);
 #else

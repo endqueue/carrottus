@@ -485,8 +485,10 @@ CR_RESULT crgpuvulkan___create_swapchain_internal(
 	// This is for Vulkan optimization
 	createInfo.oldSwapchain = oldHandle;
 
-	// Handle graphics vs presentation queue sharing here (Concurrent vs Exclusive)
-	// ...
+	// The images are used on crgpu_swap_chain_desc::queue only, rendered to
+	// and presented there (crgpu.h, card S94): EXCLUSIVE on that queue's
+	// family, which crgpu_adapter_supports_surface() has said can present.
+	createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
 	result = vkCreateSwapchainKHR(logicalDevice, &createInfo, NULL, &pSwapChain->_swapchain_vk);
 	if (result != VK_SUCCESS) {

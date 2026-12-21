@@ -36,7 +36,13 @@
 // crgpu_buffer_create_placed make after their argument checks.
 static CR_RESULT crgpumetal___internal_check_buffer_placement(
     crgpu_heap_metal *heap,
-    const crgpu_buffer_desc *desc) {
+    const crgpu_buffer_desc *desc,
+    const crgpu_resource_queue_kinds_desc *kinds) {
+	const CR_RESULT kinds_sr = crgpu___internal_check_queue_kinds(kinds, heap->_parent_device->_cmd_queue_count_direct,
+	                                                              heap->_parent_device->_cmd_queue_count_compute,
+	                                                              heap->_parent_device->_cmd_queue_count_copy);
+	if (kinds_sr != CR_SUCCESS)
+		return kinds_sr;
 	const CR_RESULT sr = crgpumetal___check_buffer_desc(heap->_parent_device->_features, desc);
 	if (sr != CR_SUCCESS)
 		return sr;
@@ -51,7 +57,15 @@ static CR_RESULT crgpumetal___internal_check_buffer_placement(
 static CR_RESULT crgpumetal___internal_check_image_placement(
     crgpu_heap_metal *heap,
     const crgpu_image_desc *desc,
-    uint32_t sample_count) {
+    uint32_t sample_count,
+    const crgpu_resource_queue_kinds_desc *kinds) {
+	CR_RESULT kinds_sr = crgpu___internal_check_queue_kinds(kinds, heap->_parent_device->_cmd_queue_count_direct,
+	                                                        heap->_parent_device->_cmd_queue_count_compute,
+	                                                        heap->_parent_device->_cmd_queue_count_copy);
+	if (kinds_sr == CR_SUCCESS)
+		kinds_sr = crgpu___internal_check_image_queue_kinds(kinds, desc, sample_count);
+	if (kinds_sr != CR_SUCCESS)
+		return kinds_sr;
 	const CR_RESULT sr = crgpumetal___check_image_desc(heap->_parent_device->_features, &heap->_parent_device->_adapter->_facts, desc, sample_count);
 	if (sr != CR_SUCCESS)
 		return sr;
@@ -213,7 +227,8 @@ CR_RESULT crgpu_heap_get_buffer_placement_requirements(
 		return CR_RESULT_GPU_INVALID_HEAP;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT desc_base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUFFER_DESC);
+	const crgpu_resource_queue_kinds_desc *kinds = NULL;
+	const CR_RESULT desc_base_sr                 = crgpu___internal_buffer_chain(desc, &kinds);
 	if (desc_base_sr != CR_SUCCESS)
 		return desc_base_sr;
 	if (!out_requirements)
@@ -222,7 +237,7 @@ CR_RESULT crgpu_heap_get_buffer_placement_requirements(
 	if (out_requirements_base_sr != CR_SUCCESS)
 		return out_requirements_base_sr;
 	crgpu_heap_metal *heap_metal = (crgpu_heap_metal *)heap;
-	const CR_RESULT sr            = crgpumetal___internal_check_buffer_placement(heap_metal, desc);
+	const CR_RESULT sr            = crgpumetal___internal_check_buffer_placement(heap_metal, desc, kinds);
 	if (sr != CR_SUCCESS)
 		return sr;
 	return crgpumetal___internal_placement_requirements(
@@ -241,8 +256,9 @@ CR_RESULT crgpu_heap_get_image_placement_requirements(
 		return CR_RESULT_GPU_INVALID_HEAP;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	uint32_t sample_count        = 1;
-	const CR_RESULT desc_base_sr = crgpu___internal_image_chain(desc, &sample_count);
+	uint32_t sample_count                        = 1;
+	const crgpu_resource_queue_kinds_desc *kinds = NULL;
+	const CR_RESULT desc_base_sr                 = crgpu___internal_image_chain(desc, &sample_count, &kinds);
 	if (desc_base_sr != CR_SUCCESS)
 		return desc_base_sr;
 	if (!out_requirements)
@@ -251,7 +267,7 @@ CR_RESULT crgpu_heap_get_image_placement_requirements(
 	if (out_requirements_base_sr != CR_SUCCESS)
 		return out_requirements_base_sr;
 	crgpu_heap_metal *heap_metal = (crgpu_heap_metal *)heap;
-	const CR_RESULT sr            = crgpumetal___internal_check_image_placement(heap_metal, desc, sample_count);
+	const CR_RESULT sr            = crgpumetal___internal_check_image_placement(heap_metal, desc, sample_count, kinds);
 	if (sr != CR_SUCCESS)
 		return sr;
 	MTLTextureDescriptor *texture_desc = crgpumetal___internal_new_placed_texture_descriptor(desc, sample_count);
@@ -273,13 +289,14 @@ CR_RESULT crgpu_buffer_create_placed(
 		return CR_RESULT_GPU_INVALID_HEAP;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUFFER_DESC);
+	const crgpu_resource_queue_kinds_desc *kinds = NULL;
+	const CR_RESULT base_sr                      = crgpu___internal_buffer_chain(desc, &kinds);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_buffer)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 	crgpu_heap_metal *heap_metal = (crgpu_heap_metal *)heap;
-	CR_RESULT sr                  = crgpumetal___internal_check_buffer_placement(heap_metal, desc);
+	CR_RESULT sr                  = crgpumetal___internal_check_buffer_placement(heap_metal, desc, kinds);
 	if (sr != CR_SUCCESS)
 		return sr;
 
@@ -301,6 +318,7 @@ CR_RESULT crgpu_buffer_create_placed(
 	CR_BIRTH_IN(buffer_metal, &heap_metal->_parent_device->_quarantine);
 	buffer_metal->_parent_device = heap_metal->_parent_device;
 	buffer_metal->_desc          = *desc;
+	buffer_metal->_desc.base     = cr_struct_base(CR_STRUCT_TYPE_GPU_BUFFER_DESC);
 	buffer_metal->_buffer_mtl    = [heap_metal->_heap_mtl newBufferWithLength:(NSUInteger)desc->size
 	                                                                   options:heap_metal->_resource_options_mtl
 	                                                                    offset:(NSUInteger)offset];
@@ -337,14 +355,15 @@ CR_RESULT crgpu_image_create_placed(
 		return CR_RESULT_GPU_INVALID_HEAP;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	uint32_t sample_count   = 1;
-	const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count);
+	uint32_t sample_count                        = 1;
+	const crgpu_resource_queue_kinds_desc *kinds = NULL;
+	const CR_RESULT base_sr                      = crgpu___internal_image_chain(desc, &sample_count, &kinds);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_image)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 	crgpu_heap_metal *heap_metal = (crgpu_heap_metal *)heap;
-	CR_RESULT sr                  = crgpumetal___internal_check_image_placement(heap_metal, desc, sample_count);
+	CR_RESULT sr                  = crgpumetal___internal_check_image_placement(heap_metal, desc, sample_count, kinds);
 	if (sr != CR_SUCCESS)
 		return sr;
 	sr = crgpu___internal_check_image_size(&heap_metal->_parent_device->_adapter->_facts.properties, desc);

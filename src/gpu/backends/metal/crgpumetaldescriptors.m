@@ -17,6 +17,7 @@
 #include "crcore.h"
 #include "crgpumetal.h"
 #include <Metal/Metal.h>
+#include <string.h>
 #include "../../../crstructbase.h"
 
 static MTLDataType crgpumetal___internal_descriptor_argument_data_type(CRGPU_DESCRIPTOR_TYPE type) {
@@ -59,24 +60,9 @@ static MTLSamplerAddressMode crgpumetal___internal_sampler_address_mode(CRGPU_AD
 	}
 }
 
-CR_RESULT crgpu_sampler_create(
-    crgpu_device device,
-    const crgpu_sampler_desc *desc,
-    crgpu_sampler *out_sampler) {
-	if (!device)
-		return CR_RESULT_GPU_INVALID_DEVICE;
-	if (CR_STALE(device, "crgpu_sampler_create", "device"))
-		return CR_RESULT_GPU_INVALID_DEVICE;
-	if (!desc)
-		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_SAMPLER_DESC);
-	if (base_sr != CR_SUCCESS)
-		return base_sr;
-	if (!out_sampler)
-		return CR_RESULT_NULL_OUTPUT_PARAMETER;
-
-	crgpu_device_metal *device_metal = (crgpu_device_metal *)device;
-
+// A checked sampler desc as Metal's descriptor (+1, the caller releases
+// it), for a sampler made alone and for a layout's immutable one alike.
+static MTLSamplerDescriptor *crgpumetal___sampler_descriptor(const crgpu_sampler_desc *desc) {
 	MTLSamplerDescriptor *sampler_desc = [[MTLSamplerDescriptor alloc] init];
 	sampler_desc.minFilter             = crgpumetal___internal_sampler_filter(desc->min_filter);
 	sampler_desc.magFilter             = crgpumetal___internal_sampler_filter(desc->mag_filter);
@@ -97,6 +83,46 @@ CR_RESULT crgpu_sampler_create(
 		};
 		sampler_desc.compareFunction = desc->compare_op < 8 ? functions[desc->compare_op] : MTLCompareFunctionAlways;
 	}
+	// The caller's colour (card S90), set only where an address mode reads
+	// it (ClampToBorderColor; iOS 14 and every macOS GPU).
+	if (crgpu___internal_sampler_reads_border(desc)) {
+		switch (desc->border_color) {
+		case CRGPU_BORDER_COLOR_OPAQUE_BLACK:
+			sampler_desc.borderColor = MTLSamplerBorderColorOpaqueBlack;
+			break;
+		case CRGPU_BORDER_COLOR_OPAQUE_WHITE:
+			sampler_desc.borderColor = MTLSamplerBorderColorOpaqueWhite;
+			break;
+		default:
+			sampler_desc.borderColor = MTLSamplerBorderColorTransparentBlack;
+			break;
+		}
+	}
+	return sampler_desc;
+}
+
+CR_RESULT crgpu_sampler_create(
+    crgpu_device device,
+    const crgpu_sampler_desc *desc,
+    crgpu_sampler *out_sampler) {
+	if (!device)
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	if (CR_STALE(device, "crgpu_sampler_create", "device"))
+		return CR_RESULT_GPU_INVALID_DEVICE;
+	if (!desc)
+		return CR_RESULT_NULL_DESC;
+	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_SAMPLER_DESC);
+	if (base_sr != CR_SUCCESS)
+		return base_sr;
+	if (!out_sampler)
+		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	const CR_RESULT fields_sr = crgpu___internal_check_sampler_fields(desc);
+	if (fields_sr != CR_SUCCESS)
+		return fields_sr;
+
+	crgpu_device_metal *device_metal = (crgpu_device_metal *)device;
+
+	MTLSamplerDescriptor *sampler_desc = crgpumetal___sampler_descriptor(desc);
 
 	id<MTLSamplerState> state = [device_metal->_device_mtl newSamplerStateWithDescriptor:sampler_desc];
 	[sampler_desc release];
@@ -165,6 +191,19 @@ uint32_t crgpumetal___set_ranges_normalize(crgpumetal_set_range *ranges, uint32_
 	return joined;
 }
 
+// Releases the sampler states [layout] made for its immutable bindings and
+// frees their array; nil entries (a failed create's) are skipped.
+static void crgpumetal___release_immutable_samplers(crgpu_descriptor_set_layout_metal *layout) {
+	if (!layout->_immutable_samplers_mtl)
+		return;
+	for (uint32_t i = 0; i < layout->_immutable_sampler_count; ++i)
+		if (layout->_immutable_samplers_mtl[i])
+			[layout->_immutable_samplers_mtl[i] release];
+	CR_DELETE_ARRAY(&layout->head.allocator, id<MTLSamplerState>, layout->_immutable_samplers_mtl, layout->_immutable_sampler_count);
+	layout->_immutable_samplers_mtl  = NULL;
+	layout->_immutable_sampler_count = 0;
+}
+
 CR_RESULT crgpu_descriptor_set_layout_create(
     crgpu_device device,
     const crgpu_descriptor_set_layout_desc *desc,
@@ -175,7 +214,9 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC);
+	// The base, and the one struct its chain may hold (card S90).
+	const crgpu_descriptor_set_layout_immutable_samplers_desc *immutable = NULL;
+	const CR_RESULT base_sr                                             = crgpu___internal_layout_chain(desc, &immutable);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_layout)
@@ -192,6 +233,15 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 	    ((crgpu_device_metal *)device)->_adapter->_facts.properties.max_dynamic_uniform_buffers, &dynamic);
 	if (bindings_sr != CR_SUCCESS)
 		return bindings_sr;
+	// The immutable samplers desc's entries and every sampler desc, before
+	// anything is made.
+	crgpu___immutable_bindings immutable_bindings;
+	memset(&immutable_bindings, 0, sizeof(immutable_bindings));
+	if (immutable) {
+		const CR_RESULT immutable_sr = crgpu___internal_check_immutable_samplers(desc, immutable, &immutable_bindings);
+		if (immutable_sr != CR_SUCCESS)
+			return immutable_sr;
+	}
 
 	CR_RESULT sr = CR_SUCCESS;
 
@@ -205,7 +255,40 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 	CR_BIRTH_IN(layout_metal, &device->_quarantine);
 	layout_metal->_parent_device = (crgpu_device_metal *)device;
 	layout_metal->_desc          = *desc;
-	layout_metal->_dynamic       = dynamic;
+	// The chain was read during the call only.
+	layout_metal->_desc.base.next = NULL;
+	layout_metal->_dynamic        = dynamic;
+	layout_metal->_immutable      = immutable_bindings;
+
+	// One sampler state per immutable sampler desc, each listed binding's
+	// in turn, kept by the layout and encoded into each set it makes.
+	if (immutable) {
+		for (uint32_t i = 0; i < immutable->entry_count; ++i) {
+			const int32_t at                  = crgpu___internal_layout_binding_index(desc, immutable->entries[i].binding);
+			layout_metal->_immutable_first[at] = layout_metal->_immutable_sampler_count;
+			layout_metal->_immutable_sampler_count += desc->bindings[at].count;
+		}
+		layout_metal->_immutable_samplers_mtl =
+		    CR_NEW_ARRAY_ZEROED(&layout_metal->head.allocator, id<MTLSamplerState>, layout_metal->_immutable_sampler_count);
+		if (!layout_metal->_immutable_samplers_mtl) {
+			sr = CR_RESULT_OUT_OF_MEMORY;
+			goto failedattempt;
+		}
+		for (uint32_t i = 0; i < immutable->entry_count; ++i) {
+			const crgpu_immutable_sampler_binding *entry = &immutable->entries[i];
+			const int32_t at                             = crgpu___internal_layout_binding_index(desc, entry->binding);
+			for (uint32_t k = 0; k < desc->bindings[at].count; ++k) {
+				MTLSamplerDescriptor *sampler_desc = crgpumetal___sampler_descriptor(&entry->samplers[k]);
+				id<MTLSamplerState> state = [layout_metal->_parent_device->_device_mtl newSamplerStateWithDescriptor:sampler_desc];
+				[sampler_desc release];
+				if (!state) {
+					sr = CR_RESULT_API_SPECIFIC_FAILURE;
+					goto failedattempt;
+				}
+				layout_metal->_immutable_samplers_mtl[layout_metal->_immutable_first[at] + k] = state;
+			}
+		}
+	}
 
 	{
 		NSMutableArray<MTLArgumentDescriptor *> *argument_descs =
@@ -306,6 +389,7 @@ failedattempt:
 		if (layout_metal->_argument_encoder_mtl) {
 			[layout_metal->_argument_encoder_mtl release];
 		}
+		crgpumetal___release_immutable_samplers(layout_metal);
 		CR_DELETE(&device->head.allocator, crgpu_descriptor_set_layout_metal, layout_metal);
 	}
 	return sr;
@@ -319,6 +403,7 @@ void crgpu_descriptor_set_layout_destroy(crgpu_descriptor_set_layout layout) {
 		if (layout_metal->_argument_encoder_mtl) {
 			[layout_metal->_argument_encoder_mtl release];
 		}
+		crgpumetal___release_immutable_samplers(layout_metal);
 		CRGPU___LIVE_REMOVE(&layout_metal->_parent_device->_live, CRGPU___OBJECT_DESCRIPTOR_SET_LAYOUT);
 		CR_KILL(layout);
 		const CR_ALLOCATOR allocator = layout_metal->head.allocator;
@@ -498,6 +583,25 @@ CR_RESULT crgpu_descriptor_set_create(
 			CR_DELETE(&pool_metal->head.allocator, crgpu_descriptor_set_metal, set_metal);
 			return CR_RESULT_API_SPECIFIC_FAILURE;
 		}
+		// The layout's immutable samplers, already in the set (card S90): at
+		// a SAMPLER binding's own index, a combined one's sampler index. A
+		// sampler state needs no residency (no useResource:).
+		if (layout_metal->_immutable.count) {
+			id<MTLArgumentEncoder> encoder = layout_metal->_argument_encoder_mtl;
+			[encoder setArgumentBuffer:set_metal->_argument_buffer_mtl offset:0];
+			const crgpu_descriptor_set_layout_desc *layout_desc = &layout_metal->_desc;
+			for (uint32_t b = 0; b < layout_desc->binding_count; ++b) {
+				const crgpu_descriptor_binding_desc *binding = &layout_desc->bindings[b];
+				if (!crgpu___internal_is_immutable(&layout_metal->_immutable, binding->binding))
+					continue;
+				const uint32_t first_index = binding->descriptor_type == CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+				                                 ? CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE + binding->binding
+				                                 : binding->binding;
+				for (uint32_t k = 0; k < binding->count; ++k)
+					[encoder setSamplerState:layout_metal->_immutable_samplers_mtl[layout_metal->_immutable_first[b] + k]
+					                 atIndex:first_index + k];
+			}
+		}
 
 		pool_metal->_tracked_sets_mtl[pool_metal->_allocated_set_count] = set_metal;
 		pool_metal->_allocated_set_count++;
@@ -559,10 +663,17 @@ void crgpu_device_update_descriptor_sets(
 	// top level (crgpu.h), checked the same way on every backend.
 	if (!crgpu___internal_check_acceleration_structure_writes(((crgpu_device_metal *)device)->_features, writes, write_count))
 		return;
-	// Dynamic uniform buffer writes (card A3), the same way on every backend.
-	if (!crgpu___internal_check_dynamic_writes(
-	        writes, write_count, ((crgpu_device_metal *)device)->_adapter->_facts.properties.uniform_buffer_offset_alignment))
+	// Buffer writes: card A3's dynamic ones, and every window's range and
+	// limit (card S96), the same way on every backend.
+	if (!crgpu___internal_check_buffer_writes(writes, write_count, &((crgpu_device_metal *)device)->_adapter->_facts.properties))
 		return;
+	// A SAMPLER write to a binding with immutable samplers (card S90), the
+	// same way on every backend.
+	for (uint32_t writes_i = 0; writes_i < write_count; ++writes_i) {
+		const crgpu_write_descriptor_set *write = &writes[writes_i];
+		if (write->dst_set && crgpu___internal_immutable_write_refused(&((crgpu_descriptor_set_metal *)write->dst_set)->_layout->_immutable, write))
+			return;
+	}
 
 	for (uint32_t i = 0; i < write_count; i++) {
 		const crgpu_write_descriptor_set *w = &writes[i];
@@ -612,8 +723,11 @@ void crgpu_device_update_descriptor_sets(
 			tracked_usage    = (w->descriptor_type == CRGPU_DESCRIPTOR_TYPE_STORAGE_IMAGE)
 			                       ? (MTLResourceUsageRead | MTLResourceUsageWrite)
 			                       : MTLResourceUsageRead;
-			// A combined descriptor's sampler is its second argument.
-			if (w->descriptor_type == CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && w->sampler) {
+			// A combined descriptor's sampler is its second argument; for a
+			// binding with immutable samplers, the one the set was made with
+			// stays (card S90), and the write's isn't read.
+			if (w->descriptor_type == CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && w->sampler &&
+			    !crgpu___internal_is_immutable(&layout_metal->_immutable, w->dst_binding)) {
 				crgpu_sampler_metal *sampler_metal = (crgpu_sampler_metal *)w->sampler;
 				[encoder setSamplerState:sampler_metal->_sampler_state_mtl
 				                 atIndex:CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE + argument_index];
@@ -682,13 +796,15 @@ static void crgpumetal___bind_render_sets(
 		uint32_t set_stages                                     = 0;
 		for (uint32_t b = 0; b < layout_desc->binding_count; b++)
 			set_stages |= (uint32_t)layout_desc->bindings[b].stage_flags;
-		uint32_t non_fragment_flags = is_mesh_pipeline ? (CRGPU_SHADER_STAGE_MESH | CRGPU_SHADER_STAGE_TASK) : CRGPU_SHADER_STAGE_VERTEX;
+		uint32_t non_fragment_flags = is_mesh_pipeline ? CRGPU_SHADER_STAGE_MESH : CRGPU_SHADER_STAGE_VERTEX;
 		// And only to a stage whose function in this pipeline reads the set
-		// (crgpu_shader_pipeline_metal::_non_fragment_set_mask).
+		// (crgpu_shader_pipeline_metal::_non_fragment_set_mask, and the
+		// object function's _object_set_mask, card S93).
 		uint32_t set_bit            = 1u << (first_set + i);
 		bool to_non_fragment        = (set_stages & non_fragment_flags) != 0 && (pipeline_metal->_non_fragment_set_mask & set_bit) != 0;
+		bool to_object              = (set_stages & CRGPU_SHADER_STAGE_TASK) != 0 && (pipeline_metal->_object_set_mask & set_bit) != 0;
 		bool to_fragment            = (set_stages & CRGPU_SHADER_STAGE_FRAGMENT) != 0 && (pipeline_metal->_fragment_set_mask & set_bit) != 0;
-		if (!to_non_fragment && !to_fragment)
+		if (!to_non_fragment && !to_object && !to_fragment)
 			continue;
 
 		// Set only where the stage doesn't have it already: Metal's
@@ -708,11 +824,16 @@ static void crgpumetal___bind_render_sets(
 				cmd_metal->_encoder_vertex_sets[set_index] = argument_mtl;
 			}
 		}
+		if (to_object && cmd_metal->_encoder_object_sets[set_index] != argument_mtl) {
+			[cmd_metal->_active_render_encoder setObjectBuffer:argument_mtl offset:0 atIndex:buffer_index];
+			cmd_metal->_encoder_object_sets[set_index] = argument_mtl;
+		}
 		if (to_fragment && cmd_metal->_encoder_fragment_sets[set_index] != argument_mtl) {
 			[cmd_metal->_active_render_encoder setFragmentBuffer:argument_mtl offset:0 atIndex:buffer_index];
 			cmd_metal->_encoder_fragment_sets[set_index] = argument_mtl;
 		}
-		MTLRenderStages resident_stages = (to_non_fragment ? non_fragment_stage : 0) | (to_fragment ? MTLRenderStageFragment : 0);
+		MTLRenderStages resident_stages = (to_non_fragment ? non_fragment_stage : 0) | (to_object ? MTLRenderStageObject : 0) |
+		                                  (to_fragment ? MTLRenderStageFragment : 0);
 
 		// Every resource reached only indirectly through this argument
 		// buffer must be marked resident on this encoder - see
@@ -880,11 +1001,16 @@ CR_RESULT crgpu_command_list_bind_graphics_descriptor_sets_dynamic(
 	// them into the encoder, and a stage that reads none ignores them.
 	if (cmd_metal->_active_render_encoder && pipeline_metal->_dynamic_total) {
 		const NSUInteger length = pipeline_metal->_dynamic_total * sizeof(uint32_t);
-		if (pipeline_metal->_is_mesh_pipeline)
+		if (pipeline_metal->_is_mesh_pipeline) {
 			[cmd_metal->_active_render_encoder setMeshBytes:cmd_metal->_dynamic_offsets_graphics
 			                                         length:length
 			                                        atIndex:CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX];
-		else
+			// The object function's too, where the pipeline has one (card S93).
+			if (pipeline_metal->_object_local_size_x != 0)
+				[cmd_metal->_active_render_encoder setObjectBytes:cmd_metal->_dynamic_offsets_graphics
+				                                           length:length
+				                                          atIndex:CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX];
+		} else
 			[cmd_metal->_active_render_encoder setVertexBytes:cmd_metal->_dynamic_offsets_graphics
 			                                           length:length
 			                                          atIndex:CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX];

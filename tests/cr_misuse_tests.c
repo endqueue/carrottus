@@ -2710,8 +2710,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
-			crgpu_command_list_dispatch(dead, (uint32_t){0}, (uint32_t){0}, (uint32_t){0});
-			unchecked++;
+			expect_refused("crgpu_command_list_dispatch", crgpu_command_list_dispatch(dead, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -2729,8 +2728,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
-			crgpu_command_list_dispatch_mesh(dead, (uint32_t){0}, (uint32_t){0}, (uint32_t){0});
-			unchecked++;
+			expect_refused("crgpu_command_list_dispatch_mesh", crgpu_command_list_dispatch_mesh(dead, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -2739,8 +2737,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
-			crgpu_command_list_draw(dead, (uint32_t){0}, (uint32_t){0});
-			unchecked++;
+			expect_refused("crgpu_command_list_draw", crgpu_command_list_draw(dead, (uint32_t){0}, (uint32_t){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -2749,8 +2746,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
-			crgpu_command_list_draw_indexed(dead, (uint32_t){0}, (uint32_t){0}, (int32_t){0});
-			unchecked++;
+			expect_refused("crgpu_command_list_draw_indexed", crgpu_command_list_draw_indexed(dead, (uint32_t){0}, (uint32_t){0}, (int32_t){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -2759,8 +2755,27 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
-			crgpu_command_list_draw_indexed_indirect(dead, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0});
-			unchecked++;
+			expect_refused("crgpu_command_list_draw_indexed_indirect", crgpu_command_list_draw_indexed_indirect(dead, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+#if defined(__linux__) || defined(_WIN32)
+	{
+		crgpu_command_list dead = dead_crgpu_command_list();
+		if (dead) {
+			expect_refused("crgpu_command_list_draw_indexed_indirect_count", crgpu_command_list_draw_indexed_indirect_count(dead, (crgpu_buffer){0}, (uint64_t){0}, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+#endif
+	{
+		crgpu_command_list dead = dead_crgpu_command_list();
+		if (dead) {
+			expect_refused("crgpu_command_list_draw_indexed_instanced", crgpu_command_list_draw_indexed_instanced(dead, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}, (int32_t){0}, (uint32_t){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -2769,28 +2784,27 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
-			crgpu_command_list_draw_indexed_instanced(dead, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}, (int32_t){0}, (uint32_t){0});
-			unchecked++;
+			expect_refused("crgpu_command_list_draw_indirect", crgpu_command_list_draw_indirect(dead, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0}));
 			calls++;
 		} else {
 			skipped++;
 		}
 	}
+#if defined(__linux__) || defined(_WIN32)
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
-			crgpu_command_list_draw_indirect(dead, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0});
-			unchecked++;
+			expect_refused("crgpu_command_list_draw_indirect_count", crgpu_command_list_draw_indirect_count(dead, (crgpu_buffer){0}, (uint64_t){0}, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0}));
 			calls++;
 		} else {
 			skipped++;
 		}
 	}
+#endif
 	{
 		crgpu_command_list dead = dead_crgpu_command_list();
 		if (dead) {
-			crgpu_command_list_draw_instanced(dead, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0});
-			unchecked++;
+			expect_refused("crgpu_command_list_draw_instanced", crgpu_command_list_draw_instanced(dead, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -3008,7 +3022,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_queue dead = dead_crgpu_command_queue();
 		if (dead) {
-			expect_refused("crgpu_command_queue_submit_lists", crgpu_command_queue_submit_lists(dead, (crgpu_command_list *){0}, (uint32_t){0}));
+			expect_refused("crgpu_command_queue_submit_lists", crgpu_command_queue_submit_lists(dead, (const crgpu_command_list *){0}, (uint32_t){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -3017,7 +3031,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_command_queue dead = dead_crgpu_command_queue();
 		if (dead) {
-			expect_refused("crgpu_command_queue_submit_lists_synced", crgpu_command_queue_submit_lists_synced(dead, (crgpu_command_list *){0}, (uint32_t){0}, (crgpu_swap_chain){0}));
+			expect_refused("crgpu_command_queue_submit_lists_synced", crgpu_command_queue_submit_lists_synced(dead, (const crgpu_command_list *){0}, (uint32_t){0}, (crgpu_swap_chain){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -3187,6 +3201,15 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_device dead = dead_crgpu_device();
 		if (dead) {
+			expect_refused("crgpu_device_get_memory_budget", crgpu_device_get_memory_budget(dead, (CRGPU_MEMORY_BUDGET *){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crgpu_device dead = dead_crgpu_device();
+		if (dead) {
 			crgpu_device_update_descriptor_sets(dead, (const crgpu_write_descriptor_set *){0}, (uint32_t){0});
 			unchecked++;
 			calls++;
@@ -3243,7 +3266,7 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crgpu_device dead = dead_crgpu_device();
 		if (dead) {
-			expect_refused("crgpu_fence_wait", crgpu_fence_wait(dead, (crgpu_fence *){0}, (const uint64_t *){0}, (uint32_t){0}, (_Bool){0}, (uint64_t){0}));
+			expect_refused("crgpu_fence_wait", crgpu_fence_wait(dead, (const crgpu_fence *){0}, (const uint64_t *){0}, (uint32_t){0}, (_Bool){0}, (uint64_t){0}));
 			calls++;
 		} else {
 			skipped++;
@@ -5001,31 +5024,31 @@ int main(void)
 	crgpu_command_list_destroy((crgpu_command_list){0});
 	unchecked++;
 	calls++;
-	crgpu_command_list_dispatch((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0});
-	unchecked++;
+	expect_error("crgpu_command_list_dispatch", crgpu_command_list_dispatch((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}));
 	calls++;
 	expect_error("crgpu_command_list_dispatch_indirect", crgpu_command_list_dispatch_indirect((crgpu_command_list){0}, (crgpu_buffer){0}, (uint64_t){0}));
 	calls++;
-	crgpu_command_list_dispatch_mesh((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0});
-	unchecked++;
+	expect_error("crgpu_command_list_dispatch_mesh", crgpu_command_list_dispatch_mesh((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}));
 	calls++;
-	crgpu_command_list_draw((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0});
-	unchecked++;
+	expect_error("crgpu_command_list_draw", crgpu_command_list_draw((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}));
 	calls++;
-	crgpu_command_list_draw_indexed((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (int32_t){0});
-	unchecked++;
+	expect_error("crgpu_command_list_draw_indexed", crgpu_command_list_draw_indexed((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (int32_t){0}));
 	calls++;
-	crgpu_command_list_draw_indexed_indirect((crgpu_command_list){0}, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0});
-	unchecked++;
+	expect_error("crgpu_command_list_draw_indexed_indirect", crgpu_command_list_draw_indexed_indirect((crgpu_command_list){0}, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0}));
 	calls++;
-	crgpu_command_list_draw_indexed_instanced((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}, (int32_t){0}, (uint32_t){0});
-	unchecked++;
+#if defined(__linux__) || defined(_WIN32)
+	expect_error("crgpu_command_list_draw_indexed_indirect_count", crgpu_command_list_draw_indexed_indirect_count((crgpu_command_list){0}, (crgpu_buffer){0}, (uint64_t){0}, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0}));
 	calls++;
-	crgpu_command_list_draw_indirect((crgpu_command_list){0}, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0});
-	unchecked++;
+#endif
+	expect_error("crgpu_command_list_draw_indexed_instanced", crgpu_command_list_draw_indexed_instanced((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}, (int32_t){0}, (uint32_t){0}));
 	calls++;
-	crgpu_command_list_draw_instanced((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0});
-	unchecked++;
+	expect_error("crgpu_command_list_draw_indirect", crgpu_command_list_draw_indirect((crgpu_command_list){0}, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0}));
+	calls++;
+#if defined(__linux__) || defined(_WIN32)
+	expect_error("crgpu_command_list_draw_indirect_count", crgpu_command_list_draw_indirect_count((crgpu_command_list){0}, (crgpu_buffer){0}, (uint64_t){0}, (crgpu_buffer){0}, (uint64_t){0}, (uint32_t){0}, (uint32_t){0}));
+	calls++;
+#endif
+	expect_error("crgpu_command_list_draw_instanced", crgpu_command_list_draw_instanced((crgpu_command_list){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}, (uint32_t){0}));
 	calls++;
 	crgpu_command_list_end((crgpu_command_list){0});
 	unchecked++;
@@ -5089,9 +5112,9 @@ int main(void)
 	calls++;
 	expect_error("crgpu_command_queue_submit", crgpu_command_queue_submit((crgpu_command_queue){0}, (const crgpu_submit_desc *){0}));
 	calls++;
-	expect_error("crgpu_command_queue_submit_lists", crgpu_command_queue_submit_lists((crgpu_command_queue){0}, (crgpu_command_list *){0}, (uint32_t){0}));
+	expect_error("crgpu_command_queue_submit_lists", crgpu_command_queue_submit_lists((crgpu_command_queue){0}, (const crgpu_command_list *){0}, (uint32_t){0}));
 	calls++;
-	expect_error("crgpu_command_queue_submit_lists_synced", crgpu_command_queue_submit_lists_synced((crgpu_command_queue){0}, (crgpu_command_list *){0}, (uint32_t){0}, (crgpu_swap_chain){0}));
+	expect_error("crgpu_command_queue_submit_lists_synced", crgpu_command_queue_submit_lists_synced((crgpu_command_queue){0}, (const crgpu_command_list *){0}, (uint32_t){0}, (crgpu_swap_chain){0}));
 	calls++;
 	crgpu_command_queue_wait_idle((crgpu_command_queue){0});
 	unchecked++;
@@ -5135,6 +5158,8 @@ int main(void)
 #endif
 	(void)crgpu_device_get_features((crgpu_device){0});
 	calls++;
+	expect_error("crgpu_device_get_memory_budget", crgpu_device_get_memory_budget((crgpu_device){0}, (CRGPU_MEMORY_BUDGET *){0}));
+	calls++;
 	crgpu_device_update_descriptor_sets((crgpu_device){0}, (const crgpu_write_descriptor_set *){0}, (uint32_t){0});
 	unchecked++;
 	calls++;
@@ -5149,7 +5174,7 @@ int main(void)
 	calls++;
 	expect_error("crgpu_fence_signal", crgpu_fence_signal((crgpu_device){0}, (crgpu_fence){0}, (uint64_t){0}));
 	calls++;
-	expect_error("crgpu_fence_wait", crgpu_fence_wait((crgpu_device){0}, (crgpu_fence *){0}, (const uint64_t *){0}, (uint32_t){0}, (_Bool){0}, (uint64_t){0}));
+	expect_error("crgpu_fence_wait", crgpu_fence_wait((crgpu_device){0}, (const crgpu_fence *){0}, (const uint64_t *){0}, (uint32_t){0}, (_Bool){0}, (uint64_t){0}));
 	calls++;
 	(void)crgpu_format_from_string((const char *){0});
 	calls++;

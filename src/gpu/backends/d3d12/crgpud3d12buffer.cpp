@@ -56,11 +56,19 @@ CR_RESULT crgpu_buffer_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUFFER_DESC);
+	const crgpu_resource_queue_kinds_desc *kinds = nullptr;
+	const CR_RESULT base_sr                      = crgpu___internal_buffer_chain(desc, &kinds);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_buffer)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	// A buffer decays to COMMON at every ExecuteCommandLists and is used on
+	// any queue type from there (card S94): the kinds are checked, and set
+	// nothing.
+	const CR_RESULT kinds_sr = crgpu___internal_check_queue_kinds(kinds, device->_cmd_queue_count_direct, device->_cmd_queue_count_compute,
+	                                                              device->_cmd_queue_count_copy);
+	if (kinds_sr != CR_SUCCESS)
+		return kinds_sr;
 	const CR_RESULT descResult = crgpu_d3d12_check_buffer_desc(device->_features, desc);
 	if (descResult != CR_SUCCESS)
 		return descResult;
@@ -74,6 +82,8 @@ CR_RESULT crgpu_buffer_create(
 	CR_BIRTH_IN(pResult, &device->_quarantine);
 	pResult->_device        = device;
 	pResult->_desc          = *desc;
+	// The caller's chain is read here only (card S94, Q4).
+	pResult->_desc.base     = cr_struct_base(CR_STRUCT_TYPE_GPU_BUFFER_DESC);
 
 	pResult->_d3d_resource_desc =
 	    crgpu_d3d12_create_resource_desc_from_buffer(desc);

@@ -3,7 +3,8 @@
  * crgpu_device_test's checks against Metal itself: whether it is in
  * MTLGPUFamilyApple10 (the image limits Metal's feature set tables give by
  * family), whether it samples BC and ASTC LDR (card S48's two feature
- * bits), and what decides its format capabilities (card S51).
+ * bits), what decides its format capabilities (card S51), and its largest
+ * buffer (card S96).
  */
 #ifndef CRGPU_TEST_METAL_FAMILY_H
 #define CRGPU_TEST_METAL_FAMILY_H
@@ -33,5 +34,11 @@ bool crgpu_test_metal_format_facts(
     uint32_t *out_apple_family,
     bool *out_float32_filtering,
     uint32_t *out_read_write_tier);
+
+/* The same GPU's maxBufferLength into [out_length] (card S96's two
+ * buffer ranges on Metal). False, the output 0, when no such GPU is found. */
+bool crgpu_test_metal_max_buffer_length(
+    const uint8_t adapter_id[16],
+    uint64_t *out_length);
 
 #endif

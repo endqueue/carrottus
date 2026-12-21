@@ -90,7 +90,7 @@ CR_RESULT crgpu_fence_signal(
 
 CR_RESULT crgpu_fence_wait(
     crgpu_device device,
-    crgpu_fence *fences,
+    const crgpu_fence *fences,
     const uint64_t *values,
     uint32_t fence_count,
     bool wait_all,

@@ -61,14 +61,21 @@ CR_RESULT crgpu_buffer_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_BUFFER_DESC);
+	const crgpu_resource_queue_kinds_desc *kinds = NULL;
+	const CR_RESULT base_sr                      = crgpu___internal_buffer_chain(desc, &kinds);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_buffer)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
 
 	crgpu_device_metal *device_metal = (crgpu_device_metal *)device;
-	CR_RESULT sr                      = crgpumetal___check_buffer_desc(device_metal->_features, desc);
+	// A Metal resource belongs to no queue (card S94): the kinds are
+	// checked, and change nothing.
+	CR_RESULT sr = crgpu___internal_check_queue_kinds(kinds, device_metal->_cmd_queue_count_direct, device_metal->_cmd_queue_count_compute,
+	                                                  device_metal->_cmd_queue_count_copy);
+	if (sr != CR_SUCCESS)
+		return sr;
+	sr = crgpumetal___check_buffer_desc(device_metal->_features, desc);
 	if (sr != CR_SUCCESS)
 		return sr;
 
@@ -81,6 +88,7 @@ CR_RESULT crgpu_buffer_create(
 	CR_BIRTH_IN(buffer_metal, &device_metal->_quarantine);
 	buffer_metal->_parent_device = device_metal;
 	buffer_metal->_desc          = *desc;
+	buffer_metal->_desc.base     = cr_struct_base(CR_STRUCT_TYPE_GPU_BUFFER_DESC);
 
 	buffer_metal->_buffer_mtl = [device_metal->_device_mtl
 	    newBufferWithLength:desc->size

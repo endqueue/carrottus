@@ -12,8 +12,8 @@
  *
  * The hot paths:
  * - Carrottus GPU recording and submitting a frame offscreen on a real device:
- *   reset the allocator, begin, a barrier, a pass that clears an image, a
- *   barrier out, end, crgpu_command_queue_submit() signalling a fence, and a wait
+ *   reset the allocator, begin, a barrier, a pass that clears an image and
+ *   records a draw of each kind (cards S55 and S56; a count draw, card S91, where the device has it), a barrier out, end, crgpu_command_queue_submit() signalling a fence, and a wait
  *   for the frame before. On every platform with an adapter.
  * - Carrottus GPU's block copy (card S48), on an adapter that samples BC or
  *   ASTC LDR: a 64 x 64 BC7 (or ASTC 4x4) image written each frame from an
@@ -149,9 +149,17 @@ typedef struct gpu_frame {
 } gpu_frame;
 
 /* A vertex and an index buffer the offscreen frame binds at an offset that
- * moves with the frame (card S97); NULL for none. */
+ * moves with the frame (card S97); NULL for none. Then, where [pipeline] is
+ * made, a draw of each kind (cards S55 and S56): a small triangle from
+ * [draw_vertices], by [draw_indices] for the indexed ones, and from
+ * [draw_args] ({3, 1, 0, 0} at 0, {3, 1, 0, 0, 0} at 16) for the indirect
+ * ones; and where [counted], a count draw (card S91) of the entry at 0, its
+ * count of 1 at 36. */
 typedef struct frame_binds {
 	crgpu_buffer vertices, indices;
+	crgpu_graphics_pipeline pipeline;
+	crgpu_buffer draw_vertices, draw_indices, draw_args;
+	bool counted;
 } frame_binds;
 #define FRAME_BIND_SPANS 8u
 #define FRAME_BIND_SPAN 64u
@@ -159,8 +167,9 @@ typedef struct frame_binds {
 /* The commands of one frame: the target into a colour attachment, a pass
  * that clears it (and sets the stencil reference, and binds [binds]' spans
  * when given), and the target out to [after]. */
-static void record_frame(crgpu_command_list cmd, crgpu_image_view view, uint32_t width, uint32_t height, CRGPU_IMAGE_LAYOUT before,
-                         CRGPU_IMAGE_LAYOUT after, uint64_t frame, const frame_binds *binds) {
+static CR_RESULT record_frame(crgpu_command_list cmd, crgpu_image_view view, uint32_t width, uint32_t height, CRGPU_IMAGE_LAYOUT before,
+                              CRGPU_IMAGE_LAYOUT after, uint64_t frame, const frame_binds *binds) {
+	CR_RESULT drawn = CR_SUCCESS;
 	crgpu_command_list_begin(cmd);
 	crgpu_command_list_image_barrier_view(cmd, view, before, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	crgpu_rendering_begin_desc pass;
@@ -187,9 +196,39 @@ static void record_frame(crgpu_command_list cmd, crgpu_image_view view, uint32_t
 		crgpu_command_list_set_index_buffer(cmd, binds->indices, at + 2 * (frame % 2), FRAME_BIND_SPAN - 2,
 		                                    (frame % 2) ? CRGPU_FORMAT_R16_UINT : CRGPU_FORMAT_R32_UINT);
 	}
+	// A draw of each kind, each checked against what is bound (cards S55
+	// and S56): the checks keep no state but the list's own record.
+	if (binds && binds->pipeline) {
+		const CRGPU_VIEWPORT viewport   = {0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+		const CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)width, (float)height};
+		crgpu_command_list_set_viewports(cmd, 0, 1, &viewport);
+		crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
+		crgpu_command_list_bind_graphics_pipeline(cmd, binds->pipeline);
+		const crgpu_vertex_buffer_binding triangle = {binds->draw_vertices, 0, 3 * 4 * sizeof(float)};
+		crgpu_command_list_set_vertex_buffers(cmd, 0, 1, &triangle);
+		crgpu_command_list_set_index_buffer(cmd, binds->draw_indices, 0, 4 * sizeof(uint16_t), CRGPU_FORMAT_R16_UINT);
+		const float color[4] = {0.0f, (float)(frame % 4) / 4.0f, 1.0f, 1.0f};
+		crgpu_command_list_push_graphics_constants(cmd, binds->pipeline, 0, sizeof(color), color);
+		const CR_RESULT each[6] = {
+		    crgpu_command_list_draw(cmd, 3, 0),
+		    crgpu_command_list_draw_indexed(cmd, 3, 0, 0),
+		    crgpu_command_list_draw_instanced(cmd, 3, 1, 0, 0),
+		    crgpu_command_list_draw_indexed_instanced(cmd, 3, 1, 0, 0, 0),
+		    crgpu_command_list_draw_indirect(cmd, binds->draw_args, 0, 1, sizeof(crgpu_draw_indirect_args)),
+		    crgpu_command_list_draw_indexed_indirect(cmd, binds->draw_args, 16, 1, sizeof(crgpu_draw_indexed_indirect_args)),
+		};
+		for (int i = 0; i < 6; ++i)
+			if (drawn == CR_SUCCESS)
+				drawn = each[i];
+#if CRGPU_EXT_DRAW_INDIRECT_COUNT
+		if (binds->counted && drawn == CR_SUCCESS)
+			drawn = crgpu_command_list_draw_indirect_count(cmd, binds->draw_args, 0, binds->draw_args, 36, 1, sizeof(crgpu_draw_indirect_args));
+#endif
+	}
 	crgpu_command_list_end_rendering(cmd);
 	crgpu_command_list_image_barrier_view(cmd, view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, after);
 	crgpu_command_list_end(cmd);
+	return drawn;
 }
 
 /* Offscreen: one frame, submitted with a fence signalled to [frame]; the
@@ -203,6 +242,8 @@ typedef struct offscreen {
 	uint64_t frame;
 	/* Of the timed runs: the time in crgpu_command_queue_submit() alone. */
 	uint64_t submit_ns;
+	/* The device has CRGPU_FEATURE_MEMORY_BUDGET: read once a frame (card S92). */
+	bool budgeted;
 } offscreen;
 
 static bool offscreen_frame(offscreen *o) {
@@ -219,9 +260,19 @@ static bool offscreen_frame(offscreen *o) {
 	if (crgpu_adapter_get_format_capabilities(o->f.adapter, CRGPU_FORMAT_R8G8B8A8_UNORM, &caps) != CR_SUCCESS ||
 	    !(caps & CRGPU_FORMAT_CAPABILITY_COLOR_ATTACHMENT))
 		return false;
-	record_frame(o->f.cmd, o->view, TARGET_SIZE, TARGET_SIZE,
-	             o->frame == 0 ? CRGPU_IMAGE_LAYOUT_UNDEFINED : CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY,
-	             CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, o->frame, &o->binds);
+	// The memory budget read each frame (card S92): the graphics API asked
+	// with its structs on the stack.
+	if (o->budgeted) {
+		CRGPU_MEMORY_BUDGET budget;
+		memset(&budget, 0, sizeof(budget));
+		budget.base.type = CR_STRUCT_TYPE_GPU_MEMORY_BUDGET;
+		if (crgpu_device_get_memory_budget(o->f.device, &budget) != CR_SUCCESS || budget.local_budget == 0)
+			return false;
+	}
+	if (record_frame(o->f.cmd, o->view, TARGET_SIZE, TARGET_SIZE,
+	                 o->frame == 0 ? CRGPU_IMAGE_LAYOUT_UNDEFINED : CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY,
+	                 CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, o->frame, &o->binds) != CR_SUCCESS)
+		return false;
 	++o->frame;
 	crgpu_submit_desc submit;
 	memset(&submit, 0, sizeof(submit));
@@ -237,6 +288,65 @@ static bool offscreen_frame(offscreen *o) {
 }
 
 static crgpu_buffer indirect_buffer(gpu_frame f, CRGPU_BUFFER_USAGE usage, uint64_t size, const char *name);
+
+/* An UPLOAD buffer of [usage] holding [size] bytes of [contents]. */
+static crgpu_buffer upload_buffer(gpu_frame f, CRGPU_BUFFER_USAGE usage, uint64_t size, const void *contents, const char *name) {
+	crgpu_buffer_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type   = CR_STRUCT_TYPE_GPU_BUFFER_DESC;
+	desc.usage       = usage;
+	desc.memory_kind = CRGPU_MEMORY_KIND_UPLOAD;
+	desc.size        = size;
+	desc.debug_name  = name;
+	crgpu_buffer buffer = NULL;
+	CHECK(crgpu_buffer_create(f.device, &desc, &buffer) == CR_SUCCESS);
+	void *mapped = NULL;
+	if (buffer && crgpu_buffer_map(buffer, 0, size, &mapped) == CR_SUCCESS && mapped) {
+		memcpy(mapped, contents, (size_t)size);
+		CHECK(crgpu_buffer_flush(buffer, 0, size) == CR_SUCCESS);
+		crgpu_buffer_unmap(buffer);
+	}
+	return buffer;
+}
+
+/* The draws' pipeline (cards S55 and S56): the clip shaders, a float4
+ * position at location 0, the colour pushed to the fragment stage. */
+static crgpu_graphics_pipeline draw_pipeline(gpu_frame f, crgpu_shader_module modules[2]) {
+	CRGPU_ADAPTER_PROPERTIES properties;
+	memset(&properties, 0, sizeof(properties));
+	properties.base.type = CR_STRUCT_TYPE_GPU_ADAPTER_PROPERTIES;
+	CHECK(crgpu_adapter_get_properties(f.adapter, &properties) == CR_SUCCESS);
+	const CRGPU_SHADER_FORMAT format = crgpu_test_shader_format(properties.shader_formats);
+	const crgpu_test_shader *shaders[2] = {&crgpu_test_objects_clip_vert, &crgpu_test_objects_clip_frag};
+	for (int i = 0; i < 2; ++i) {
+		crgpu_shader_module_desc module_desc = crgpu_test_module_desc(shaders[i], format, shaders[i]->entry_point);
+		if (module_desc.code)
+			CHECK(crgpu_shader_module_create(f.device, &module_desc, &modules[i]) == CR_SUCCESS);
+	}
+	crgpu_graphics_pipeline_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.base.type                           = CR_STRUCT_TYPE_GPU_GRAPHICS_PIPELINE_DESC;
+	desc.vertex_module                       = modules[0];
+	desc.fragment_module                     = modules[1];
+	desc.vertex_attributes[0].format         = CRGPU_FORMAT_R32G32B32A32_FLOAT;
+	desc.vertex_attribute_count              = 1;
+	desc.vertex_bindings[0].stride           = 4 * sizeof(float);
+	desc.vertex_binding_count                = 1;
+	desc.primitive_topology                  = CRGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	desc.cull_mode                           = CRGPU_CULL_MODE_NONE;
+	desc.depth_compare_op                    = CRGPU_COMPARE_OP_ALWAYS;
+	desc.color_attachment_formats[0]         = CRGPU_FORMAT_R8G8B8A8_UNORM;
+	desc.color_attachment_count              = 1;
+	desc.depth_format                        = CRGPU_FORMAT_UNKNOWN;
+	desc.push_constant_ranges[0].stage_flags = CRGPU_SHADER_STAGE_FRAGMENT;
+	desc.push_constant_ranges[0].size        = 4 * sizeof(float);
+	desc.push_constant_range_count           = 1;
+	desc.debug_name                          = "noalloc draws";
+	crgpu_graphics_pipeline pipeline         = NULL;
+	if (modules[0] && modules[1])
+		CHECK(crgpu_graphics_pipeline_create(f.device, &desc, &pipeline) == CR_SUCCESS);
+	return pipeline;
+}
 
 static void test_gpu_offscreen(gpu_frame f) {
 	offscreen o;
@@ -269,7 +379,18 @@ static void test_gpu_offscreen(gpu_frame f) {
 	CHECK(crgpu_fence_create(f.device, CRGPU_FENCE_FLAG_NONE, 0, &o.fence) == CR_SUCCESS);
 	o.binds.vertices = indirect_buffer(f, CRGPU_BUFFER_USAGE_VERTEX, FRAME_BIND_SPANS * FRAME_BIND_SPAN, "noalloc vertices");
 	o.binds.indices  = indirect_buffer(f, CRGPU_BUFFER_USAGE_INDEX, FRAME_BIND_SPANS * FRAME_BIND_SPAN, "noalloc indices");
-	if (o.view && o.fence && o.binds.vertices && o.binds.indices) {
+	static const float triangle[3][4]  = {{-1.0f, -1.0f, 0.5f, 1.0f}, {-0.9f, -1.0f, 0.5f, 1.0f}, {-1.0f, -0.9f, 0.5f, 1.0f}};
+	static const uint16_t corners[4]   = {0, 1, 2, 0};
+	static const uint32_t draw_args[10] = {3, 1, 0, 0, 3, 1, 0, 0, 0, 1};
+	crgpu_shader_module draw_modules[2] = {NULL, NULL};
+	o.binds.pipeline      = draw_pipeline(f, draw_modules);
+	o.binds.draw_vertices = upload_buffer(f, CRGPU_BUFFER_USAGE_VERTEX, sizeof(triangle), triangle, "noalloc triangle");
+	o.binds.draw_indices  = upload_buffer(f, CRGPU_BUFFER_USAGE_INDEX, sizeof(corners), corners, "noalloc triangle indices");
+	o.binds.draw_args     = upload_buffer(f, CRGPU_BUFFER_USAGE_INDIRECT, sizeof(draw_args), draw_args, "noalloc draw args");
+	o.binds.counted       = (crgpu_device_get_features(f.device) & CRGPU_FEATURE_DRAW_INDIRECT_COUNT) != 0;
+	o.budgeted            = (crgpu_device_get_features(f.device) & CRGPU_FEATURE_MEMORY_BUDGET) != 0;
+	if (o.view && o.fence && o.binds.vertices && o.binds.indices && o.binds.pipeline && o.binds.draw_vertices && o.binds.draw_indices &&
+	    o.binds.draw_args) {
 		bool ok = true;
 		for (int i = 0; i < WARM_UP && ok; ++i)
 			ok = offscreen_frame(&o);
@@ -279,7 +400,7 @@ static void test_gpu_offscreen(gpu_frame f) {
 			ok = offscreen_frame(&o);
 		alloc_trace_stop();
 		CHECK(ok);
-		report("Carrottus GPU recording and submitting a frame offscreen (its format's capabilities asked, a vertex and an index span bound at a new offset), a fence waited on");
+		report("Carrottus GPU recording and submitting a frame offscreen (its format's capabilities asked, a vertex and an index span bound at a new offset, a draw of each kind, the memory budget read), a fence waited on");
 
 		uint64_t best = UINT64_MAX, best_submit = UINT64_MAX;
 		for (int run = 0; run < TIMED_RUNS && ok; ++run) {
@@ -300,6 +421,12 @@ static void test_gpu_offscreen(gpu_frame f) {
 		uint64_t value = o.frame;
 		crgpu_fence_wait(f.device, &o.fence, &value, 1, true, UINT64_MAX);
 	}
+	crgpu_buffer_destroy(o.binds.draw_args);
+	crgpu_buffer_destroy(o.binds.draw_indices);
+	crgpu_buffer_destroy(o.binds.draw_vertices);
+	crgpu_graphics_pipeline_destroy(o.binds.pipeline);
+	crgpu_shader_module_destroy(draw_modules[1]);
+	crgpu_shader_module_destroy(draw_modules[0]);
 	crgpu_buffer_destroy(o.binds.indices);
 	crgpu_buffer_destroy(o.binds.vertices);
 	crgpu_fence_destroy(o.fence);
@@ -460,6 +587,13 @@ typedef struct indirect_dispatch {
 	 * COPY_DEST to COPY_DEST entry between (D3D12's buffer barriers grow
 	 * their scratch once, then never). */
 	crgpu_buffer copied, copy_source;
+	/* Card S90: objects_border_comp over a layout whose sampler is its own
+	 * (an immutable sampler), its set bound each frame; the 2 x 2 texture
+	 * it reads moved to SHADER_READ_ONLY in the first frame. */
+	crgpu_compute_pipeline border;
+	crgpu_descriptor_set border_set;
+	crgpu_image border_texture;
+	crgpu_buffer border_output;
 } indirect_dispatch;
 
 static void indirect_barrier(crgpu_command_list cmd, crgpu_buffer buffer, CRGPU_RESOURCE_STATE before, CRGPU_RESOURCE_STATE after) {
@@ -503,6 +637,19 @@ static bool indirect_dispatch_frame(indirect_dispatch *d) {
 		crgpu_command_list_push_compute_constants(cmd, d->dynamic, 0, sizeof(k), &k);
 		crgpu_command_list_dispatch(cmd, 1, 1, 1);
 		indirect_barrier(cmd, d->dynamic_output, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_COMMON);
+	}
+	// A set whose binding has an immutable sampler (card S90), bound and
+	// dispatched as any other.
+	if (d->border) {
+		if (d->frame == 0)
+			crgpu_command_list_image_barrier(cmd, d->border_texture, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
+		indirect_barrier(cmd, d->border_output, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS);
+		crgpu_command_list_bind_compute_pipeline(cmd, d->border);
+		crgpu_command_list_bind_compute_descriptor_sets(cmd, d->border, 0, &d->border_set, 1);
+		const CR_RESULT border_dispatched = crgpu_command_list_dispatch(cmd, 1, 1, 1);
+		if (dispatched == CR_SUCCESS)
+			dispatched = border_dispatched;
+		indirect_barrier(cmd, d->border_output, CRGPU_RESOURCE_STATE_UNORDERED_ACCESS, CRGPU_RESOURCE_STATE_COMMON);
 	}
 	if (d->copied) {
 		indirect_barrier(cmd, d->copied, CRGPU_RESOURCE_STATE_COMMON, CRGPU_RESOURCE_STATE_COPY_DEST);
@@ -726,6 +873,113 @@ static void test_gpu_dispatch_indirect(gpu_frame f) {
 	}
 	CHECK(d.dynamic != NULL);
 
+	// Card S90's layout: the texture, the output, and binding 2's sampler
+	// the layout's own (point, transparent black outside).
+	crgpu_descriptor_set_layout border_layout = NULL;
+	crgpu_shader_module border_module         = NULL;
+	crgpu_descriptor_pool border_pool         = NULL;
+	crgpu_image_view border_view              = NULL;
+	{
+		crgpu_sampler_desc sampler;
+		memset(&sampler, 0, sizeof(sampler));
+		sampler.base.type      = CR_STRUCT_TYPE_GPU_SAMPLER_DESC;
+		sampler.address_mode_u = CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER;
+		sampler.address_mode_v = CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER;
+		sampler.address_mode_w = CRGPU_ADDRESS_MODE_CLAMP_TO_BORDER;
+		sampler.max_anisotropy = 1.0f;
+		sampler.border_color   = CRGPU_BORDER_COLOR_TRANSPARENT_BLACK;
+		const crgpu_immutable_sampler_binding entry = {2, &sampler};
+		crgpu_descriptor_set_layout_immutable_samplers_desc immutable;
+		memset(&immutable, 0, sizeof(immutable));
+		immutable.base.type   = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_IMMUTABLE_SAMPLERS_DESC;
+		immutable.entry_count = 1;
+		immutable.entries     = &entry;
+		crgpu_descriptor_set_layout_desc border_desc;
+		memset(&border_desc, 0, sizeof(border_desc));
+		border_desc.base.type = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC;
+		border_desc.base.next = &immutable.base;
+		const CRGPU_DESCRIPTOR_TYPE border_types[3] = {CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE, CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		                                               CRGPU_DESCRIPTOR_TYPE_SAMPLER};
+		for (uint32_t i = 0; i < 3; ++i) {
+			border_desc.bindings[i].binding         = i;
+			border_desc.bindings[i].descriptor_type = border_types[i];
+			border_desc.bindings[i].count           = 1;
+			border_desc.bindings[i].stage_flags     = CRGPU_SHADER_STAGE_COMPUTE;
+		}
+		border_desc.binding_count = 3;
+		CHECK(crgpu_descriptor_set_layout_create(f.device, &border_desc, &border_layout) == CR_SUCCESS);
+	}
+	d.border = indirect_pipeline(f, format, &crgpu_test_objects_border_comp, border_layout, &border_module);
+	pool_desc.max_sets                      = 1;
+	pool_desc.pool_sizes[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	pool_desc.pool_sizes[0].count           = 1;
+	pool_desc.pool_sizes[1].descriptor_type = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	pool_desc.pool_sizes[1].count           = 1;
+	pool_desc.pool_sizes[2].descriptor_type = CRGPU_DESCRIPTOR_TYPE_SAMPLER;
+	pool_desc.pool_sizes[2].count           = 1;
+	pool_desc.pool_size_count               = 3;
+	CHECK(crgpu_descriptor_pool_create(f.device, &pool_desc, &border_pool) == CR_SUCCESS);
+	{
+		crgpu_image_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type          = CR_STRUCT_TYPE_GPU_IMAGE_DESC;
+		desc.usage              = CRGPU_IMAGE_USAGE_SAMPLED;
+		desc.type               = CRGPU_IMAGE_TYPE_2D;
+		desc.format             = CRGPU_FORMAT_R8G8B8A8_UNORM;
+		desc.clear_value.format = CRGPU_FORMAT_R8G8B8A8_UNORM;
+		desc.width              = 2;
+		desc.height             = 2;
+		desc.depth              = 1;
+		desc.array_layers       = 1;
+		desc.mip_levels         = 1;
+		desc.debug_name         = "noalloc border texture";
+		CHECK(crgpu_image_create(f.device, &desc, &d.border_texture) == CR_SUCCESS);
+	}
+	if (d.border_texture) {
+		crgpu_image_view_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type                           = CR_STRUCT_TYPE_GPU_IMAGE_VIEW_DESC;
+		desc.parent_image                        = d.border_texture;
+		desc.type                                = CRGPU_IMAGE_VIEW_TYPE_2D;
+		desc.subresource_range.aspect_mask       = CRGPU_IMAGE_ASPECT_COLOR;
+		desc.subresource_range.mip_level_count   = 1;
+		desc.subresource_range.array_layer_count = 1;
+		CHECK(crgpu_image_view_create(d.border_texture, &desc, &border_view) == CR_SUCCESS);
+	}
+	d.border_output = indirect_buffer(f, CRGPU_BUFFER_USAGE_STORAGE, 64, "noalloc border output");
+	if (border_pool && border_layout && border_view && d.border_output) {
+		// The texture at binding 0 and the output at 1 written; binding 2,
+		// the layout's own sampler, never is.
+		crgpu_descriptor_set_desc set_desc;
+		memset(&set_desc, 0, sizeof(set_desc));
+		set_desc.base.type      = CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_DESC;
+		set_desc.pool           = border_pool;
+		set_desc.set_layouts[0] = border_layout;
+		set_desc.set_count      = 1;
+		CHECK(crgpu_descriptor_set_create(f.device, &set_desc, &d.border_set) == CR_SUCCESS);
+		const crgpu_descriptor_image_info image  = {border_view, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY};
+		const crgpu_descriptor_buffer_info output = {d.border_output, 0, 64};
+		crgpu_write_descriptor_set writes[2];
+		memset(writes, 0, sizeof(writes));
+		for (uint32_t i = 0; i < 2; ++i) {
+			writes[i].base.type        = CR_STRUCT_TYPE_GPU_WRITE_DESCRIPTOR_SET;
+			writes[i].dst_set          = d.border_set;
+			writes[i].dst_binding      = i;
+			writes[i].descriptor_count = 1;
+		}
+		writes[0].descriptor_type = CRGPU_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+		writes[0].image_info      = &image;
+		writes[1].descriptor_type = CRGPU_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[1].buffer_info     = &output;
+		if (d.border_set)
+			crgpu_device_update_descriptor_sets(f.device, writes, 2);
+	}
+	if (!d.border_set) {
+		crgpu_compute_pipeline_destroy(d.border);
+		d.border = NULL;
+	}
+	CHECK(d.border != NULL);
+
 	if (d.writer && d.counter && d.args_set && d.words_set && d.fence) {
 		bool ok = true;
 		for (int i = 0; i < WARM_UP && ok; ++i)
@@ -736,7 +990,8 @@ static void test_gpu_dispatch_indirect(gpu_frame f) {
 			ok = indirect_dispatch_frame(&d);
 		alloc_trace_stop();
 		CHECK(ok);
-		report("Carrottus GPU writing a dispatch's counts and dispatching from them, a dynamic bind (card A3), and two copies into one buffer ordered (card S109)");
+		report("Carrottus GPU writing a dispatch's counts and dispatching from them, a dynamic bind (card A3), two copies into one buffer ordered "
+		       "(card S109), and a set with an immutable sampler (card S90)");
 		uint64_t best = UINT64_MAX;
 		for (int run = 0; run < TIMED_RUNS && ok; ++run) {
 			const uint64_t start = crperf_get_monotonic_time_ns();
@@ -752,6 +1007,13 @@ static void test_gpu_dispatch_indirect(gpu_frame f) {
 		crgpu_fence_wait(f.device, &d.fence, &value, 1, true, UINT64_MAX);
 	}
 	crgpu_fence_destroy(d.fence);
+	crgpu_buffer_destroy(d.border_output);
+	crgpu_image_view_destroy(border_view);
+	crgpu_image_destroy(d.border_texture);
+	crgpu_descriptor_pool_destroy(border_pool);
+	crgpu_compute_pipeline_destroy(d.border);
+	crgpu_shader_module_destroy(border_module);
+	crgpu_descriptor_set_layout_destroy(border_layout);
 	crgpu_buffer_destroy(d.copy_source);
 	crgpu_buffer_destroy(d.copied);
 	crgpu_buffer_destroy(d.dynamic_output);
@@ -983,7 +1245,8 @@ static void test_gpu(uint32_t adapter_index) {
 	memset(&device_desc, 0, sizeof(device_desc));
 	device_desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
 	device_desc.required_features  = (can_present ? CRGPU_FEATURE_PRESENT : 0) |
-	                                 (properties.supported_features & (CRGPU_FEATURE_TEXTURE_COMPRESSION_BC | CRGPU_FEATURE_TEXTURE_COMPRESSION_ASTC_LDR));
+	                                 (properties.supported_features & (CRGPU_FEATURE_TEXTURE_COMPRESSION_BC | CRGPU_FEATURE_TEXTURE_COMPRESSION_ASTC_LDR |
+	                                                                   CRGPU_FEATURE_DRAW_INDIRECT_COUNT | CRGPU_FEATURE_MEMORY_BUDGET));
 	device_desc.direct_queue_count = 1;
 	device_desc.max_descriptors    = 16;
 	device_desc.max_samplers       = 4;

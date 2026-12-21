@@ -46,17 +46,19 @@ static VkSamplerAddressMode crgpuvulkan___address_mode_internal(CRGPU_ADDRESS_MO
     }
 }
 
-CR_RESULT crgpu_sampler_create(
-    crgpu_device device,
-    const crgpu_sampler_desc *desc,
-    crgpu_sampler *out_sampler) {
-    if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
-    if (CR_STALE(device, "crgpu_sampler_create", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
-    if (!desc) return CR_RESULT_NULL_DESC;
-    const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_SAMPLER_DESC);
-    if (base_sr != CR_SUCCESS) return base_sr;
-    if (!out_sampler) return CR_RESULT_NULL_OUTPUT_PARAMETER;
+static VkBorderColor crgpuvulkan___border_color_internal(CRGPU_BORDER_COLOR colour) {
+    switch (colour) {
+        case CRGPU_BORDER_COLOR_OPAQUE_BLACK: return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+        case CRGPU_BORDER_COLOR_OPAQUE_WHITE: return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+        case CRGPU_BORDER_COLOR_TRANSPARENT_BLACK:
+        // Not read: no address mode asks for the border (checked first).
+        default: return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    }
+}
 
+// A checked sampler desc as Vulkan's, for a sampler made alone and for a
+// layout's immutable one alike.
+static VkSamplerCreateInfo crgpuvulkan___sampler_info(const crgpu_sampler_desc *desc) {
     VkSamplerCreateInfo info = {0};
     info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     info.magFilter = crgpuvulkan___filter_internal(desc->mag_filter);
@@ -73,7 +75,26 @@ CR_RESULT crgpu_sampler_create(
     // Carrottus GPU's compare ops are Vulkan's, value for value.
     info.compareEnable = desc->compare_enable ? VK_TRUE : VK_FALSE;
     info.compareOp = desc->compare_enable ? (VkCompareOp)desc->compare_op : VK_COMPARE_OP_ALWAYS;
-    info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    // The caller's colour (card S90): read only where an address mode asks
+    // for the border.
+    info.borderColor = crgpuvulkan___border_color_internal(desc->border_color);
+    return info;
+}
+
+CR_RESULT crgpu_sampler_create(
+    crgpu_device device,
+    const crgpu_sampler_desc *desc,
+    crgpu_sampler *out_sampler) {
+    if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
+    if (CR_STALE(device, "crgpu_sampler_create", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
+    if (!desc) return CR_RESULT_NULL_DESC;
+    const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_SAMPLER_DESC);
+    if (base_sr != CR_SUCCESS) return base_sr;
+    if (!out_sampler) return CR_RESULT_NULL_OUTPUT_PARAMETER;
+    const CR_RESULT fields_sr = crgpu___internal_check_sampler_fields(desc);
+    if (fields_sr != CR_SUCCESS) return fields_sr;
+
+    const VkSamplerCreateInfo info = crgpuvulkan___sampler_info(desc);
 
     crgpu_sampler_vulkan *pResult = CR_NEW_ZEROED(&device->head.allocator, crgpu_sampler_vulkan);
     if (!pResult) return CR_RESULT_OUT_OF_MEMORY;
@@ -108,6 +129,18 @@ void crgpu_sampler_destroy(crgpu_sampler sampler) {
     CR_RETIRE(CR_QUARANTINE_OF(sampler), &allocator, crgpu_sampler_vulkan, sampler);
 }
 
+// Destroys the VkSamplers [layout] made for its immutable bindings and frees
+// their array; VK_NULL_HANDLE entries (a failed create's) are skipped.
+static void crgpuvulkan___destroy_immutable_samplers(crgpu_descriptor_set_layout_vulkan *layout) {
+    if (!layout->_immutable_samplers_vk) return;
+    for (uint32_t i = 0; i < layout->_immutable_sampler_count; ++i)
+        if (layout->_immutable_samplers_vk[i] != VK_NULL_HANDLE)
+            vkDestroySampler(layout->_device._logical_device_vk, layout->_immutable_samplers_vk[i], NULL);
+    CR_DELETE_ARRAY(&layout->head.allocator, VkSampler, layout->_immutable_samplers_vk, layout->_immutable_sampler_count);
+    layout->_immutable_samplers_vk = NULL;
+    layout->_immutable_sampler_count = 0;
+}
+
 CR_RESULT crgpu_descriptor_set_layout_create(
     crgpu_device device,
     const crgpu_descriptor_set_layout_desc *desc,
@@ -115,7 +148,9 @@ CR_RESULT crgpu_descriptor_set_layout_create(
     if (!device) return CR_RESULT_GPU_INVALID_DEVICE;
     if (CR_STALE(device, "crgpu_descriptor_set_layout_create", "device")) return CR_RESULT_GPU_INVALID_DEVICE;
     if (!desc) return CR_RESULT_NULL_DESC;
-    const CR_RESULT base_sr = cr_struct_check(&desc->base, CR_STRUCT_TYPE_GPU_DESCRIPTOR_SET_LAYOUT_DESC);
+    // The base, and the one struct its chain may hold (card S90).
+    const crgpu_descriptor_set_layout_immutable_samplers_desc *immutable = NULL;
+    const CR_RESULT base_sr = crgpu___internal_layout_chain(desc, &immutable);
     if (base_sr != CR_SUCCESS) return base_sr;
     if (!out_layout) return CR_RESULT_NULL_OUTPUT_PARAMETER;
     if (desc->binding_count > CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET) return CR_RESULT_GPU_TOO_MANY_DESCRIPTOR_BINDINGS;
@@ -125,15 +160,50 @@ CR_RESULT crgpu_descriptor_set_layout_create(
     const CR_RESULT bindings_sr = crgpu___internal_check_layout_bindings(
         desc, device->_features, device->_adapter->_facts.properties.max_dynamic_uniform_buffers, &dynamic);
     if (bindings_sr != CR_SUCCESS) return bindings_sr;
+    // The immutable samplers desc's entries and every sampler desc, before
+    // anything native is made.
+    crgpu___immutable_bindings immutable_bindings = {0};
+    if (immutable) {
+        const CR_RESULT immutable_sr = crgpu___internal_check_immutable_samplers(desc, immutable, &immutable_bindings);
+        if (immutable_sr != CR_SUCCESS) return immutable_sr;
+    }
 
     crgpu_descriptor_set_layout_vulkan result = {0};
     result._dynamic = dynamic;
+    result._immutable = immutable_bindings;
     result.head.allocator = device->head.allocator;
     CR_BIRTH_IN(&result, &device->_shared->quarantine);
     result._device = *device;
     result._desc = *desc;
+    // The chain was read during the call only.
+    result._desc.base.next = NULL;
 
     VkDevice vk_device = result._device._logical_device_vk;
+
+    // One VkSampler per immutable sampler desc, each listed binding's in
+    // turn (first_sampler[], by index in desc->bindings, says where each
+    // binding's start), kept by the layout and destroyed with it.
+    uint32_t first_sampler[CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET] = {0};
+    if (immutable) {
+        for (uint32_t i = 0; i < immutable->entry_count; ++i) {
+            const int32_t at = crgpu___internal_layout_binding_index(desc, immutable->entries[i].binding);
+            first_sampler[at] = result._immutable_sampler_count;
+            result._immutable_sampler_count += desc->bindings[at].count;
+        }
+        result._immutable_samplers_vk = CR_NEW_ARRAY_ZEROED(&result.head.allocator, VkSampler, result._immutable_sampler_count);
+        if (!result._immutable_samplers_vk) return CR_RESULT_OUT_OF_MEMORY;
+        for (uint32_t i = 0; i < immutable->entry_count; ++i) {
+            const crgpu_immutable_sampler_binding *entry = &immutable->entries[i];
+            const int32_t at = crgpu___internal_layout_binding_index(desc, entry->binding);
+            for (uint32_t k = 0; k < desc->bindings[at].count; ++k) {
+                const VkSamplerCreateInfo info = crgpuvulkan___sampler_info(&entry->samplers[k]);
+                if (vkCreateSampler(vk_device, &info, NULL, &result._immutable_samplers_vk[first_sampler[at] + k]) != VK_SUCCESS) {
+                    crgpuvulkan___destroy_immutable_samplers(&result);
+                    return CR_RESULT_API_SPECIFIC_FAILURE;
+                }
+            }
+        }
+    }
 
     // Translate each binding entry to VkDescriptorSetLayoutBinding.
     VkDescriptorSetLayoutBinding vk_bindings[CRGPU_MAX_DESCRIPTOR_BINDINGS_PER_SET] = {0};
@@ -153,10 +223,11 @@ CR_RESULT crgpu_descriptor_set_layout_create(
         // Translated: Carrottus GPU's stage bits are not Vulkan's (FRAGMENT is
         // 1 << 1, which is VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT).
         vk_bindings[i].stageFlags = crgpuvulkan___shader_stages(b->stage_flags);
-        // Immutable samplers aren't supported yet — see the "no static/immutable
-        // sampler support" gap in ../../../CLAUDE.md. Every sampler goes through
-        // the dynamic, descriptor-bound crgpu_sampler path today.
-        vk_bindings[i].pImmutableSamplers = NULL;
+        // The layout's own samplers for a listed binding (card S90); a set
+        // made from the layout has them already.
+        vk_bindings[i].pImmutableSamplers = crgpu___internal_is_immutable(&result._immutable, b->binding)
+                                                ? &result._immutable_samplers_vk[first_sampler[i]]
+                                                : NULL;
     }
 
     VkDescriptorSetLayoutCreateInfo layoutInfo = {0};
@@ -167,6 +238,7 @@ CR_RESULT crgpu_descriptor_set_layout_create(
     if (vkCreateDescriptorSetLayout(
         vk_device, &layoutInfo, NULL,
         &result._layout_vk) != VK_SUCCESS) {
+        crgpuvulkan___destroy_immutable_samplers(&result);
         return CR_RESULT_API_SPECIFIC_FAILURE;
     }
 
@@ -190,6 +262,7 @@ CR_RESULT crgpu_descriptor_set_layout_create(
             CR_NEW(&result.head.allocator, crgpu_descriptor_set_layout_vulkan);
     if (!pResult) {
         vkDestroyDescriptorSetLayout(vk_device, result._layout_vk, NULL);
+        crgpuvulkan___destroy_immutable_samplers(&result);
         return CR_RESULT_OUT_OF_MEMORY;
     }
     memcpy(pResult, &result, sizeof(crgpu_descriptor_set_layout_vulkan));
@@ -212,6 +285,8 @@ void crgpu_descriptor_set_layout_destroy(
         layout->_device._logical_device_vk,
         layout->_layout_vk,
         NULL);
+    // Its immutable samplers after the layout that names them (card S90).
+    crgpuvulkan___destroy_immutable_samplers(layout);
     CRGPU___LIVE_REMOVE(&layout->_device._shared->live, CRGPU___OBJECT_DESCRIPTOR_SET_LAYOUT);
     CR_KILL(layout);
     const CR_ALLOCATOR allocator = layout->head.allocator;
@@ -413,6 +488,7 @@ CR_RESULT crgpu_descriptor_set_create(
         pSet->_set_vk = vk_sets[i];
         memset(&pSet->_dynamic, 0, sizeof(pSet->_dynamic));
         pSet->_dynamic.layout = ((const crgpu_descriptor_set_layout_vulkan *) desc->set_layouts[i])->_dynamic;
+        pSet->_immutable = ((const crgpu_descriptor_set_layout_vulkan *) desc->set_layouts[i])->_immutable;
         pSet->_next = desc->pool->_sets;
         desc->pool->_sets = pSet;
         out_sets[i] = (crgpu_descriptor_set) pSet;
@@ -448,9 +524,17 @@ void crgpu_device_update_descriptor_sets(
     // top level (crgpu.h), checked the same way on every backend.
     if (!crgpu___internal_check_acceleration_structure_writes(device->_features, writes, write_count))
         return;
-    // Dynamic uniform buffer writes (card A3), the same way on every backend.
-    if (!crgpu___internal_check_dynamic_writes(writes, write_count, device->_adapter->_facts.properties.uniform_buffer_offset_alignment))
+    // Buffer writes: card A3's dynamic ones, and every window's range and
+    // limit (card S96), the same way on every backend.
+    if (!crgpu___internal_check_buffer_writes(writes, write_count, &device->_adapter->_facts.properties))
         return;
+    // A SAMPLER write to a binding with immutable samplers (card S90), the
+    // same way on every backend.
+    for (uint32_t writes_i = 0; writes_i < write_count; ++writes_i) {
+        const crgpu_write_descriptor_set *write = &writes[writes_i];
+        if (write->dst_set && crgpu___internal_immutable_write_refused(&write->dst_set->_immutable, write))
+            return;
+    }
 
     // We translate each Carrottus GPU write into a VkWriteDescriptorSet on the stack.
     // For larger write counts a heap allocation would be safer, but the per-frame
@@ -500,8 +584,9 @@ void crgpu_device_update_descriptor_sets(
             // A Carrottus GPU layout, translated: the two enums' values differ
             // (SHADER_READ_ONLY is 4, VkImageLayout 4 is a depth layout).
             vk_img_infos[i].imageLayout = cr_layout_to_vk(w->image_info->image_layout);
-            // Non-NULL only for COMBINED_IMAGE_SAMPLER writes.
-            vk_img_infos[i].sampler = w->sampler
+            // Non-NULL only for COMBINED_IMAGE_SAMPLER writes, and not read
+            // for a binding with immutable samplers (Vulkan ignores it there).
+            vk_img_infos[i].sampler = w->sampler && !crgpu___internal_is_immutable(&vkSet->_immutable, w->dst_binding)
                                            ? ((crgpu_sampler_vulkan *) w->sampler)->_sampler_vk
                                            : VK_NULL_HANDLE;
             vk_writes[i].pImageInfo = &vk_img_infos[i];

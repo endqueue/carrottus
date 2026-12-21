@@ -166,6 +166,7 @@ static void crgpu_d3d12_fill_srv(
 CR_RESULT crgpu_d3d12_create_resource_desc_from_image(
     const crgpu_image_desc *desc,
     uint32_t sample_count,
+    bool simultaneous,
     D3D12_RESOURCE_DESC *out_d3d_resource_desc) {
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
@@ -173,6 +174,10 @@ CR_RESULT crgpu_d3d12_create_resource_desc_from_image(
 		return CR_SUCCESS;
 	D3D12_RESOURCE_FLAGS d3dResourceFlags =
 	    crgpu_d3d12_get_image_resource_flags(desc->usage);
+	// Shared between queue kinds (card S94): a texture with the flag is in
+	// COMMON for good and used on any queue type. A buffer needs none.
+	if (simultaneous)
+		d3dResourceFlags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
 	DXGI_FORMAT dxgiFmt = crgpu_d3d12_get_dxgi_format(desc->format);
 	// A depth image that a shader also reads is created in the typeless
 	// format of its family, so that both a depth stencil view (in the depth
@@ -283,12 +288,19 @@ CR_RESULT crgpu_image_create(
 		return CR_RESULT_GPU_INVALID_DEVICE;
 	if (!desc)
 		return CR_RESULT_NULL_DESC;
-	uint32_t sample_count   = 1;
-	const CR_RESULT base_sr = crgpu___internal_image_chain(desc, &sample_count);
+	uint32_t sample_count                        = 1;
+	const crgpu_resource_queue_kinds_desc *kinds = nullptr;
+	const CR_RESULT base_sr                      = crgpu___internal_image_chain(desc, &sample_count, &kinds);
 	if (base_sr != CR_SUCCESS)
 		return base_sr;
 	if (!out_image)
 		return CR_RESULT_NULL_OUTPUT_PARAMETER;
+	CR_RESULT kinds_sr = crgpu___internal_check_queue_kinds(kinds, device->_cmd_queue_count_direct, device->_cmd_queue_count_compute,
+	                                                        device->_cmd_queue_count_copy);
+	if (kinds_sr == CR_SUCCESS)
+		kinds_sr = crgpu___internal_check_image_queue_kinds(kinds, desc, sample_count);
+	if (kinds_sr != CR_SUCCESS)
+		return kinds_sr;
 	const CR_RESULT descResult = crgpu_d3d12_check_image_desc(device->_features, &device->_adapter->_facts, desc, sample_count);
 	if (descResult != CR_SUCCESS)
 		return descResult;
@@ -307,9 +319,10 @@ CR_RESULT crgpu_image_create(
 	pResult->_desc          = *desc;
 	pResult->_desc.base     = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_DESC);
 	pResult->_sample_count  = sample_count;
+	pResult->_simultaneous  = kinds != nullptr;
 
 	CR_RESULT sr = crgpu_d3d12_create_resource_desc_from_image(
-	    desc, sample_count, &pResult->_d3d_resource_desc);
+	    desc, sample_count, pResult->_simultaneous, &pResult->_d3d_resource_desc);
 	if (sr != CR_SUCCESS) {
 		pResult->~crgpu_image_d3d12();
 		CR_DELETE(&device->head.allocator, crgpu_image_d3d12, pResult);

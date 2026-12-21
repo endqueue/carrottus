@@ -412,6 +412,19 @@ the pointer, typed text) belongs in it, since Carrottus owns no window.
 - **Dispatch, indirect.** The group counts are the caller's to keep;
   Carrottus GPU never reads, clamps or rewrites them (card A15). What a
   dispatch reads is stated once on `crgpu_command_list_dispatch()`.
+- **Draws and dispatches are checked against what is bound** (cards S55
+  and S56; `drafts/built/crgpu_draw_dispatch_checks_draft.h`). Every list
+  keeps one 4-byte record (`crgpu___bound_state`, `crgpushared.h`: the
+  graphics pipeline's kind, a compute pipeline, an index buffer), written
+  by the same events at the same point of the same call on every backend:
+  the union of what any API loses (Metal's ended encoders, D3D12's one
+  pipeline slot), so a caller rebinds where Metal needs it on all three.
+  The eight draws and dispatches return `CR_RESULT` and refuse with
+  nothing valid bound, each its own code, the checks written once in
+  `crgpushared.c`; a count of 0 records nothing and succeeds, after every
+  check. A compute bind inside a pass and a graphics bind outside one
+  (but on a bundle) record nothing. A new call that ends a Metal encoder,
+  or a new bind, is an event of the record, written in every backend.
 - **Native escape hatches are interop-only.** `crgpu_vulkan_natives.h` /
   `_d3d12_natives.h` / `_metal_natives.h` unwrap a handle back to its raw native type
   (`VkInstance`, `ID3D12Device14`, ...) for third-party libraries Carrottus doesn't wrap
