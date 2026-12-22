@@ -47,7 +47,7 @@ Version 0.7. Before 1.0 a minor version may change the API.
 - Android is planned, not written.
 
 What is built and run on which platform, and what is missing, is in
-[`STATUS.md`](STATUS.md); each part's plan is in its `*_TODO.md`.
+[`STATUS.md`](https://github.com/endqueue/carrottus/blob/main/STATUS.md); each part's plan is in its `*_TODO.md`.
 
 ## A first look
 
@@ -182,7 +182,7 @@ The network test needs a local server and runs through
 
 ## Contributing
 
-Read [`CLAUDE.md`](CLAUDE.md) before changing anything: it holds the rules
+Read [`CLAUDE.md`](https://github.com/endqueue/carrottus/blob/main/CLAUDE.md) before changing anything: it holds the rules
 every change follows. Format with the repository's `.clang-format`.
 
 ## License
