@@ -490,6 +490,21 @@ name, since the loader has no words naming the file; the caller, which
 knows the path it asked for, names it in its own message. Carrottus'
 messages keep only the platform's words.
 
+## A rename that refuses an existing target (card S130, decided 2026-12-22)
+
+Found 2026-12-22: a caller writing a file whole that must not replace anything at its name can
+only check, then `crfiles_path_replace()`, and a file made between the two is lost. Decided: one
+call, the platform's own no-replace rename on each backend, and where a volume refuses the flag
+a result code the caller branches on, never a link and an unlink (`../DECISIONS.md`, S130).
+
+**Approved by the user 2026-12-22** (card S131), as written, Q1 to Q5 as recommended:
+`crfiles_rename_new_draft.h`, version 5, SHA-256 with carriage returns removed (card X23)
+`ab677d0f4b96ed263c346583b70199c0d575607046ad5661ed8853b12b393c76`
+(`crfiles_path_rename_new()`, `CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED`; record
+`../prompts/owed_drafts_17_s130_record.md`). Not built. Cards from its questions: S132 (Q1,
+`crfiles_directory_rename()`'s check then rename), S133 (Q5, `crfiles_path_replace()` syncing
+the target's directory only). Q2 is checked at Windows' port pass.
+
 ## Breaks
 
 Every caller of `crfiles_file_open` and `crfiles_file_exists` (the grep above finds
