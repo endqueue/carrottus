@@ -3231,6 +3231,16 @@ Metal's seam. Approved as a draft before it is built.
 The device's shader-module and pipeline creation callable from more than
 one thread at once: words in the header's threading notes and the locks
 behind them, no ABI break, tested under TSan.
+Widened 2026-12-22 with the user: descriptor set layouts and samplers too.
+Draft: `crgpu_concurrent_pipelines_draft.h`, version 5, **approved by the user
+2026-12-22** as written, Q1 to Q6 as recommended, SHA-256 with carriage returns
+removed (card X23)
+`064066b93593f2abd24cc7ee526efcfb75e3b51f1158ab16eed10109bbaa9c3e`
+(the meta repo's `DECISIONS.md`, S134; record
+`prompts/owed_drafts_18_s100_record.md`). Not built. Q3 is b: a D3D12 lock
+around `D3D12SerializeRootSignature` only. Q1: card S78's render-pass layout
+joins these calls, written by whichever of the two is built second. Q4 is
+card S135; Q5 is for card S10's D3D12 half.
 
 ## A pass's viewport and scissor (card S110, decided 2026-12-16 with the user: a)
 
