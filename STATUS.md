@@ -181,7 +181,9 @@ since that run.
   Mac and the iOS simulator 2026-11-10 (`171d1f1`) and on Fedora 44 from
   2026-11-12 (the ThinkPad; `../ROADMAP.md`, "The rename on Linux"),
   latest the desktop 2026-12-16; Windows' run on NTFS only, no symbolic
-  link made.
+  link made. The rename to a free name (`crfiles_path_rename_new()`, card
+  S130): built and run on Fedora 2026-12-23; the Apple, Windows and Android
+  halves not verified yet (`CRFILES_TODO.md`, its section).
 - **Carrottus Audio:** WASAPI run (`craudio_test` and `craudio_sine`
   heard on Windows); CoreAudio run on macOS; ALSA run on Fedora since
   2026-10-25 (`603ceb2`), latest the desktop 2026-12-16; the iOS stub

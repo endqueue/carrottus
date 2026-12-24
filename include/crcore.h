@@ -143,7 +143,7 @@ uint32_t cr_get_version(void);
  * cr_result_str().
  *
  * The values are grouped by module: 1-16 are general, 199-369 are Carrottus GPU
- * (`CR_RESULT_GPU_*`), 1001-1024 Carrottus Files (`CR_RESULT_CRFILES_*`), 2027-2028
+ * (`CR_RESULT_GPU_*`), 1001-1025 Carrottus Files (`CR_RESULT_FILES_*`), 2027-2028
  * Carrottus Memory (`CR_RESULT_MEM_*`), 3001-3052 Carrottus Net (`CR_RESULT_NET_*`),
  * 4001-4015 Carrottus Audio (`CR_RESULT_SAUD_*`) and 5001-5005 Carrottus Input
  * (`CR_RESULT_CRINPUT_*`). A value is never reused for
@@ -598,8 +598,8 @@ typedef enum CR_RESULT {
 	CR_RESULT_FILES_INVALID_FILE = 1002, /**< A file argument is NULL. */
 	CR_RESULT_FILES_INVALID_MAPPING = 1003, /**< Not returned since 2026-10-22, when crfiles_mapping_release() became void; not reused. */
 	CR_RESULT_FILES_NOT_READABLE = 1004, /**< Mapping a file not opened for reading. */
-	CR_RESULT_FILES_DIFFERENT_VOLUME = 1005, /**< Replace across volumes (EXDEV / ERROR_NOT_SAME_DEVICE). */
-	CR_RESULT_FILES_IN_USE = 1006, /**< Replace target in use or read-only (Windows). */
+	CR_RESULT_FILES_DIFFERENT_VOLUME = 1005, /**< A rename or replace across volumes (EXDEV / ERROR_NOT_SAME_DEVICE). */
+	CR_RESULT_FILES_IN_USE = 1006, /**< Windows: another handle's share mode, a lock, a mapping, a handle inside a directory, or a read-only file forbids it. */
 	CR_RESULT_FILES_FLUSH_LEVEL_NOT_SUPPORTED = 1007, /**< The file system can't flush to the level asked for. */
 	CR_RESULT_FILES_INVALID_INSTANCE = 1008, /**< A Carrottus Files instance is NULL. */
 	CR_RESULT_FILES_NOT_FOUND = 1009, /**< Nothing is at the path, or a directory on the way to it isn't. */
@@ -618,6 +618,11 @@ typedef enum CR_RESULT {
 	CR_RESULT_FILES_LIBRARY_NOT_LOADED = 1022, /**< The platform's loader didn't load the library; the instance's message callback has its words. */
 	CR_RESULT_FILES_SYMBOL_NOT_FOUND = 1023, /**< The library exports no function of that name. */
 	CR_RESULT_FILES_LIBRARY_OPTION_NOT_SUPPORTED = 1024, /**< The platform's loader has no such choice. */
+	/** The volume can't rename without replacing (Linux: EINVAL, the flag
+	 * refused, as NFS and a FUSE server without RENAME2 do; ENOSYS, a kernel
+	 * without renameat2; Apple: ENOTSUP, a volume without
+	 * VOL_CAP_INT_RENAME_EXCL). Nothing was renamed. Since 0.7.0 (card S130). */
+	CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED = 1025,
 
 	/* 2001-2003 and 2026 (ZERO_CAPACITY, INSUFFICIENT_CAPACITY,
 	 * PLAT_COMMIT_FAIL, INVALID_ARENA) went with Carrottus Memory's arena and are
