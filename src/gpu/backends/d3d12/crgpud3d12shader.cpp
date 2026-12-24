@@ -223,8 +223,7 @@ crgpu_d3d12_primitive_topology_type(CRGPU_PRIMITIVE_TOPOLOGY t) {
 // (E_OUTOFMEMORY if it can't be had). Version 1 root signatures, as for
 // everything else here: the three border colours are its own.
 static HRESULT crgpu_d3d12_build_root_signature(
-    const CR_ALLOCATOR *allocator,
-    ID3D12Device *device,
+    crgpu_device_d3d12 *owner,
     uint32_t set_count,
     void *const *set_layouts,
     uint32_t pc_range_count,
@@ -232,6 +231,8 @@ static HRESULT crgpu_d3d12_build_root_signature(
     D3D12_ROOT_SIGNATURE_FLAGS flags,
     ID3D12RootSignature **out_sig,
     crgpu_d3d12_root_layout *out_layout) {
+	const CR_ALLOCATOR *allocator = &owner->head.allocator;
+	ID3D12Device *device          = owner->_d3d_device.Get();
 	if (set_count > CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS)
 		return E_INVALIDARG;
 
@@ -414,8 +415,12 @@ static HRESULT crgpu_d3d12_build_root_signature(
 
 	Microsoft::WRL::ComPtr<ID3DBlob> sig_blob;
 	Microsoft::WRL::ComPtr<ID3DBlob> error_blob;
-	HRESULT hr = D3D12SerializeRootSignature(
-	    &sigDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &error_blob);
+	HRESULT hr;
+	{
+		std::lock_guard<std::mutex> serializing(owner->_serialize_mutex);
+		hr = D3D12SerializeRootSignature(
+		    &sigDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &error_blob);
+	}
 	if (static_samplers)
 		CR_DELETE_ARRAY(allocator, D3D12_STATIC_SAMPLER_DESC, static_samplers, static_count);
 	if (FAILED(hr)) {
@@ -859,7 +864,7 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	// so D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT must
 	// not be set for it - D3D12 validation rejects that combination.
 	HRESULT hr = crgpu_d3d12_build_root_signature(
-	    &device->head.allocator, device->_d3d_device.Get(), desc->descriptor_set_layout_count,
+	    device, desc->descriptor_set_layout_count,
 	    (void *const *)desc->descriptor_set_layouts,
 	    desc->push_constant_range_count, desc->push_constant_ranges,
 	    pResult->_is_mesh_pipeline
@@ -1168,7 +1173,7 @@ CR_RESULT crgpu_compute_pipeline_create(
 	pResult->_desc          = *desc;
 
 	HRESULT hr = crgpu_d3d12_build_root_signature(
-	    &device->head.allocator, device->_d3d_device.Get(), desc->descriptor_set_layout_count,
+	    device, desc->descriptor_set_layout_count,
 	    (void *const *)desc->descriptor_set_layouts,
 	    desc->push_constant_range_count, desc->push_constant_ranges,
 	    D3D12_ROOT_SIGNATURE_FLAG_NONE, &pResult->_d3d_root_signature,

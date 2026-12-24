@@ -905,6 +905,49 @@ if(NOT TARGET carrottus)
             endforeach()
         endif()
 
+        # The pipeline-making calls on one device from several threads at once
+        # (card S100). Needs a GPU, no window; 77, skipped, with no adapter.
+        add_executable(crgpu_concurrent_pipelines_test tests/crgpu_concurrent_pipelines_test.c)
+        target_link_libraries(crgpu_concurrent_pipelines_test PRIVATE carrottus)
+        add_dependencies(crgpu_concurrent_pipelines_test carrottus_test_shaders)
+        target_include_directories(crgpu_concurrent_pipelines_test PRIVATE ${CR_TEST_SHADER_DIR})
+        if(WIN32)
+            target_compile_definitions(crgpu_concurrent_pipelines_test PRIVATE CARROTTUS_TEST_SHADERS_DXIL=1)
+        endif()
+        if(APPLE)
+            target_compile_definitions(crgpu_concurrent_pipelines_test PRIVATE CARROTTUS_TEST_SHADERS_METALLIB=1)
+        endif()
+        # Its counts and flags are <stdatomic.h>'s (craudio_test, below, says
+        # why MSVC needs these).
+        if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+            set_property(TARGET crgpu_concurrent_pipelines_test PROPERTY C_STANDARD 11)
+            target_compile_options(crgpu_concurrent_pipelines_test PRIVATE /experimental:c11atomics)
+        endif()
+        add_test(NAME crgpu_concurrent_pipelines_test COMMAND crgpu_concurrent_pipelines_test)
+        set_tests_properties(crgpu_concurrent_pipelines_test PROPERTIES LABELS threads TIMEOUT 300 SKIP_RETURN_CODE 77)
+        if(UNIX AND NOT APPLE)
+            # Under the -asan and -tsan presets, as craudio_test, below:
+            # third-party code's reports, each with its reason in the file.
+            set_tests_properties(crgpu_concurrent_pipelines_test PROPERTIES ENVIRONMENT_MODIFICATION
+                "LSAN_OPTIONS=string_append::suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/sanitizers/linux-lsan.supp;TSAN_OPTIONS=string_append::suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/sanitizers/linux-tsan.supp")
+        endif()
+        if(APPLE AND GRAPHICS_BACKEND STREQUAL "Metal")
+            # An object autoreleased on a worker with no pool of its own is
+            # reported and never released (card S53's rule).
+            set_tests_properties(crgpu_concurrent_pipelines_test PROPERTIES
+                ENVIRONMENT "OBJC_DEBUG_MISSING_POOLS=YES" FAIL_REGULAR_EXPRESSION "MISSING POOLS")
+        endif()
+        if(GRAPHICS_BACKEND STREQUAL "D3D12")
+            # A renamed device's debug layer lines keep the name it was made
+            # with. The layer is loaded in Debug alone; the message is card
+            # S117's [820] (Not verified yet), named in
+            # tests/validated_expect.txt.
+            add_test(NAME crgpu_device_rename_message CONFIGURATIONS Debug
+                COMMAND crgpu_concurrent_pipelines_test --provoke-message-after-rename)
+            set_tests_properties(crgpu_device_rename_message PROPERTIES SKIP_RETURN_CODE 77
+                PASS_REGULAR_EXPRESSION "\\| device made as A" FAIL_REGULAR_EXPRESSION "\\| device renamed B;CHECK failed")
+        endif()
+
         # CrFiles' file calls, in a temporary directory. Needs nothing
         # else, so a ctest; exits 77, skipped, with no temporary directory.
         add_executable(crfiles_test tests/crfiles_test.c)

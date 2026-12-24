@@ -1021,13 +1021,15 @@ typedef struct CR_STRUCT_BASE_OUT {
  *   off included.
  * - M3. The callback is called inside the call that failed, on the thread
  *   that made it, before the call returns. Calls on different objects may
- *   run at the same time (@ref cr_threads "Threads"), so the callback may
- *   be called from several of the caller's threads at once, and must allow
- *   it. Carrottus never calls it from a thread of its own or a platform's.
+ *   run at the same time (@ref cr_threads "Threads"), and so may the calls
+ *   marked `Thread:` on one object, so the callback may be called from
+ *   several of the caller's threads at once, and must allow it. Carrottus
+ *   never calls it from a thread of its own or a platform's.
  *
  * Thread: a message callback is called on the thread of the call that
  * failed, so on several of the caller's threads at once where the caller
- * makes calls on different objects at once (M3).
+ * makes calls on different objects at once, or calls marked `Thread:` on
+ * one object at once (M3).
  *
  * - M4. The callback makes no call into the module whose call is reporting
  *   (a Carrottus Files message's handler makes no Carrottus Files call); another
@@ -1209,10 +1211,12 @@ typedef struct CR_PLATFORM_ERROR {
  *   record either. It is never called with NULL, and it can't fail.
  * - Thread: either function may be called on any thread, and by calls
  *   that overlap: different objects of one instance are independent
- *   (@ref cr_threads "Threads"), so their calls may allocate at once,
- *   and a few calls allocate on a thread that is not the caller's, each
- *   marked so in its module's header (Carrottus Audio's device-event watch,
- *   Carrottus Input's GameInput device callback). An allocator that can't take
+ *   (@ref cr_threads "Threads"), and a call marked `Thread:` may overlap
+ *   others on one object (Carrottus GPU's pipeline-making calls on one
+ *   device, card S100), so their calls may allocate at once, and a few
+ *   calls allocate on a thread that is not the caller's, each marked so in
+ *   its module's header (Carrottus Audio's device-event watch, Carrottus
+ *   Input's GameInput device callback). An allocator that can't take
  *   overlapping calls is the caller's to keep to itself, by using that
  *   instance and everything made from it one call at a time and leaving
  *   those calls out.

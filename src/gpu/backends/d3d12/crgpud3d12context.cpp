@@ -26,7 +26,10 @@ static const char *crgpu_d3d12_severity_name(D3D12_MESSAGE_SEVERITY severity) {
 // Vulkan's validation layer does with no messenger registered, so a Debug run
 // shows them without a debugger attached. Info and plain messages are left
 // to the debugger. Called on whichever thread made the D3D12 call that
-// raised the message.
+// raised the message, or on one of the layer's own, so it reads nothing that
+// changes while it is registered: [context] is the name the device was made
+// with (_debug_callback_name), or null, and a device renamed later keeps
+// that one on these lines.
 static void CALLBACK crgpu_d3d12_debug_message(
     D3D12_MESSAGE_CATEGORY category,
     D3D12_MESSAGE_SEVERITY severity,
@@ -36,8 +39,7 @@ static void CALLBACK crgpu_d3d12_debug_message(
 	(void)category;
 	if (severity == D3D12_MESSAGE_SEVERITY_INFO || severity == D3D12_MESSAGE_SEVERITY_MESSAGE)
 		return;
-	const crgpu_device_d3d12 *device = (const crgpu_device_d3d12 *)context;
-	const char *name                   = device->head.debug_name ? device->head.debug_name : "";
+	const char *name = context ? (const char *)context : "";
 	printf("D3D12 %s: [ %u ] %s%s%s\n",
 	    crgpu_d3d12_severity_name(severity),
 	    (unsigned)id,
@@ -46,21 +48,24 @@ static void CALLBACK crgpu_d3d12_debug_message(
 	    name);
 }
 
-// Registers crgpu_d3d12_debug_message on [device]. Nothing to do when the
-// debug layer is off (no info queue) or the runtime predates
-// ID3D12InfoQueue1; the device works the same either way, so neither is a
-// failure.
+// Registers crgpu_d3d12_debug_message on [device], whose
+// _debug_callback_name is already made. Nothing to do when the debug layer
+// is off (no info queue) or the runtime predates ID3D12InfoQueue1; the
+// device works the same either way, so neither is a failure.
 static void crgpu_d3d12_register_debug_callback(crgpu_device_d3d12 *device) {
 	Microsoft::WRL::ComPtr<ID3D12InfoQueue1> info_queue;
 	if (FAILED(device->_d3d_device.As(&info_queue)))
 		return;
 	DWORD cookie = 0;
-	if (FAILED(info_queue->RegisterMessageCallback(crgpu_d3d12_debug_message, D3D12_MESSAGE_CALLBACK_FLAG_NONE, device, &cookie)))
+	if (FAILED(info_queue->RegisterMessageCallback(
+	        crgpu_d3d12_debug_message, D3D12_MESSAGE_CALLBACK_FLAG_NONE, (void *)device->_debug_callback_name, &cookie)))
 		return;
 	device->_debug_callback_cookie = cookie;
 }
 
-// Unregisters it, before the device it was given as context goes.
+// Unregisters it, before the name it was given as context goes: the
+// unregister returns once every callback still running has (Microsoft's
+// D3D12 Message Callback specification).
 static void crgpu_d3d12_unregister_debug_callback(crgpu_device_d3d12 *device) {
 	if (device->_debug_callback_cookie == 0)
 		return;
@@ -611,8 +616,10 @@ static CR_RESULT crgpu_d3d12___create_queues(
 // released too.
 static void crgpu_d3d12___free_device(crgpu_device_d3d12 *device) {
 #if _DEBUG
-	// First: the callback's context is this device.
+	// First: the callback's context is this name.
 	crgpu_d3d12_unregister_debug_callback(device);
+	cr_string_free(&device->head.allocator, device->_debug_callback_name);
+	device->_debug_callback_name = nullptr;
 #endif
 	const CR_ALLOCATOR allocator = device->head.allocator;
 	crgpu_d3d12___destroy_queues(device, device->_cmd_queues_direct, device->_cmd_queue_count_direct);
@@ -695,6 +702,11 @@ CR_RESULT crgpu_device_create(
 	if (FAILED(D3D12CreateDevice(adapter->_dxgi_adapter.Get(), crgpu_d3d12___minimum_feature_level, IID_PPV_ARGS(&device->_d3d_device))))
 		sr = CR_RESULT_API_SPECIFIC_FAILURE;
 #if _DEBUG
+	if (sr == CR_SUCCESS && desc->debug_name) {
+		device->_debug_callback_name = cr_string_copy(&device->head.allocator, desc->debug_name);
+		if (!device->_debug_callback_name)
+			sr = CR_RESULT_OUT_OF_MEMORY;
+	}
 	if (sr == CR_SUCCESS)
 		crgpu_d3d12_register_debug_callback(device);
 #endif

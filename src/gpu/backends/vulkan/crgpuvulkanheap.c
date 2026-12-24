@@ -322,7 +322,7 @@ CR_RESULT crgpu_heap_create(
     heap->_memory_properties_vk = memoryProperties;
     heap->_mapped = mapped;
     heap->_desc = *desc;
-    heap->_device = *device;
+    crgpuvulkan___device_copy(&heap->_device, device);
 
     CRGPU___LIVE_ADD(&device->_shared->live, CRGPU___OBJECT_HEAP);
     if (cr_debug_name_set(heap, desc->debug_name) != CR_SUCCESS) {
