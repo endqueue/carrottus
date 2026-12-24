@@ -36,8 +36,19 @@ static CGFloat crgpumetal___edr_headroom(CAMetalLayer *layer) {
 		screen = [NSScreen mainScreen];
 	return screen ? screen.maximumPotentialExtendedDynamicRangeColorComponentValue : 1.0;
 #else
-	(void)layer;
-	return UIScreen.mainScreen.potentialEDRHeadroom;
+	UIScreen *screen = nil;
+	id delegate      = layer.delegate;
+	if ([delegate isKindOfClass:[UIView class]])
+		screen = ((UIView *)delegate).window.windowScene.screen;
+	// A layer in no window has no screen of its own: the main screen, as on
+	// macOS. UIKit deprecated mainScreen in iOS 26 for the view's screen,
+	// read first above, and offers nothing in its place without a view.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	if (!screen)
+		screen = UIScreen.mainScreen;
+#pragma clang diagnostic pop
+	return screen ? screen.potentialEDRHeadroom : 1.0;
 #endif
 }
 

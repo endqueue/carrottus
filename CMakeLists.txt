@@ -557,11 +557,14 @@ if(NOT TARGET carrottus)
 
             # Required to link against id<MTLDevice>/id<MTLCommandQueue>/etc.
             # QuartzCore is needed for CAMetalLayer (surface/swapchain
-            # creation); Foundation for NSObject-family types Metal.h pulls in.
+            # creation); Foundation for NSObject-family types Metal.h pulls in;
+            # CoreGraphics for a swap chain's colour space (CGColorSpace, card
+            # S11 c), which AppKit brings on macOS and UIKit doesn't on iOS.
             target_link_libraries(carrottus PRIVATE
                 "-framework Metal"
                 "-framework QuartzCore"
                 "-framework Foundation"
+                "-framework CoreGraphics"
             )
             # The screen's EDR headroom, for the HDR colour spaces a surface
             # reports (crgpu_surface_get_formats, card S11 c): NSScreen on
@@ -644,7 +647,7 @@ if(NOT TARGET carrottus)
         set_target_properties(cr_noalloc_tests PROPERTIES LINKER_LANGUAGE CXX)
         if(APPLE AND GRAPHICS_BACKEND STREQUAL "Metal")
             target_sources(cr_noalloc_tests PRIVATE tests/crgpu_test_metal_layer.m)
-            target_link_libraries(cr_noalloc_tests PRIVATE "-framework QuartzCore" "-framework Foundation")
+            target_link_libraries(cr_noalloc_tests PRIVATE "-framework QuartzCore" "-framework CoreGraphics" "-framework Foundation")
         endif()
         if(UNIX AND NOT APPLE)
             target_link_libraries(cr_noalloc_tests PRIVATE ${CMAKE_DL_LIBS})
@@ -838,10 +841,11 @@ if(NOT TARGET carrottus)
             endif()
         endforeach()
         # On Metal a surface is a CAMetalLayer, which needs no window, so the
-        # test makes swap chains on one.
+        # test makes swap chains on one; and it reads what a sampler holds of
+        # Metal's (card S138).
         if(APPLE AND GRAPHICS_BACKEND STREQUAL "Metal")
-            target_sources(crgpu_objects_test PRIVATE tests/crgpu_test_metal_layer.m)
-            target_link_libraries(crgpu_objects_test PRIVATE "-framework QuartzCore" "-framework Foundation")
+            target_sources(crgpu_objects_test PRIVATE tests/crgpu_test_metal_layer.m tests/crgpu_test_metal_objects.m)
+            target_link_libraries(crgpu_objects_test PRIVATE "-framework QuartzCore" "-framework CoreGraphics" "-framework Foundation")
         endif()
         # On Linux a window never shown (a wl_surface with no role, an X11
         # window never mapped) is a surface, so the test makes swap chains on

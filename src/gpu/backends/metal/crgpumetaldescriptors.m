@@ -136,7 +136,9 @@ CR_RESULT crgpu_sampler_create(
 	}
 	sampler_metal->head.allocator     = device_metal->head.allocator;
 	CR_BIRTH_IN(sampler_metal, &device_metal->_quarantine);
-	sampler_metal->_sampler_state_mtl = [state retain];
+	// newSamplerStateWithDescriptor: handed the state over owned (+1): the
+	// sampler keeps that reference, released by its destroy (card S138).
+	sampler_metal->_sampler_state_mtl = state;
 	sampler_metal->_parent_device     = device_metal;
 	CRGPU___LIVE_ADD(&device_metal->_live, CRGPU___OBJECT_SAMPLER);
 

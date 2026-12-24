@@ -121,6 +121,7 @@
 
 #if CRGPU_COMPILE_METAL_API
 #include "crgpu_test_metal_layer.h"
+#include "crgpu_test_metal_objects.h"
 #endif
 
 #if defined(CRGPU_PLATFORM_WAYLAND)
@@ -9445,6 +9446,48 @@ static void test_immutable_samplers(crgpu_adapter adapter) {
 	crgpu_device_destroy(r.device);
 }
 
+#if CRGPU_COMPILE_METAL_API
+// A sampler's destroy lets go of every reference it held to its
+// MTLSamplerState (card S138: the create once retained the state
+// newSamplerStateWithDescriptor: had already handed over owned, leaking
+// one). Each desc differs from every other this test makes, so no state
+// Metal shares between equal descriptors is read.
+static void test_metal_sampler_release(crgpu_adapter adapter) {
+	crgpu_device_desc device_desc;
+	memset(&device_desc, 0, sizeof(device_desc));
+	device_desc.base.type          = CR_STRUCT_TYPE_GPU_DEVICE_DESC;
+	device_desc.direct_queue_count = 1;
+	device_desc.max_samplers       = 4;
+	device_desc.debug_name         = "crgpu_objects_test sampler release";
+	crgpu_device device            = NULL;
+	CHECK(crgpu_device_create(adapter, &device_desc, &device) == CR_SUCCESS);
+	if (!device)
+		return;
+	unsigned long left = 0;
+	for (uint32_t i = 0; i < 4; ++i) {
+		crgpu_sampler_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.base.type        = CR_STRUCT_TYPE_GPU_SAMPLER_DESC;
+		desc.mag_filter       = CRGPU_FILTER_LINEAR;
+		desc.min_filter       = CRGPU_FILTER_LINEAR;
+		desc.address_mode_u   = CRGPU_ADDRESS_MODE_MIRRORED_REPEAT;
+		desc.address_mode_v   = CRGPU_ADDRESS_MODE_MIRRORED_REPEAT;
+		desc.address_mode_w   = CRGPU_ADDRESS_MODE_MIRRORED_REPEAT;
+		desc.min_lod          = 0.125f * (float)(i + 1);
+		desc.max_lod          = 7.0f;
+		desc.max_anisotropy   = 1.0f;
+		desc.debug_name       = "crgpu_objects_test sampler release";
+		crgpu_sampler sampler = NULL;
+		CHECK(crgpu_sampler_create(device, &desc, &sampler) == CR_SUCCESS);
+		if (sampler)
+			left += crgpu_test_metal_sampler_destroy_references(sampler);
+	}
+	CHECK(left == 0);
+	printf("crgpu_objects_test: 4 samplers destroyed, %lu references to their Metal sampler states left (card S138)\n", left);
+	crgpu_device_destroy(device);
+}
+#endif
+
 // ---- Vertex and index binds by buffer, offset and size (card S97) ----------
 
 // An 8 x 8 R8G8B8A8_UNORM target, a cell a pixel (the draw vertex shader's
@@ -18328,6 +18371,9 @@ int main(int argc, char **argv) {
 	test_depth_only(adapter, properties.supported_features);
 	test_task_shaders(adapter, properties.supported_features);
 	test_immutable_samplers(adapter);
+#if CRGPU_COMPILE_METAL_API
+	test_metal_sampler_release(adapter);
+#endif
 	test_bind_ranges(adapter);
 	test_format_capabilities(adapter, properties.supported_features);
 	test_copy_rows(adapter, properties.supported_features);
