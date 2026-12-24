@@ -6,9 +6,9 @@
  * @brief Carrottus Files: files and paths, as the platform's file system has them.
  *
  * Opening, reading and writing at an offset, sizing, flushing, mapping and
- * locking a file; what is at a path, replacing and removing a file, copying
- * a file's permissions to another; making,
- * listing, renaming and removing a directory; opening a dynamic
+ * locking a file; what is at a path, replacing a file, renaming one to a
+ * free name, and removing one, copying a file's permissions to another;
+ * making, listing, renaming and removing a directory; opening a dynamic
  * library and finding a function it exports. One call each, translated: POSIX on Linux
  * and every Apple system, the Win32 W functions on Windows.
  *
@@ -321,10 +321,11 @@ CR_RESULT crfiles_file_set_size(
     crfiles_file file,
     uint64_t size);
 
-/** @brief How far crfiles_file_flush() and crfiles_path_replace() push data before
+/** @brief How far crfiles_file_flush(), crfiles_path_replace(),
+ * crfiles_path_rename_new() and crfiles_directory_rename() push data before
  * returning. */
 typedef enum CRFILES_FLUSH_LEVEL {
-	/** Nothing is waited for (crfiles_path_replace() only). */
+	/** Nothing is waited for (the three renames only). */
 	CRFILES_FLUSH_LEVEL_NONE,
 	/** Handed to the drive: fsync on Linux and Apple, FlushFileBuffers on
 	 * Windows. On Apple, drives may still hold it in a volatile cache. */
@@ -500,6 +501,135 @@ CR_RESULT crfiles_path_get_info(
  * @retval CR_RESULT_API_SPECIFIC_FAILURE The platform refused.
  */
 CR_RESULT crfiles_path_replace(
+    crfiles_instance instance,
+    const char *source,
+    const char *target,
+    CRFILES_FLUSH_LEVEL level);
+
+/**
+ * @brief Gives `source` the name `target` where nothing is at `target`,
+ * atomically: if anything is there, or comes to be there before the rename
+ * is made, nothing is replaced and the call refuses.
+ *
+ * The platform's own rename that refuses a target: renameat2 with
+ * RENAME_NOREPLACE on Linux and Android, renamex_np with RENAME_EXCL on
+ * Apple, MoveFileExW with neither MOVEFILE_REPLACE_EXISTING nor
+ * MOVEFILE_COPY_ALLOWED on Windows. As crfiles_path_replace(), both are on
+ * one volume, only the name moves (flush the source with
+ * crfiles_file_flush() first), and anyone opening `target` finds nothing or
+ * the whole file.
+ *
+ * What counts as something at `target`: any entry, of any kind (a file, a
+ * directory, empty or not, a symbolic link, dangling or not, a junction);
+ * `source`'s own name; a hard link to `source`'s file; and, on a volume that
+ * treats two forms of a name as one, `source`'s own name in the other form
+ * (another case; on APFS and HFS+ another Unicode normalization: Not
+ * verified yet). Each is CR_RESULT_FILES_ALREADY_EXISTS, both left as they
+ * were. A rename that only changes the case or form of a name is
+ * crfiles_path_replace()'s.
+ *
+ * A trailing separator follows a link and asks for a directory, as the
+ * platform's own calls read it: `source` "f/" for a file is
+ * CR_RESULT_FILES_NOT_FOUND, "l/" for a link to a directory
+ * CR_RESULT_FILES_NOT_A_FILE (its link is renamed only as "l"). Seen on
+ * Linux; Not verified yet on Apple and Windows.
+ *
+ * What `source` may be: anything but a directory, which is
+ * crfiles_directory_rename()'s (CR_RESULT_FILES_NOT_A_FILE). A symbolic
+ * link, to a file, to a directory or dangling, and a junction, are renamed
+ * themselves; what they point at is untouched (Linux, run; Windows'
+ * MoveFileExW inferred, Not verified yet). `source`'s kind is read
+ * before the rename, as nothing in the platforms renames "only a
+ * non-directory": a source replaced by a directory between the two is
+ * renamed as it then is. What no timing changes is that nothing at
+ * `target` is replaced.
+ *
+ * Where the volume can't refuse a target atomically, the call returns
+ * CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED and renames nothing; Carrottus
+ * makes no weaker attempt (no check then a rename, no link then an unlink).
+ * Apple: a volume whose capabilities (getattrlist(), VOL_CAP_INT_RENAME_EXCL)
+ * say it lacks the flag is refused so before the rename. Windows never
+ * returns it: without MOVEFILE_REPLACE_EXISTING, refusing a target is
+ * MoveFileExW's own rule. How atomic a refusal is on a volume a
+ * user-space server keeps (FUSE on Linux and Android, WinFsp or a WebDAV
+ * redirector on Windows) is that server's: Android's shared storage takes
+ * the flag but its daemon renames on the volume beneath, so a file made
+ * there, not through the shared storage, in the window can be replaced
+ * (read from its source, Not verified yet on a device).
+ *
+ * `level` is how far the rename is pushed before returning: on Linux and
+ * Apple, an fsync (F_FULLFSYNC for MEDIA on Apple) of `target`'s directory,
+ * then of `source`'s where its path names another directory, each opened
+ * for reading before the rename so that one that can't be opened refuses
+ * with nothing changed: at DEVICE and MEDIA those directories must be
+ * readable, which a rename at NONE doesn't ask (a directory of mode 0333
+ * renames at NONE and is CR_RESULT_FILES_ACCESS_DENIED at DEVICE; seen on
+ * Linux). On Windows, MOVEFILE_WRITE_THROUGH, as crfiles_path_replace()
+ * passes it, whose documented effect is on a move made as a copy; what it
+ * does for a rename on one volume is Not verified yet. With NONE the rename
+ * is still atomic, but a power loss shortly after can undo it.
+ *
+ * The one exception to "a failed call changes nothing": on Linux and Apple,
+ * when the rename is made and the fsync after it fails, `target` already
+ * names the file and `source` is gone, and the result is the fsync's
+ * (CR_RESULT_FILES_FLUSH_LEVEL_NOT_SUPPORTED or
+ * CR_RESULT_API_SPECIFIC_FAILURE), as crfiles_path_replace() says of its
+ * own. Every other failure leaves both names as they were. API_SPECIFIC_FAILURE
+ * alone doesn't say which: `source` still there means nothing was renamed.
+ * Both directories' syncs are tried, `target`'s first, so a power loss
+ * after the rename finds the file at `target`, or (on a volume that doesn't
+ * journal the two directories together) at both names; never at neither.
+ *
+ * On Windows the move fails with CR_RESULT_FILES_IN_USE while `source` is
+ * open without CRFILES_SHARE_DELETE, by this process or another; a mapping
+ * with its handle closed doesn't stop a rename there (Not verified yet).
+ *
+ * Messages: every platform failure goes to the instance's message callback
+ * with the platform's number, one per failure, whatever code it is
+ * returned as (crcore.h, "Messages", M2): a native EEXIST, EINVAL or
+ * ENOTSUP too. What Carrottus's own reading finds (something at `target`,
+ * a directory at `source`, Apple's capability clear) sends none.
+ *
+ * Thread: may overlap any call on the same instance but
+ * crfiles_instance_destroy(). Two calls given one free `target` at once,
+ * where the volume keeps the refusal (above): one renames, the other
+ * returns CR_RESULT_FILES_ALREADY_EXISTS.
+ *
+ * Since 0.7.0 (card S130).
+ *
+ * @param[in] instance The instance.
+ * @param[in] source   What takes the name; anything but a directory.
+ * @param[in] target   The name it takes, where nothing is.
+ * @param[in] level    How far the rename is pushed.
+ *
+ * @retval CR_SUCCESS `target` names what `source` did; `source` is gone.
+ * @retval CR_RESULT_FILES_INVALID_INSTANCE `instance` is NULL.
+ * @retval CR_RESULT_FILES_NULL_PATH `source` or `target` is NULL or empty.
+ * @retval CR_RESULT_DESC_INVALID_PARAMETERS `level` isn't an
+ *         CRFILES_FLUSH_LEVEL.
+ * @retval CR_RESULT_FILES_NOT_FOUND There is no `source`, or no parent of
+ *         `target` (or a file is on the way to it).
+ * @retval CR_RESULT_FILES_NOT_A_FILE `source` is a directory.
+ * @retval CR_RESULT_FILES_ALREADY_EXISTS Something is at `target` (above).
+ * @retval CR_RESULT_FILES_DIFFERENT_VOLUME They're on different volumes.
+ * @retval CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED The volume can't refuse
+ *         a target atomically (above); nothing renamed.
+ * @retval CR_RESULT_FILES_IN_USE Windows: see above.
+ * @retval CR_RESULT_FILES_ACCESS_DENIED A directory on the way can't be
+ *         searched, a directory the rename changes can't be written,
+ *         (Linux, Apple; DEVICE and MEDIA) one of them can't be read, or
+ *         the volume is read-only or the platform's permissions refuse it.
+ * @retval CR_RESULT_OUT_OF_MEMORY A path's UTF-16 form couldn't be made
+ *         (Windows), or the platform's ENOMEM; nothing renamed.
+ * @retval CR_RESULT_FILES_FLUSH_LEVEL_NOT_SUPPORTED Only after the rename
+ *         (the exception above): `target` already names the file, so a
+ *         caller falling back to DEVICE (CRFILES_FLUSH_LEVEL_MEDIA) doesn't
+ *         call again but flushes `target`'s directory otherwise.
+ * @retval CR_RESULT_API_SPECIFIC_FAILURE The platform refused; (Linux,
+ *         Apple; DEVICE and MEDIA) a parent's path past PATH_MAX,
+ *         Carrottus's own limit, not sent; or the exception above.
+ */
+CR_RESULT crfiles_path_rename_new(
     crfiles_instance instance,
     const char *source,
     const char *target,

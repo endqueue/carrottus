@@ -2191,6 +2191,15 @@ static int freed_half(int *out_calls, int *out_unchecked, int *out_skipped)
 	{
 		crfiles_instance dead = dead_crfiles_instance();
 		if (dead) {
+			expect_refused("crfiles_path_rename_new", crfiles_path_rename_new(dead, (const char *){0}, (const char *){0}, (CRFILES_FLUSH_LEVEL){0}));
+			calls++;
+		} else {
+			skipped++;
+		}
+	}
+	{
+		crfiles_instance dead = dead_crfiles_instance();
+		if (dead) {
 			expect_refused("crfiles_path_replace", crfiles_path_replace(dead, (const char *){0}, (const char *){0}, (CRFILES_FLUSH_LEVEL){0}));
 			calls++;
 		} else {
@@ -4875,6 +4884,8 @@ int main(void)
 	expect_error("crfiles_path_get_info", crfiles_path_get_info((crfiles_instance){0}, (const char *){0}, (CRFILES_PATH_INFO *){0}));
 	calls++;
 	expect_error("crfiles_path_remove", crfiles_path_remove((crfiles_instance){0}, (const char *){0}));
+	calls++;
+	expect_error("crfiles_path_rename_new", crfiles_path_rename_new((crfiles_instance){0}, (const char *){0}, (const char *){0}, (CRFILES_FLUSH_LEVEL){0}));
 	calls++;
 	expect_error("crfiles_path_replace", crfiles_path_replace((crfiles_instance){0}, (const char *){0}, (const char *){0}, (CRFILES_FLUSH_LEVEL){0}));
 	calls++;

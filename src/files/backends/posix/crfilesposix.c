@@ -14,6 +14,9 @@
 #include <stdint.h>
 #include <stdio.h> // rename, renameat2, renamex_np
 #include <string.h>
+#if CARROTTUS_PLATFORM_APPLE
+#include <sys/attr.h> // getattrlist, VOL_CAP_INT_RENAME_EXCL
+#endif
 #include <sys/file.h> // flock
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -264,6 +267,164 @@ CR_RESULT crfiles_backend_path_replace(const crfiles_report *report, const char 
 	if (level != CRFILES_FLUSH_LEVEL_NONE)
 		return crfiles_posix_flush_parent(report, target, level);
 	return CR_SUCCESS;
+}
+
+/* The path of the directory [path] names something in, written to [dir],
+ * PATH_MAX bytes: trailing separators are no part of the name ("x/" is in
+ * "."), as rename reads them. False past PATH_MAX. */
+static bool crfiles_posix_parent(const char *path, char *dir) {
+	size_t size = strlen(path);
+	while (size > 1 && path[size - 1] == '/')
+		--size;
+	while (size > 0 && path[size - 1] != '/')
+		--size;
+	// What is left ends at the last separator: none is the working
+	// directory, and the root keeps its own.
+	while (size > 1 && path[size - 1] == '/')
+		--size;
+	if (size == 0) {
+		path = ".";
+		size = 1;
+	}
+	if (size >= PATH_MAX)
+		return false;
+	memcpy(dir, path, size);
+	dir[size] = '\0';
+	return true;
+}
+
+/* Opens the directory [dir] to sync it, or, [fails] being a seam's, says it
+ * can't be read. */
+static CR_RESULT crfiles_posix_open_directory(const crfiles_report *report, const char *dir, bool fails, int *out_fd) {
+	if (fails)
+		return crfiles_posix_failed(report, EACCES);
+	int fd;
+	do {
+		fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0)
+		return crfiles_posix_failed(report, errno);
+	*out_fd = fd;
+	return CR_SUCCESS;
+}
+
+#if CARROTTUS_PLATFORM_APPLE
+/* Whether the volume [dir] is on says it has no RENAME_EXCL. One that
+ * doesn't say, or can't be asked, is left to the rename to decide. */
+static bool crfiles_posix_lacks_rename_excl(const crfiles_report *report, const char *dir, uint32_t testing) {
+	if (testing & CRFILES_RENAME_NEW_TESTING_CAP_CLEAR)
+		return true;
+	struct attrlist wanted;
+	memset(&wanted, 0, sizeof(wanted));
+	wanted.bitmapcount = ATTR_BIT_MAP_COUNT;
+	wanted.volattr     = ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES; // INFO is asked with any other
+	// The answer's size, then the one attribute that has a value.
+	struct {
+		uint32_t size;
+		vol_capabilities_attr_t capabilities;
+	} answer;
+	_Static_assert(sizeof(answer) == sizeof(uint32_t) + sizeof(vol_capabilities_attr_t), "getattrlist packs its answer");
+	memset(&answer, 0, sizeof(answer));
+	if (getattrlist(dir, &wanted, &answer, sizeof(answer), 0) != 0) {
+		crfiles_posix_failed(report, errno);
+		return false;
+	}
+	const uint32_t valid = answer.capabilities.valid[VOL_CAPABILITIES_INTERFACES];
+	const uint32_t has   = answer.capabilities.capabilities[VOL_CAPABILITIES_INTERFACES];
+	return (valid & VOL_CAP_INT_RENAME_EXCL) && !(has & VOL_CAP_INT_RENAME_EXCL);
+}
+#endif
+
+/* The platform's own rename that refuses a target, whatever is there. */
+static CR_RESULT crfiles_posix_rename_no_replace(const crfiles_report *report, const char *source, const char *target, uint32_t testing) {
+#if CARROTTUS_PLATFORM_APPLE
+	const int refused = ENOTSUP;
+	const int r       = (testing & CRFILES_RENAME_NEW_TESTING_FLAG_REFUSED) ? -1 : renamex_np(source, target, RENAME_EXCL);
+#else
+	const int refused = EINVAL;
+	const int r       = (testing & CRFILES_RENAME_NEW_TESTING_FLAG_REFUSED) ? -1 : renameat2(AT_FDCWD, source, AT_FDCWD, target, RENAME_NOREPLACE);
+#endif
+	if (r == 0)
+		return CR_SUCCESS;
+	const int error   = (testing & CRFILES_RENAME_NEW_TESTING_FLAG_REFUSED) ? refused : errno;
+	bool flag_refused = error == refused;
+#if !CARROTTUS_PLATFORM_APPLE
+	// EINVAL is also a directory moved into itself, which a source that is
+	// no directory can't be; ENOSYS a kernel without renameat2.
+	flag_refused = flag_refused || error == ENOSYS;
+#endif
+	if (flag_refused)
+		return crfiles_posix_fail(report, error, CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED);
+	if (error == ENOTEMPTY)
+		return crfiles_posix_fail(report, error, CR_RESULT_FILES_ALREADY_EXISTS);
+	return crfiles_posix_failed(report, error);
+}
+
+CR_RESULT crfiles_backend_path_rename_new(const crfiles_report *report, const char *source, const char *target, CRFILES_FLUSH_LEVEL level) {
+	const uint32_t testing = crfiles_rename_new_take_testing(report->instance);
+	struct stat st;
+	if (lstat(source, &st) != 0)
+		return crfiles_posix_failed(report, errno);
+	if (S_ISDIR(st.st_mode))
+		return CR_RESULT_FILES_NOT_A_FILE;
+	// This check only refuses: what comes to be at the target after it is the
+	// rename's to refuse. It makes the answer the same on a volume whose own
+	// refusal wouldn't see a target (another case of the source's name).
+	if (!(testing & CRFILES_RENAME_NEW_TESTING_SKIP_TARGET)) {
+		if (lstat(target, &st) == 0)
+			return CR_RESULT_FILES_ALREADY_EXISTS;
+		if (errno != ENOENT)
+			return crfiles_posix_failed(report, errno);
+	}
+
+	// Opened before the rename, so that a directory that can't be refuses
+	// with nothing changed.
+	int target_fd    = -1;
+	int source_fd    = -1;
+	CR_RESULT result = CR_SUCCESS;
+	if (level != CRFILES_FLUSH_LEVEL_NONE) {
+		char target_dir[PATH_MAX];
+		char source_dir[PATH_MAX];
+		if (!crfiles_posix_parent(target, target_dir) || !crfiles_posix_parent(source, source_dir))
+			return CR_RESULT_API_SPECIFIC_FAILURE;
+		result = crfiles_posix_open_directory(report, target_dir, testing & CRFILES_RENAME_NEW_TESTING_OPEN_FAILS, &target_fd);
+		if (result == CR_SUCCESS && strcmp(target_dir, source_dir) != 0)
+			result = crfiles_posix_open_directory(report, source_dir, testing & CRFILES_RENAME_NEW_TESTING_OPEN2_FAILS, &source_fd);
+	}
+#if CARROTTUS_PLATFORM_APPLE
+	if (result == CR_SUCCESS) {
+		char volume[PATH_MAX];
+		if (!crfiles_posix_parent(target, volume))
+			result = CR_RESULT_API_SPECIFIC_FAILURE;
+		else if (crfiles_posix_lacks_rename_excl(report, volume, testing))
+			result = CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED;
+	}
+#endif
+	if (result == CR_SUCCESS)
+		result = crfiles_posix_rename_no_replace(report, source, target, testing);
+
+	// Renamed: a sync that fails is the result, and undoes nothing. Both are
+	// tried, or a removal not made durable could bring the source back.
+	if (result == CR_SUCCESS && target_fd >= 0) {
+		if (testing & CRFILES_RENAME_NEW_TESTING_SYNC_FAILS)
+			result = crfiles_posix_fail(report, EIO, CR_RESULT_API_SPECIFIC_FAILURE);
+		else if (testing & CRFILES_RENAME_NEW_TESTING_SYNC_NOTSUP)
+			result = crfiles_posix_fail(report, ENOTSUP, CR_RESULT_FILES_FLUSH_LEVEL_NOT_SUPPORTED);
+		else
+			result = crfiles_posix_sync(report, target_fd, level);
+		if (source_fd >= 0) {
+			const CR_RESULT second = (testing & CRFILES_RENAME_NEW_TESTING_SYNC2_FAILS)
+			                             ? crfiles_posix_fail(report, EIO, CR_RESULT_API_SPECIFIC_FAILURE)
+			                             : crfiles_posix_sync(report, source_fd, level);
+			if (result == CR_SUCCESS)
+				result = second;
+		}
+	}
+	if (source_fd >= 0)
+		close(source_fd);
+	if (target_fd >= 0)
+		close(target_fd);
+	return result;
 }
 
 CR_RESULT crfiles_backend_path_remove(const crfiles_report *report, const char *path) {

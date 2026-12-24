@@ -100,7 +100,7 @@ CR_RESULT crgpu_sampler_create(
     if (!pResult) return CR_RESULT_OUT_OF_MEMORY;
     pResult->head.allocator = device->head.allocator;
     CR_BIRTH_IN(pResult, &device->_shared->quarantine);
-    pResult->_device = *device;
+    crgpuvulkan___device_copy(&pResult->_device, device);
 
     if (vkCreateSampler(device->_logical_device_vk, &info, NULL, &pResult->_sampler_vk) != VK_SUCCESS) {
         CR_DELETE(&device->head.allocator, crgpu_sampler_vulkan, pResult);
@@ -173,7 +173,7 @@ CR_RESULT crgpu_descriptor_set_layout_create(
     result._immutable = immutable_bindings;
     result.head.allocator = device->head.allocator;
     CR_BIRTH_IN(&result, &device->_shared->quarantine);
-    result._device = *device;
+    crgpuvulkan___device_copy(&result._device, device);
     result._desc = *desc;
     // The chain was read during the call only.
     result._desc.base.next = NULL;
@@ -309,7 +309,7 @@ CR_RESULT crgpu_descriptor_pool_create(
     crgpu_descriptor_pool_vulkan result = {0};
     result.head.allocator = device->head.allocator;
     CR_BIRTH_IN(&result, &device->_shared->quarantine);
-    result._device = *device;
+    crgpuvulkan___device_copy(&result._device, device);
     result._desc = *desc;
 
     VkDevice vk_device = result._device._logical_device_vk;
@@ -856,7 +856,7 @@ CR_RESULT crgpuvulkan___create_bindless_state(crgpu_device device) {
     }
     layoutWrapper->head.allocator = device->head.allocator;
     CR_BIRTH(layoutWrapper);
-    layoutWrapper->_device = *device;
+    crgpuvulkan___device_copy(&layoutWrapper->_device, device);
 
     if (vkCreateDescriptorSetLayout(
             device->_logical_device_vk, &layoutInfo, NULL,

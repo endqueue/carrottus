@@ -240,7 +240,7 @@ CR_RESULT crgpu_shader_module_create(
 	crgpu_shader_module_vulkan result = {0};
 	result.head.allocator               = device->head.allocator;
 	CR_BIRTH_IN(&result, &device->_shared->quarantine);
-	result._device                      = *((crgpu_device_vulkan *)device);
+	crgpuvulkan___device_copy(&result._device, device);
 	result._stage_vk = crgpuvulkan___shader_stage_flag_internal(desc->stage);
 	result._stage    = desc->stage;
 	result._entry_point = cr_string_copy(&result.head.allocator, desc->entry_point);
@@ -354,7 +354,7 @@ CR_RESULT crgpu_graphics_pipeline_create(
 	crgpu_shader_pipeline_vulkan result = {0};
 	result.head.allocator                 = device->head.allocator;
 	CR_BIRTH_IN(&result, &device->_shared->quarantine);
-	result._device                        = *device;
+	crgpuvulkan___device_copy(&result._device, device);
 	result._desc                          = *desc;
 	// The caller's chain is not kept: its structs are the caller's, gone
 	// once this call returns.
@@ -815,7 +815,7 @@ CR_RESULT crgpu_compute_pipeline_create(
 	crgpu_compute_pipeline_vulkan result = {0};
 	result.head.allocator                  = device->head.allocator;
 	CR_BIRTH_IN(&result, &device->_shared->quarantine);
-	result._device                         = *device;
+	crgpuvulkan___device_copy(&result._device, device);
 	result._desc                           = *desc;
 
 	VkDevice vk_device                 = result._device._logical_device_vk;

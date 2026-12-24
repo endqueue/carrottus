@@ -140,7 +140,7 @@ CR_RESULT crgpu_command_allocator_create(
     if (!alloc) return CR_RESULT_OUT_OF_MEMORY;
     alloc->head.allocator = device->head.allocator;
     CR_BIRTH_IN(alloc, &device->_shared->quarantine);
-    alloc->_device = *device;
+    crgpuvulkan___device_copy(&alloc->_device, device);
     alloc->_queue_family_index = graphics_family;
     alloc->_type = desc->type;
 

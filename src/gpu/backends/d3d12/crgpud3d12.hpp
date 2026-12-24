@@ -295,12 +295,23 @@ typedef struct crgpu_device_t {
 	crgpu_d3d12_indirect_signatures _indirect_signatures;
 	std::mutex _indirect_signature_mutex;
 
+	// Held around D3D12SerializeRootSignature alone, which pipeline creates
+	// on several threads reach at once (crgpu.h, "Threads"): a free function
+	// whose documentation says nothing of threads. Never held around a
+	// compile or a call of the caller's allocator.
+	std::mutex _serialize_mutex;
+
 #if _DEBUG
 	// The debug layer's message callback (crgpu_d3d12_debug_message),
 	// registered when the device is made and unregistered when it is
 	// destroyed. 0 if none was registered: the debug layer is off, or the
 	// runtime has no ID3D12InfoQueue1 (before Windows 11).
 	DWORD _debug_callback_cookie;
+	// The callback's context: a copy of the name the device was made with,
+	// or NULL for none. Written before the callback is registered and freed
+	// after it is unregistered, never between, so the callback may read it on
+	// any thread while the device is renamed.
+	const char *_debug_callback_name;
 	// Objects made from the device and not yet destroyed, by kind;
 	// crgpu_device_destroy reports and asserts on any left.
 	crgpu___live_objects _live;

@@ -689,6 +689,7 @@ const CR_RESULT_FILES_NOT_FOUND = 1009
 const CR_RESULT_FILES_NOT_LOCKED = 1019
 const CR_RESULT_FILES_NOT_READABLE = 1004
 const CR_RESULT_FILES_NOT_WRITABLE = 1013
+const CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED = 1025
 const CR_RESULT_FILES_NULL_PATH = 1001
 const CR_RESULT_FILES_SYMBOL_NOT_FOUND = 1023
 const CR_RESULT_GENERAL_FAILURE = 1
@@ -1030,6 +1031,7 @@ fn crfiles_mapping_release void (crfiles_mapping)
 fn crfiles_path_copy_mode CR_RESULT (crfiles_instance, const char *, const char *)
 fn crfiles_path_get_info CR_RESULT (crfiles_instance, const char *, CRFILES_PATH_INFO *)
 fn crfiles_path_remove CR_RESULT (crfiles_instance, const char *)
+fn crfiles_path_rename_new CR_RESULT (crfiles_instance, const char *, const char *, CRFILES_FLUSH_LEVEL)
 fn crfiles_path_replace CR_RESULT (crfiles_instance, const char *, const char *, CRFILES_FLUSH_LEVEL)
 fn crgpu_acceleration_structure_create CR_RESULT (crgpu_device, const crgpu_acceleration_structure_desc *, crgpu_acceleration_structure *)
 fn crgpu_acceleration_structure_create_placed CR_RESULT (crgpu_heap, uint64_t, const crgpu_acceleration_structure_desc *, crgpu_acceleration_structure *)

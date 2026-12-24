@@ -13,6 +13,7 @@
 #include "../../crgpushared.h"
 #include <vulkan/vulkan.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <string.h>
 
 typedef struct crgpu_instance_t {
@@ -172,6 +173,21 @@ typedef struct crgpu_device_t {
     // See crgpu_device_shared_vulkan.
     crgpu_device_shared_vulkan *_shared;
 } crgpu_device_vulkan;
+
+_Static_assert(offsetof(crgpu_device_vulkan, head) == 0 && offsetof(cr_object_head, debug_name) == 0,
+               "crgpuvulkan___device_copy leaves out the first member, the device's name");
+
+// The device by value, as every object made from it keeps it, but for its
+// name: the copy's is NULL and the device's own is never read. The caller may
+// rename the device (cr_debug_name_set) while another thread makes a shader
+// module, a layout, a sampler or a pipeline on it (crgpu.h, "Threads"), and
+// everything after the name is written only by crgpu_device_create. Not a
+// whole copy with NULL stored over it, which would still read the name.
+static inline void crgpuvulkan___device_copy(crgpu_device_vulkan *copy, const crgpu_device_vulkan *device) {
+    const size_t after_name = offsetof(cr_object_head, allocator);
+    copy->head.debug_name = NULL;
+    memcpy((char *) copy + after_name, (const char *) device + after_name, sizeof(*copy) - after_name);
+}
 
 // The largest draw_count one indirect draw on [device] takes:
 // CRGPU_ADAPTER_PROPERTIES::max_draw_indirect_count with
