@@ -181,7 +181,9 @@ since that run.
   Mac and the iOS simulator 2026-11-10 (`171d1f1`) and on Fedora 44 from
   2026-11-12 (the ThinkPad; `../ROADMAP.md`, "The rename on Linux"),
   latest the desktop 2026-12-16; Windows' run on NTFS only, no symbolic
-  link made.
+  link made. The rename to a free name (`crfiles_path_rename_new()`, card
+  S130): built and run on Fedora 2026-12-23; the Apple, Windows and Android
+  halves not verified yet (`CRFILES_TODO.md`, its section).
 - **Carrottus Audio:** WASAPI run (`craudio_test` and `craudio_sine`
   heard on Windows); CoreAudio run on macOS; ALSA run on Fedora since
   2026-10-25 (`603ceb2`), latest the desktop 2026-12-16; the iOS stub
@@ -224,13 +226,15 @@ since that run.
 each module's test, `cr_misuse_tests`, `cr_noalloc_tests`, the misuse
 cases of single cards, the fuzz targets' `_replay` tests, and the
 Carrottus Net parts that need no server (`crnet_test`'s `interfaces`,
-`tcp_addresses`, `udp` and `discovery`, and `crnet_discovery_*`). Nine
+`tcp_addresses`, `udp` and `discovery`, and `crnet_discovery_*`). Ten
 GPU tests need a GPU and exit 77 (skipped) without one:
 `crgpu_device_test`, `crgpu_objects_test`,
 `crgpu_read_only_depth_misuse`, `crgpu_sample_count_misuse`,
 `crgpu_viewport_unset_misuse`, `crgpu_scissor_unset_misuse`,
-`crgpu_wrong_old_layout_misuse`, `crgpu_unordered_copies_misuse` and
-`crgpu_clear_without_value`;
+`crgpu_wrong_old_layout_misuse`, `crgpu_unordered_copies_misuse`,
+`crgpu_clear_without_value` and `crgpu_concurrent_pipelines_test` (card S100:
+run on Fedora 2026-12-24; on D3D12, with `crgpu_device_rename_message`, and
+on Metal not verified yet);
 `crfiles_test` skips with no temporary directory, and Linux's
 `crnet_discovery_library_*` cases without `sudo -n`. `crnet_test` whole
 needs the local server (`tests/run_crnet_test.sh`; an opt-in `internet`

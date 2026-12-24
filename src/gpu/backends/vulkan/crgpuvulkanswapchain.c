@@ -915,7 +915,7 @@ CR_RESULT crgpu_swap_chain_create(
 	crgpu_swap_chain_vulkan result = {0};
 	result.head.allocator = device->head.allocator;
 	CR_BIRTH_IN(&result, &device->_shared->quarantine);
-	result._device = *((crgpu_device_vulkan *) device);
+	crgpuvulkan___device_copy(&result._device, device);
 	memcpy(&result._desc, desc, sizeof(crgpu_swap_chain_desc));
 	result._present_queue = (crgpu_command_queue_vulkan *) desc->queue;
 

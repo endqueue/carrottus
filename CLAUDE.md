@@ -493,6 +493,14 @@ holding it blocks every other thread's submit.
   created and never changes the list, so every adapter call is lock-free;
   a device's queues and bindless table are made by `crgpu_device_create`,
   before the device is handed out, and read with no lock after.
+- The device's pipeline-making calls (shader modules, set layouts,
+  samplers and pipelines, made and destroyed; card S100) may overlap any
+  call on the device but its destroy, a rename included. So a Vulkan object
+  copies its device through `crgpuvulkan___device_copy()`, never
+  `= *device`, which reads the name; D3D12's message callback reads a copy
+  of the name made with the device; D3D12's root signature serializer has
+  a lock of its own; and no lock is held around a compile or the caller's
+  allocator.
 - Bindless registering and unregistering hold the bindless state's lock
   (Vulkan's `cr_mutex` across the `vkUpdateDescriptorSets` too, since the
   set is externally synchronized; D3D12's around its slot stacks, with the

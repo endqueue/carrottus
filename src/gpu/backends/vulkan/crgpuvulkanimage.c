@@ -213,7 +213,7 @@ CR_RESULT crgpu_image_create(
     crgpu_image_vulkan result = {0};
     result.head.allocator = device->head.allocator;
     CR_BIRTH_IN(&result, &device->_shared->quarantine);
-    result._device = *device;
+    crgpuvulkan___device_copy(&result._device, device);
     result._desc = *desc;
     result._desc.base = cr_struct_base(CR_STRUCT_TYPE_GPU_IMAGE_DESC);
     result._sample_count = sample_count;

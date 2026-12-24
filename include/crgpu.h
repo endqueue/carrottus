@@ -23,6 +23,53 @@
  * the handles (an adapter's one device, a device's descriptor budget, the
  * bindless table, D3D12's shared descriptor heaps) it guards itself. The
  * calls that may overlap others on one object say so with `Thread:`.
+ *
+ * The device's pipeline-making calls are such an exception (since 0.7.0,
+ * card S100): crgpu_shader_module_create(),
+ * crgpu_descriptor_set_layout_create(), crgpu_sampler_create(),
+ * crgpu_graphics_pipeline_create(), crgpu_compute_pipeline_create() and
+ * their five destroys. Each may overlap any call on the same device, and on
+ * any object made from it, except crgpu_device_destroy(): the others of
+ * these calls on any number of threads, a recording, a submission, a wait, a
+ * present, cr_debug_name_set() on the device, every other device call. So a
+ * driver's compile may run on a thread of the caller's while another records
+ * and submits. Three rules go with it, on every backend:
+ * - The objects a call reads are the caller's to keep alive and unchanged
+ *   until it returns (the caller orders the return before a destroy: a
+ *   fence, a lock, a join): `desc` and what it points to, and for a
+ *   pipeline the modules and layouts it names. Any number of calls may
+ *   read one module or layout at once (two pipelines made from one vertex
+ *   module). A pipeline create naming a layout may overlap
+ *   crgpu_descriptor_set_create() and crgpu_device_update_descriptor_sets()
+ *   with sets of that layout, and any other call on its modules and
+ *   layouts but their destroys; those two stay ordered with each other as
+ *   device calls. A destroy of an object a call is reading is undefined and
+ *   not checked, as any use of a destroyed handle is. A pipeline needs no
+ *   module once made, so a module may be destroyed after the pipelines made
+ *   from it; a layout keeps its own rule
+ *   (crgpu_descriptor_set_layout_destroy()).
+ * - Each object such a call makes or destroys is still used by one caller
+ *   at a time: the handle a create returns, and the handle a destroy
+ *   takes, which no other call may be using.
+ * - What the calls share behind the handles is Carrottus GPU's to guard
+ *   (a Debug build's count of live objects and its quarantine of destroyed
+ *   blocks), and no lock of Carrottus GPU's is held while the graphics API
+ *   compiles or while the caller's allocator is called. A failure on one
+ *   thread changes nothing another thread sees: the failed call leaves no
+ *   handle and nothing taken, as every create's.
+ *
+ * The caller's CR_ALLOCATOR is then called from several threads at once, as
+ * crcore.h already allows; an allocator that can't take it is kept to one
+ * thread by the caller (crcore.h, the allocator's rules). These calls never
+ * return CR_RESULT_GPU_DEVICE_LOST: on a lost device a create may succeed,
+ * or fail with a result it lists (CR_RESULT_API_SPECIFIC_FAILURE,
+ * CR_RESULT_OUT_OF_MEMORY; on Metal a module's
+ * CR_RESULT_GPU_INVALID_SHADER_CODE), and the loss is reported by the calls
+ * that list it. Carrottus GPU keeps nothing one create writes and another
+ * reads; but a device the graphics API loses during one thread's call (a
+ * driver's fault in a compile among the causes) is lost for every thread. A
+ * Debug build's overlap check (today a queue's only) never opens on these
+ * calls, as on any call marked `Thread:`.
  */
 
 #ifndef CARROTTUS_CRGPU_H
@@ -5206,6 +5253,11 @@ typedef struct crgpu_descriptor_set_layout_desc {
  *
  * @note On Metal every texture binding is declared as a 2D texture.
  *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it except crgpu_device_destroy() (since 0.7.0, card S100; the file's
+ * @par Threads, "the device's pipeline-making calls"). `desc` and what it
+ * points to are read until the call returns.
+ *
  * @param[in]  device     Device the layout is created on.
  * @param[in]  desc       Binding slots to declare. The struct, its chain,
  *                        its `debug_name` string and every sampler desc an
@@ -5275,6 +5327,12 @@ CR_RESULT crgpu_descriptor_set_layout_create(
  *
  * @warning All descriptor sets allocated from this layout, and all pipelines
  * referencing it, must be destroyed before calling this.
+ *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it except crgpu_device_destroy() (since 0.7.0, card S100; the file's
+ * @par Threads, "the device's pipeline-making calls"), but no call using this
+ * object: no pipeline create or descriptor set create naming it (and, by the
+ * @warning above, no set made from it still alive).
  *
  * @param[in] layout Layout to destroy.
  */
@@ -5594,6 +5652,11 @@ typedef struct crgpu_sampler_desc {
 /**
  * @brief Creates a sampler.
  *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it except crgpu_device_destroy() (since 0.7.0, card S100; the file's
+ * @par Threads, "the device's pipeline-making calls"). `desc` and what it
+ * points to are read until the call returns.
+ *
  * @param[in]  device      Device to create the sampler on.
  * @param[in]  desc        Sampler configuration.
  * @param[out] out_sampler Receives the new sampler on success.
@@ -5624,6 +5687,11 @@ CR_RESULT crgpu_sampler_create(
 
 /**
  * @brief Destroys a sampler.
+ *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it except crgpu_device_destroy() (since 0.7.0, card S100; the file's
+ * @par Threads, "the device's pipeline-making calls"), but no call using this
+ * object.
  *
  * @param[in] sampler Sampler to destroy.
  */
@@ -6559,6 +6627,11 @@ typedef struct crgpu_shader_module_task_desc {
  * @brief Creates a shader module from code in the device's own shader
  * format. Translates and compiles nothing.
  *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it except crgpu_device_destroy() (since 0.7.0, card S100; the file's
+ * @par Threads, "the device's pipeline-making calls"). `desc` and what it
+ * points to are read until the call returns.
+ *
  * @param[in]  device     Device to create the module on.
  * @param[in]  desc       The stage, format, code, entry point and workgroup
  *                        size.
@@ -6625,6 +6698,14 @@ CR_RESULT crgpu_shader_module_create(
 
 /**
  * @brief Destroys a shader module.
+ *
+ * A pipeline made from the module keeps nothing of it: the module
+ * may be destroyed once the pipelines that name it are made.
+ *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it except crgpu_device_destroy() (since 0.7.0, card S100; the file's
+ * @par Threads, "the device's pipeline-making calls"), but no call using this
+ * object: no pipeline create naming it.
  *
  * @param[in] shader_module Module to destroy.
  */
@@ -7128,6 +7209,15 @@ typedef struct crgpu_graphics_pipeline_color_write_desc {
  * location doesn't link there, and the pipeline fails with
  * CR_RESULT_API_SPECIFIC_FAILURE.
  *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it except crgpu_device_destroy() (since 0.7.0, card S100; the file's
+ * @par Threads, "the device's pipeline-making calls"), other pipeline creates
+ * naming the same modules and layouts included. `desc`, its chain and the
+ * modules and layouts it names are read until the call returns, and none of
+ * them is destroyed meanwhile. The pipeline needs none of its modules once
+ * made (crgpu_shader_module_destroy()); a layout keeps its own rule
+ * (crgpu_descriptor_set_layout_destroy()).
+ *
  * @param[in]  device       Device to create the pipeline on.
  * @param[in]  desc         Pipeline configuration.
  * @param[out] out_pipeline Receives the new pipeline on success.
@@ -7252,6 +7342,11 @@ CR_RESULT crgpu_graphics_pipeline_create(
  * @brief Destroys a graphics pipeline.
  *
  * @warning Command lists that bind the pipeline must have finished executing.
+ *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it except crgpu_device_destroy() (since 0.7.0, card S100; the file's
+ * @par Threads, "the device's pipeline-making calls"), but no call using this
+ * object.
  *
  * @param[in] pipeline Pipeline to destroy.
  */
@@ -9171,6 +9266,15 @@ typedef struct crgpu_compute_pipeline_desc {
 /**
  * @brief Creates a compute pipeline.
  *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it except crgpu_device_destroy() (since 0.7.0, card S100; the file's
+ * @par Threads, "the device's pipeline-making calls"), other pipeline creates
+ * naming the same modules and layouts included. `desc`, its chain and the
+ * modules and layouts it names are read until the call returns, and none of
+ * them is destroyed meanwhile. The pipeline needs none of its modules once
+ * made (crgpu_shader_module_destroy()); a layout keeps its own rule
+ * (crgpu_descriptor_set_layout_destroy()).
+ *
  * @param[in]  device       Device to create the pipeline on.
  * @param[in]  desc         Pipeline configuration.
  * @param[out] out_pipeline Receives the new pipeline on success.
@@ -9210,6 +9314,11 @@ CR_RESULT crgpu_compute_pipeline_create(
  *
  * @warning Command lists that dispatch against the pipeline must have
  * finished executing.
+ *
+ * Thread: may overlap any call on the same device and on the objects made
+ * from it except crgpu_device_destroy() (since 0.7.0, card S100; the file's
+ * @par Threads, "the device's pipeline-making calls"), but no call using this
+ * object.
  *
  * @param[in] pipeline Pipeline to destroy.
  */

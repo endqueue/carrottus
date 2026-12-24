@@ -16,8 +16,10 @@
  * followed; directories); and locking a file between two files opened on one path, one waiting on
  * a second thread; the instance's messages for platform failures (each
  * with its number, none for a refused argument, from two threads at once,
- * nothing allocated to send one); and dynamic libraries opened, searched
- * and closed (card S44). Every block
+ * nothing allocated to send one); a file renamed to a name where nothing may
+ * be (card S130: each kind of thing in the way, the platform's own refusal,
+ * each failure of a directory's open and sync, two threads at one name);
+ * and dynamic libraries opened, searched and closed (card S44). Every block
  * goes through a counting allocator, checked at the end. Needs nothing but
  * a writable temporary directory.
  *
@@ -43,6 +45,7 @@
 #define rmdir _rmdir
 #define SLASH "\\"
 #else
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1923,6 +1926,881 @@ static void test_messages_two_threads(void) {
 	crfiles_instance_destroy(files);
 }
 
+/* ---- Renaming to a free name (card S130) ---- */
+
+/* The Debug seam: what the next crfiles_path_rename_new() on the instance
+ * is made to find (src/files/crfilesshared.h,
+ * CRFILES_RENAME_NEW_TESTING_*). In Release neither it nor the field it
+ * sets exists, so the cases that need it are not run there. */
+#if _DEBUG
+void crfiles___testing_rename_new_next(crfiles_instance instance, uint32_t bits);
+enum {
+	RN_FLAG_REFUSED = 1u,
+	RN_SKIP_TARGET  = 2u,
+	RN_OPEN_FAILS   = 4u,
+	RN_OPEN2_FAILS  = 8u,
+	RN_SYNC_FAILS   = 16u,
+	RN_SYNC_NOTSUP  = 32u,
+	RN_SYNC2_FAILS  = 64u,
+	RN_CAP_CLEAR    = 128u,
+};
+#endif
+
+#define RENAME_NEW "crfiles_path_rename_new"
+
+/* Whether anything is at [path] itself, a link not followed. */
+static bool present(const char *path) {
+#if CARROTTUS_PLATFORM_WIN32
+	return attributes_of(path) != INVALID_FILE_ATTRIBUTES;
+#else
+	struct stat st;
+	return lstat(path, &st) == 0;
+#endif
+}
+
+/* A second name for the file at [path]. */
+static bool make_hard_link(
+    const char *path,
+    const char *link_path) {
+#if CARROTTUS_PLATFORM_WIN32
+	wchar_t wide_path[1300];
+	wchar_t wide_link[1300];
+	if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide_path, 1300) || !MultiByteToWideChar(CP_UTF8, 0, link_path, -1, wide_link, 1300))
+		return false;
+	return CreateHardLinkW(wide_link, wide_path, NULL) != 0;
+#else
+	return link(path, link_path) == 0;
+#endif
+}
+
+/* A link at [link_path] to the directory [aim]: a junction on Windows, where
+ * a symbolic link needs a privilege. */
+static bool make_directory_link(
+    const char *aim,
+    const char *link_path) {
+#if CARROTTUS_PLATFORM_WIN32
+	return make_junction(aim, link_path);
+#else
+	return make_symbolic_link(aim, link_path, true);
+#endif
+}
+
+/* Whether a link is at [path], leading to [aim] still. */
+static bool links_to(
+    const char *path,
+    const char *aim) {
+#if CARROTTUS_PLATFORM_WIN32
+	(void)aim; // a junction's text isn't read here
+	const DWORD attributes = attributes_of(path);
+	return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+	char text[1300];
+	const ssize_t size = readlink(path, text, sizeof(text) - 1);
+	if (size < 0)
+		return false;
+	text[size] = 0;
+	return strcmp(text, aim) == 0;
+#endif
+}
+
+/* One failure message of the call's, carrying [code]. */
+static void check_rename_message(
+    const recorder *seen,
+    crfiles_instance files,
+    CR_RESULT result,
+    int64_t code) {
+	check_platform_message(seen, RENAME_NEW, files, result, PLATFORM_SOURCE);
+	if (seen->last.code != code) {
+		fprintf(stderr, "crfiles_test: the message's code is %lld, expected %lld\n", (long long)seen->last.code, (long long)code);
+		++failures;
+	}
+}
+
+/* What can be in the way at the target. */
+typedef enum in_the_way {
+	WAY_FILE,
+	WAY_EMPTY_DIRECTORY,
+	WAY_FULL_DIRECTORY,
+	WAY_LINK_TO_FILE,
+	WAY_LINK_TO_DIRECTORY,
+	WAY_LINK_DANGLING,
+	WAY_HARD_LINK, /* to the source's own file */
+	WAY_COUNT,
+} in_the_way;
+
+/* Puts [way] at [target]; false, said so, where the platform won't. The
+ * links lead to [aim_file], [aim_dir] and [aim_none]. */
+static bool way_make(
+    in_the_way way,
+    const char *target,
+    const char *source,
+    const char *aim_file,
+    const char *aim_dir,
+    const char *aim_none) {
+	char inside[1300];
+	bool made = true;
+	switch (way) {
+	case WAY_FILE:
+		write_whole(target, "theirs");
+		break;
+	case WAY_EMPTY_DIRECTORY:
+		CHECK_RESULT(crfiles_directory_create(g_files, target), CR_SUCCESS);
+		break;
+	case WAY_FULL_DIRECTORY:
+		CHECK_RESULT(crfiles_directory_create(g_files, target), CR_SUCCESS);
+		snprintf(inside, sizeof(inside), "%s" SLASH "f", target);
+		write_whole(inside, "theirs");
+		break;
+	case WAY_LINK_TO_FILE:
+		made = make_symbolic_link(aim_file, target, false);
+		break;
+	case WAY_LINK_TO_DIRECTORY:
+		made = make_directory_link(aim_dir, target);
+		break;
+	case WAY_LINK_DANGLING:
+#if CARROTTUS_PLATFORM_WIN32
+		// A junction is made to a directory that is there, then it goes.
+		CHECK_RESULT(crfiles_directory_create(g_files, aim_none), CR_SUCCESS);
+		made = make_directory_link(aim_none, target);
+		CHECK_RESULT(crfiles_directory_remove(g_files, aim_none), CR_SUCCESS);
+#else
+		made = make_directory_link(aim_none, target);
+#endif
+		break;
+	case WAY_HARD_LINK:
+		made = make_hard_link(source, target);
+		break;
+	case WAY_COUNT:
+		return false;
+	}
+	if (!made)
+		printf("crfiles_test: nothing made at a rename's target, kind %d: not run\n", (int)way);
+	return made;
+}
+
+/* [way] is at [target] as way_make() left it. */
+static void way_check(
+    in_the_way way,
+    const char *target,
+    const char *aim_file,
+    const char *aim_dir,
+    const char *aim_none) {
+	char inside[1300];
+	CRFILES_PATH_KIND kind = (CRFILES_PATH_KIND)0;
+	switch (way) {
+	case WAY_FILE:
+		CHECK(holds(target, "theirs"));
+		break;
+	case WAY_EMPTY_DIRECTORY:
+		CHECK(kind_at(target, &kind) == CR_SUCCESS && kind == CRFILES_PATH_KIND_DIRECTORY);
+		break;
+	case WAY_FULL_DIRECTORY:
+		snprintf(inside, sizeof(inside), "%s" SLASH "f", target);
+		CHECK(holds(inside, "theirs"));
+		break;
+	case WAY_LINK_TO_FILE:
+		CHECK(links_to(target, aim_file));
+		CHECK(holds(aim_file, "aim"));
+		break;
+	case WAY_LINK_TO_DIRECTORY:
+		CHECK(links_to(target, aim_dir));
+		break;
+	case WAY_LINK_DANGLING:
+		CHECK(links_to(target, aim_none));
+		CHECK(!present(aim_none));
+		break;
+	case WAY_HARD_LINK:
+		CHECK(holds(target, "mine"));
+		break;
+	case WAY_COUNT:
+		break;
+	}
+}
+
+static void way_remove(
+    in_the_way way,
+    const char *target) {
+	char inside[1300];
+	switch (way) {
+	case WAY_FULL_DIRECTORY:
+		snprintf(inside, sizeof(inside), "%s" SLASH "f", target);
+		CHECK_RESULT(crfiles_path_remove(g_files, inside), CR_SUCCESS);
+		CHECK_RESULT(crfiles_directory_remove(g_files, target), CR_SUCCESS);
+		break;
+	case WAY_EMPTY_DIRECTORY:
+		CHECK_RESULT(crfiles_directory_remove(g_files, target), CR_SUCCESS);
+		break;
+	case WAY_LINK_TO_FILE:
+		remove_link(target, false);
+		break;
+	case WAY_LINK_TO_DIRECTORY:
+	case WAY_LINK_DANGLING:
+		remove_link(target, true);
+		break;
+	case WAY_FILE:
+	case WAY_HARD_LINK:
+	case WAY_COUNT:
+		CHECK_RESULT(crfiles_path_remove(g_files, target), CR_SUCCESS);
+		break;
+	}
+}
+
+#if _DEBUG
+/* Whether [code] is the native call's own refusal of a target. */
+static bool refuses_target(int64_t code) {
+#if CARROTTUS_PLATFORM_WIN32
+	return code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS || code == ERROR_ACCESS_DENIED;
+#else
+	return code == EEXIST;
+#endif
+}
+#endif
+
+/* T3 and, with [native], T4: something at the target, each kind of it. The
+ * check before the rename finds it and sends nothing; with that check
+ * skipped the platform's own rename refuses it, one message sent. */
+static void rename_new_onto(
+    crfiles_instance files,
+    recorder *seen,
+    bool native) {
+	char source[1100];
+	char target[1100];
+	char aim_file[1100];
+	char aim_dir[1100];
+	char aim_none[1100];
+	path_in(source, sizeof(source), "rn_source");
+	path_in(target, sizeof(target), "rn_target");
+	path_in(aim_file, sizeof(aim_file), "rn_aim_file");
+	path_in(aim_dir, sizeof(aim_dir), "rn_aim_dir");
+	path_in(aim_none, sizeof(aim_none), "rn_aim_none");
+	write_whole(source, "mine");
+	write_whole(aim_file, "aim");
+	CHECK_RESULT(crfiles_directory_create(g_files, aim_dir), CR_SUCCESS);
+
+	for (int i = 0; i <= WAY_COUNT; ++i) {
+		const in_the_way way = (in_the_way)i;
+		// The last one is the source's own name.
+		const bool own = way == WAY_COUNT;
+#if CARROTTUS_PLATFORM_WIN32
+		// MoveFileExW takes a name renamed to itself: only the check refuses it.
+		if (own && native)
+			continue;
+#endif
+		if (!own && !way_make(way, target, source, aim_file, aim_dir, aim_none))
+			continue;
+		seen->count = 0;
+#if _DEBUG
+		if (native)
+			crfiles___testing_rename_new_next(files, RN_SKIP_TARGET);
+#endif
+		const CR_RESULT r = crfiles_path_rename_new(files, source, own ? source : target, CRFILES_FLUSH_LEVEL_NONE);
+		if (r != CR_RESULT_FILES_ALREADY_EXISTS) {
+			fprintf(stderr, "crfiles_test: a rename onto kind %d%s returned %s\n", i, native ? " (the platform's refusal)" : "", cr_result_str(r));
+			++failures;
+		}
+#if _DEBUG
+		if (native) {
+			check_platform_message(seen, RENAME_NEW, files, CR_RESULT_FILES_ALREADY_EXISTS, PLATFORM_SOURCE);
+			CHECK(refuses_target(seen->last.code));
+		} else
+#endif
+			CHECK(seen->count == 0);
+		if (present(source))
+			CHECK(holds(source, "mine"));
+		else {
+			fprintf(stderr, "crfiles_test: a refused rename onto kind %d took the source\n", i);
+			++failures;
+			write_whole(source, "mine");
+		}
+		if (!own) {
+			way_check(way, target, aim_file, aim_dir, aim_none);
+			if (present(target))
+				way_remove(way, target);
+		}
+	}
+	CHECK_RESULT(crfiles_path_remove(g_files, source), CR_SUCCESS);
+	CHECK_RESULT(crfiles_path_remove(g_files, aim_file), CR_SUCCESS);
+	CHECK_RESULT(crfiles_directory_remove(g_files, aim_dir), CR_SUCCESS);
+}
+
+/* T5: a name that differs only in case, in [dir], where it folds case. */
+static void rename_new_case_only(
+    crfiles_instance files,
+    recorder *seen,
+    const char *dir) {
+	char lower[1200];
+	char upper[1200];
+	snprintf(lower, sizeof(lower), "%s" SLASH "rn_case_a", dir);
+	snprintf(upper, sizeof(upper), "%s" SLASH "rn_case_A", dir);
+	write_whole(lower, "a");
+	if (present(upper)) {
+		seen->count = 0;
+		CHECK_RESULT(crfiles_path_rename_new(files, lower, upper, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_ALREADY_EXISTS);
+		CHECK(seen->count == 0);
+		const struct seen listed = list_dir(dir);
+		CHECK(seen_count(&listed, "rn_case_a", NULL, NULL) == 1);
+		CHECK(seen_count(&listed, "rn_case_A", NULL, NULL) == 0);
+		CHECK(holds(lower, "a"));
+		printf("crfiles_test: a case-only rename, in %s: refused\n", dir);
+	} else {
+		printf("crfiles_test: %s doesn't fold case: a case-only rename not run\n", dir);
+	}
+	CHECK_RESULT(crfiles_path_remove(g_files, lower), CR_SUCCESS);
+}
+
+/* T6: trailing separators, and each kind of source. */
+static void rename_new_sources(
+    crfiles_instance files,
+    recorder *seen) {
+	char file[1100];
+	char dir[1100];
+	char link_path[1100];
+	char target[1100];
+	char aim_none[1100];
+	char slashed[1200];
+	path_in(file, sizeof(file), "rn_f");
+	path_in(dir, sizeof(dir), "rn_d");
+	path_in(link_path, sizeof(link_path), "rn_l");
+	path_in(target, sizeof(target), "rn_x");
+	path_in(aim_none, sizeof(aim_none), "rn_none");
+	write_whole(file, "f");
+	CHECK_RESULT(crfiles_directory_create(g_files, dir), CR_SUCCESS);
+
+	// A directory isn't this call's: refused by the check, no message.
+	seen->count = 0;
+	CHECK_RESULT(crfiles_path_rename_new(files, dir, target, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_NOT_A_FILE);
+	CHECK(seen->count == 0);
+	CHECK(present(dir) && !present(target));
+
+	// "f/" asks for a directory and a file is there; a target "x/" too.
+	snprintf(slashed, sizeof(slashed), "%s" SLASH, file);
+	CHECK_RESULT(crfiles_path_rename_new(files, slashed, target, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_NOT_FOUND);
+	CHECK(seen->count == 1);
+	CHECK(holds(file, "f") && !present(target));
+	snprintf(slashed, sizeof(slashed), "%s" SLASH, target);
+	for (int i = 0; i < 2; ++i) {
+		seen->count = 0;
+		CHECK_RESULT(crfiles_path_rename_new(files, file, slashed, i ? CRFILES_FLUSH_LEVEL_DEVICE : CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_NOT_FOUND);
+		CHECK(seen->count == 1);
+		CHECK(holds(file, "f") && !present(target));
+	}
+
+	if (make_directory_link(dir, link_path)) {
+		// "l/" is the directory the link leads to; "l" is the link.
+		snprintf(slashed, sizeof(slashed), "%s" SLASH, link_path);
+		seen->count = 0;
+		CHECK_RESULT(crfiles_path_rename_new(files, slashed, target, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_NOT_A_FILE);
+		CHECK(seen->count == 0);
+		CHECK(links_to(link_path, dir) && !present(target));
+		CHECK_RESULT(crfiles_path_rename_new(files, link_path, target, CRFILES_FLUSH_LEVEL_NONE), CR_SUCCESS);
+		CHECK(!present(link_path) && links_to(target, dir) && present(dir));
+		if (present(target))
+			remove_link(target, true);
+		else
+			remove_link(link_path, true);
+	} else {
+		printf("crfiles_test: no link to a directory made: its rename not run\n");
+	}
+
+	if (make_symbolic_link(file, link_path, false)) {
+		CHECK_RESULT(crfiles_path_rename_new(files, link_path, target, CRFILES_FLUSH_LEVEL_NONE), CR_SUCCESS);
+		CHECK(!present(link_path) && links_to(target, file) && holds(file, "f"));
+		remove_link(present(target) ? target : link_path, false);
+	} else {
+		printf("crfiles_test: no symbolic link made: its rename not run\n");
+	}
+
+	if (way_make(WAY_LINK_DANGLING, link_path, file, file, dir, aim_none)) {
+		CHECK_RESULT(crfiles_path_rename_new(files, link_path, target, CRFILES_FLUSH_LEVEL_NONE), CR_SUCCESS);
+		CHECK(!present(link_path) && links_to(target, aim_none));
+		remove_link(present(target) ? target : link_path, true);
+	}
+
+#if !CARROTTUS_PLATFORM_WIN32
+	CHECK(mkfifo(link_path, 0600) == 0);
+	CHECK_RESULT(crfiles_path_rename_new(files, link_path, target, CRFILES_FLUSH_LEVEL_NONE), CR_SUCCESS);
+	struct stat st;
+	CHECK(!present(link_path) && lstat(target, &st) == 0 && S_ISFIFO(st.st_mode));
+	CHECK(unlink(present(target) ? target : link_path) == 0);
+#endif
+	CHECK_RESULT(crfiles_path_remove(g_files, file), CR_SUCCESS);
+	CHECK_RESULT(crfiles_directory_remove(g_files, dir), CR_SUCCESS);
+}
+
+/* T7 and T8: no source, no parent, a file on the way, another volume. */
+static void rename_new_places(
+    crfiles_instance files,
+    recorder *seen) {
+	char source[1100];
+	char target[1100];
+	char orphan[1200];
+	char through[1200];
+	path_in(source, sizeof(source), "rn_source");
+	path_in(target, sizeof(target), "rn_target");
+	snprintf(orphan, sizeof(orphan), "%s" SLASH "missing" SLASH "x", g_dir);
+	snprintf(through, sizeof(through), "%s" SLASH "x", source);
+
+	seen->count = 0;
+	CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_NOT_FOUND);
+	check_rename_message(seen, files, CR_RESULT_FILES_NOT_FOUND, CODE_NOT_FOUND);
+	CHECK(!present(target));
+
+	write_whole(source, "mine");
+	for (int i = 0; i < 2; ++i) {
+		const CRFILES_FLUSH_LEVEL level = i ? CRFILES_FLUSH_LEVEL_DEVICE : CRFILES_FLUSH_LEVEL_NONE;
+		seen->count                      = 0;
+		CHECK_RESULT(crfiles_path_rename_new(files, source, orphan, level), CR_RESULT_FILES_NOT_FOUND);
+#if CARROTTUS_PLATFORM_APPLE
+		// At NONE the volume's capabilities can't be read there either: its
+		// own failure, then the rename's.
+		CHECK(seen->count == (i ? 1 : 2));
+#else
+		CHECK(seen->count == 1);
+#endif
+		CHECK(holds(source, "mine"));
+		seen->count = 0;
+		CHECK_RESULT(crfiles_path_rename_new(files, source, through, level), CR_RESULT_FILES_NOT_FOUND);
+		check_rename_message(seen, files, CR_RESULT_FILES_NOT_FOUND, CODE_THROUGH_FILE);
+		CHECK(holds(source, "mine"));
+	}
+
+	const char *other = getenv("CRFILES_TEST_OTHER_VOLUME_DIR");
+	if (other && other[0]) {
+		char away[1200];
+		snprintf(away, sizeof(away), "%s" SLASH "crfiles_test_renamed_new", other);
+		seen->count = 0;
+		CHECK_RESULT(crfiles_path_rename_new(files, source, away, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_DIFFERENT_VOLUME);
+		CHECK(seen->count == 1);
+		CHECK(holds(source, "mine") && !present(away));
+		printf("crfiles_test: a file renamed to a free name across volumes, to %s: refused\n", other);
+	} else {
+		printf("crfiles_test: no CRFILES_TEST_OTHER_VOLUME_DIR: a rename to a free name across volumes not run\n");
+	}
+	CHECK_RESULT(crfiles_path_remove(g_files, source), CR_SUCCESS);
+}
+
+#if CARROTTUS_PLATFORM_WIN32
+/* T9: a source held open without sharing delete; one mapped, its file
+ * closed. */
+static void rename_new_in_use(
+    crfiles_instance files,
+    recorder *seen) {
+	char source[1100];
+	char target[1100];
+	path_in(source, sizeof(source), "rn_source");
+	path_in(target, sizeof(target), "rn_target");
+	write_whole(source, "mine");
+	HANDLE held = hold_without_delete(source);
+	CHECK(held != INVALID_HANDLE_VALUE);
+	if (held != INVALID_HANDLE_VALUE) {
+		seen->count = 0;
+		CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_IN_USE);
+		CHECK(seen->count == 1);
+		CloseHandle(held);
+		CHECK(holds(source, "mine") && !present(target));
+	}
+	crfiles_file file       = open_file(source, CRFILES_ACCESS_READ, CRFILES_CREATE_OPEN_EXISTING);
+	crfiles_mapping mapping = NULL;
+	if (file) {
+		CHECK_RESULT(crfiles_file_map(file, 0, 4, &mapping), CR_SUCCESS);
+		crfiles_file_close(file);
+	}
+	CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_NONE), CR_SUCCESS);
+	crfiles_mapping_release(mapping);
+	CHECK(!present(source) && holds(target, "mine"));
+	CHECK_RESULT(crfiles_path_remove(g_files, present(target) ? target : source), CR_SUCCESS);
+}
+#endif
+
+/* T10's real refusal: CRFILES_TEST_NO_REPLACE_DIR, a directory on a volume
+ * that takes no no-replace rename (an sshfs mount). */
+static void rename_new_refusing_volume(
+    crfiles_instance files,
+    recorder *seen) {
+	const char *dir = getenv("CRFILES_TEST_NO_REPLACE_DIR");
+	if (!dir || !dir[0]) {
+		printf("crfiles_test: no CRFILES_TEST_NO_REPLACE_DIR: a volume's own refusal of the flag not run\n");
+		return;
+	}
+	char source[1200];
+	char target[1200];
+	snprintf(source, sizeof(source), "%s" SLASH "rn_source", dir);
+	snprintf(target, sizeof(target), "%s" SLASH "rn_target", dir);
+	write_whole(source, "mine");
+	seen->count = 0;
+	CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED);
+#if CARROTTUS_PLATFORM_APPLE
+	// None where the volume's capabilities say so first.
+	CHECK(seen->count <= 1);
+#elif !CARROTTUS_PLATFORM_WIN32
+	check_rename_message(seen, files, CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED, EINVAL);
+#endif
+	CHECK(holds(source, "mine") && !present(target));
+	write_whole(target, "theirs");
+	seen->count = 0;
+	CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_ALREADY_EXISTS);
+	CHECK(seen->count == 0);
+	CHECK(holds(source, "mine") && holds(target, "theirs"));
+	CHECK_RESULT(crfiles_path_remove(g_files, source), CR_SUCCESS);
+	CHECK_RESULT(crfiles_path_remove(g_files, target), CR_SUCCESS);
+	printf("crfiles_test: a volume that refuses the flag, in %s: refused\n", dir);
+}
+
+#if !CARROTTUS_PLATFORM_WIN32
+/* T11's real directories: what each level needs of them. */
+static void rename_new_permissions(
+    crfiles_instance files,
+    recorder *seen) {
+	if (geteuid() == 0) {
+		printf("crfiles_test: run as root: a rename's permissions not run\n");
+		return;
+	}
+	char source[1100];
+	char dir[1100];
+	char target[1200];
+	path_in(source, sizeof(source), "rn_source");
+	path_in(dir, sizeof(dir), "rn_closed");
+	snprintf(target, sizeof(target), "%s" SLASH "x", dir);
+	write_whole(source, "mine");
+	CHECK_RESULT(crfiles_directory_create(g_files, dir), CR_SUCCESS);
+
+	// Written and searched but not read: a rename needs no more, a sync does.
+	CHECK(chmod(dir, 0333) == 0);
+	seen->count = 0;
+	CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_DEVICE), CR_RESULT_FILES_ACCESS_DENIED);
+	check_rename_message(seen, files, CR_RESULT_FILES_ACCESS_DENIED, EACCES);
+	CHECK(holds(source, "mine") && !present(target));
+	seen->count = 0;
+	CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_NONE), CR_SUCCESS);
+	CHECK(seen->count == 0);
+	CHECK(!present(source) && holds(target, "mine"));
+	// The source's directory now, the second one opened.
+	CHECK_RESULT(crfiles_path_rename_new(files, target, source, CRFILES_FLUSH_LEVEL_DEVICE), CR_RESULT_FILES_ACCESS_DENIED);
+	check_rename_message(seen, files, CR_RESULT_FILES_ACCESS_DENIED, EACCES);
+	CHECK(!present(source) && holds(target, "mine"));
+
+	// A source below a directory that can't be searched.
+	CHECK(chmod(dir, 0000) == 0);
+	seen->count = 0;
+	CHECK_RESULT(crfiles_path_rename_new(files, target, source, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_ACCESS_DENIED);
+	check_rename_message(seen, files, CR_RESULT_FILES_ACCESS_DENIED, EACCES);
+	CHECK(!present(source));
+	CHECK(chmod(dir, 0755) == 0);
+	CHECK(holds(target, "mine"));
+	CHECK(rename(target, source) == 0);
+
+	// A target's directory that can't be written.
+	CHECK(chmod(dir, 0555) == 0);
+	seen->count = 0;
+	CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_ACCESS_DENIED);
+	check_rename_message(seen, files, CR_RESULT_FILES_ACCESS_DENIED, EACCES);
+	CHECK(holds(source, "mine") && !present(target));
+
+	CHECK(chmod(dir, 0755) == 0);
+	CHECK_RESULT(crfiles_path_remove(g_files, source), CR_SUCCESS);
+	CHECK_RESULT(crfiles_directory_remove(g_files, dir), CR_SUCCESS);
+}
+
+#if _DEBUG
+/* One seam case: the source in the directory [from], the target in g_dir, so
+ * that two directories are opened and synced. */
+static void rename_new_seam_case(
+    crfiles_instance files,
+    recorder *seen,
+    const char *from,
+    uint32_t bits,
+    CRFILES_FLUSH_LEVEL level,
+    CR_RESULT expected,
+    int messages,
+    int64_t code,
+    bool renamed) {
+	char source[1200];
+	char target[1100];
+	snprintf(source, sizeof(source), "%s" SLASH "s", from);
+	path_in(target, sizeof(target), "rn_target");
+	write_whole(source, "mine");
+	// A call the front end refuses leaves the seam for the next.
+	crfiles___testing_rename_new_next(files, bits);
+	CHECK_RESULT(crfiles_path_rename_new(files, source, "", level), CR_RESULT_FILES_NULL_PATH);
+	seen->count       = 0;
+	const CR_RESULT r = crfiles_path_rename_new(files, source, target, level);
+	if (r != expected) {
+		fprintf(stderr, "crfiles_test: seam %u returned %s, expected %s\n", (unsigned)bits, cr_result_str(r), cr_result_str(expected));
+		++failures;
+	}
+	if (messages == 0)
+		CHECK(seen->count == 0);
+	else
+		check_rename_message(seen, files, expected, code);
+	CHECK(present(source) == !renamed);
+	CHECK(present(target) == renamed);
+	const char *left = present(target) ? target : source;
+	CHECK(holds(left, "mine"));
+	// Taken by that call: the next one is an ordinary rename.
+	if (left == source) {
+		CHECK_RESULT(crfiles_path_rename_new(files, source, target, level), CR_SUCCESS);
+		CHECK(!present(source) && holds(target, "mine"));
+	}
+	CHECK_RESULT(crfiles_path_remove(g_files, present(target) ? target : source), CR_SUCCESS);
+}
+#endif
+
+/* T10, T11 and T12: what a volume, an open and a sync can answer. */
+static void rename_new_seams(
+    crfiles_instance files,
+    recorder *seen) {
+#if _DEBUG
+	char from[1100];
+	path_in(from, sizeof(from), "rn_from");
+	CHECK_RESULT(crfiles_directory_create(g_files, from), CR_SUCCESS);
+#if CARROTTUS_PLATFORM_APPLE
+	const int64_t flag_code = ENOTSUP;
+	rename_new_seam_case(files, seen, from, RN_CAP_CLEAR, CRFILES_FLUSH_LEVEL_NONE, CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED, 0, 0, false);
+#else
+	const int64_t flag_code = EINVAL;
+#endif
+	const CRFILES_FLUSH_LEVEL none   = CRFILES_FLUSH_LEVEL_NONE;
+	const CRFILES_FLUSH_LEVEL device = CRFILES_FLUSH_LEVEL_DEVICE;
+	rename_new_seam_case(files, seen, from, RN_FLAG_REFUSED, none, CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED, 1, flag_code, false);
+	rename_new_seam_case(files, seen, from, RN_FLAG_REFUSED, device, CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED, 1, flag_code, false);
+	rename_new_seam_case(files, seen, from, RN_OPEN_FAILS, device, CR_RESULT_FILES_ACCESS_DENIED, 1, EACCES, false);
+	rename_new_seam_case(files, seen, from, RN_OPEN2_FAILS, device, CR_RESULT_FILES_ACCESS_DENIED, 1, EACCES, false);
+	rename_new_seam_case(files, seen, from, RN_SYNC_FAILS, device, CR_RESULT_API_SPECIFIC_FAILURE, 1, EIO, true);
+	rename_new_seam_case(files, seen, from, RN_SYNC_NOTSUP, device, CR_RESULT_FILES_FLUSH_LEVEL_NOT_SUPPORTED, 1, ENOTSUP, true);
+	rename_new_seam_case(files, seen, from, RN_SYNC2_FAILS, device, CR_RESULT_API_SPECIFIC_FAILURE, 1, EIO, true);
+	// NONE opens and syncs nothing, so nothing there can fail.
+	rename_new_seam_case(files, seen, from, RN_OPEN_FAILS | RN_OPEN2_FAILS | RN_SYNC_FAILS | RN_SYNC2_FAILS, none, CR_SUCCESS, 0, 0, true);
+	CHECK_RESULT(crfiles_directory_remove(g_files, from), CR_SUCCESS);
+#else
+	(void)files;
+	(void)seen;
+	printf("crfiles_test: no seam in Release: a refused flag, open and sync not run\n");
+#endif
+}
+#endif
+
+/* T14: two threads, each with its own instance and its own file, one free
+ * target, the check before the rename skipped: the platform's own rename
+ * lets one through, whatever the timing. */
+#if _DEBUG
+enum { RACE_ROUNDS = 1000 };
+
+struct racer {
+	crfiles_instance files;
+	char source[1100];
+	const char *target;
+	atomic_int *round; // the round to run, set by the main thread
+	atomic_int done;   // the last round run
+	CR_RESULT result; // that round's, read once `done` says so
+	recorder seen;
+};
+
+#if CARROTTUS_PLATFORM_WIN32
+static unsigned __stdcall race(void *argument)
+#else
+static void *race(void *argument)
+#endif
+{
+	struct racer *r = (struct racer *)argument;
+	for (int i = 1; i <= RACE_ROUNDS; ++i) {
+		while (atomic_load(r->round) < i)
+			continue; // spinning, so that both leave at once
+		r->result = crfiles_path_rename_new(r->files, r->source, r->target, CRFILES_FLUSH_LEVEL_NONE);
+		atomic_store(&r->done, i);
+	}
+	return 0;
+}
+
+static void test_rename_new_race(void) {
+	static const char *const texts[2] = {"one", "two"};
+	CR_ALLOCATOR system               = cr_allocator_system();
+	char target[1100];
+	path_in(target, sizeof(target), "rn_race");
+	atomic_int round;
+	atomic_init(&round, 0);
+	struct racer racers[2];
+	memset(racers, 0, sizeof(racers));
+	for (int i = 0; i < 2; ++i) {
+		racers[i].files  = make_messaged_instance(&system, record_message, &racers[i].seen);
+		racers[i].target = target;
+		racers[i].round  = &round;
+		atomic_init(&racers[i].done, 0);
+		path_in(racers[i].source, sizeof(racers[i].source), i ? "rn_race_two" : "rn_race_one");
+	}
+	if (!racers[0].files || !racers[1].files) {
+		crfiles_instance_destroy(racers[0].files);
+		crfiles_instance_destroy(racers[1].files);
+		return;
+	}
+#if CARROTTUS_PLATFORM_WIN32
+	HANDLE threads[2];
+	for (int i = 0; i < 2; ++i)
+		threads[i] = (HANDLE)_beginthreadex(NULL, 0, race, &racers[i], 0, NULL);
+#else
+	pthread_t threads[2];
+	for (int i = 0; i < 2; ++i)
+		CHECK(pthread_create(&threads[i], NULL, race, &racers[i]) == 0);
+#endif
+	int wrong   = 0;
+	int wins[2] = {0, 0};
+	for (int n = 1; n <= RACE_ROUNDS; ++n) {
+		for (int i = 0; i < 2; ++i) {
+			write_whole(racers[i].source, texts[i]);
+			racers[i].seen.count = 0;
+			crfiles___testing_rename_new_next(racers[i].files, RN_SKIP_TARGET);
+		}
+		atomic_store(&round, n);
+		for (int i = 0; i < 2; ++i)
+			while (atomic_load(&racers[i].done) < n)
+				sleep_ms(0);
+		const int won  = racers[0].result == CR_SUCCESS ? 0 : 1;
+		const int lost = 1 - won;
+		if (racers[won].result != CR_SUCCESS || racers[lost].result != CR_RESULT_FILES_ALREADY_EXISTS || racers[won].seen.count != 0 ||
+		    racers[lost].seen.count != 1 || present(racers[won].source) || !present(racers[lost].source) || !present(target) ||
+		    !holds(target, texts[won]) || !holds(racers[lost].source, texts[lost]))
+			++wrong;
+		else
+			++wins[won];
+		if (present(racers[0].source))
+			CHECK_RESULT(crfiles_path_remove(g_files, racers[0].source), CR_SUCCESS);
+		if (present(racers[1].source))
+			CHECK_RESULT(crfiles_path_remove(g_files, racers[1].source), CR_SUCCESS);
+		if (present(target))
+			CHECK_RESULT(crfiles_path_remove(g_files, target), CR_SUCCESS);
+	}
+	for (int i = 0; i < 2; ++i) {
+#if CARROTTUS_PLATFORM_WIN32
+		WaitForSingleObject(threads[i], INFINITE);
+		CloseHandle(threads[i]);
+#else
+		pthread_join(threads[i], NULL);
+#endif
+		crfiles_instance_destroy(racers[i].files);
+	}
+	if (wrong) {
+		fprintf(stderr, "crfiles_test: %d of %d rounds of two renames to one name went wrong\n", wrong, RACE_ROUNDS);
+		++failures;
+	}
+	printf("crfiles_test: two renames to one name, %d rounds: %d and %d won\n", RACE_ROUNDS, wins[0], wins[1]);
+}
+#endif
+
+static void test_rename_new(void) {
+	crtest_allocator tracker;
+	CR_ALLOCATOR allocator = crtest_allocator_make(&tracker);
+	recorder seen;
+	memset(&seen, 0, sizeof(seen));
+	crfiles_instance files = make_messaged_instance(&allocator, record_message, &seen);
+	if (!files)
+		return;
+	char source[1100];
+	char target[1100];
+	char dir[1100];
+	char away[1200];
+	path_in(source, sizeof(source), "rn_source");
+	path_in(target, sizeof(target), "rn_target");
+	path_in(dir, sizeof(dir), "rn_dir");
+	snprintf(away, sizeof(away), "%s" SLASH "away", dir);
+
+	// T1: argument checks, in order, nothing renamed and nothing sent.
+	write_whole(source, "mine");
+	CHECK_RESULT(crfiles_path_rename_new(NULL, NULL, NULL, (CRFILES_FLUSH_LEVEL)3), CR_RESULT_FILES_INVALID_INSTANCE);
+	CHECK_RESULT(crfiles_path_rename_new(files, NULL, target, (CRFILES_FLUSH_LEVEL)3), CR_RESULT_FILES_NULL_PATH);
+	CHECK_RESULT(crfiles_path_rename_new(files, "", target, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_NULL_PATH);
+	CHECK_RESULT(crfiles_path_rename_new(files, source, NULL, (CRFILES_FLUSH_LEVEL)3), CR_RESULT_FILES_NULL_PATH);
+	CHECK_RESULT(crfiles_path_rename_new(files, source, "", CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_FILES_NULL_PATH);
+	CHECK_RESULT(crfiles_path_rename_new(files, source, target, (CRFILES_FLUSH_LEVEL)3), CR_RESULT_DESC_INVALID_PARAMETERS);
+	CHECK(seen.count == 0);
+	CHECK(holds(source, "mine") && !present(target));
+	CHECK_RESULT(crfiles_path_remove(g_files, source), CR_SUCCESS);
+
+	// T2: to a free name at each level, in its directory and into another.
+	const CRFILES_FLUSH_LEVEL levels[] = {CRFILES_FLUSH_LEVEL_NONE, CRFILES_FLUSH_LEVEL_DEVICE, CRFILES_FLUSH_LEVEL_MEDIA};
+	CHECK_RESULT(crfiles_directory_create(g_files, dir), CR_SUCCESS);
+	for (int i = 0; i < 6; ++i) {
+		const CRFILES_FLUSH_LEVEL level = levels[i % 3];
+		const char *to                   = i < 3 ? target : away;
+		write_whole(source, "mine");
+		const CR_RESULT r = crfiles_path_rename_new(files, source, to, level);
+		if (r != CR_SUCCESS && !(level == CRFILES_FLUSH_LEVEL_MEDIA && r == CR_RESULT_FILES_FLUSH_LEVEL_NOT_SUPPORTED)) {
+			fprintf(stderr, "crfiles_test: a rename to a free name at level %d returned %s\n", (int)level, cr_result_str(r));
+			++failures;
+		}
+		CHECK(!present(source) && present(to));
+		if (present(to)) {
+			CHECK(holds(to, "mine"));
+			CHECK_RESULT(crfiles_path_remove(g_files, to), CR_SUCCESS);
+		} else {
+			CHECK_RESULT(crfiles_path_remove(g_files, source), CR_SUCCESS);
+		}
+	}
+	CHECK_RESULT(crfiles_directory_remove(g_files, dir), CR_SUCCESS);
+#if !CARROTTUS_PLATFORM_WIN32
+	// Names with no directory in them: the one synced is the working one.
+	const int here = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (here >= 0 && chdir(g_dir) == 0) {
+		write_whole(source, "mine");
+		CHECK_RESULT(crfiles_path_rename_new(files, "rn_source", "rn_target", CRFILES_FLUSH_LEVEL_DEVICE), CR_SUCCESS);
+		CHECK_RESULT(crfiles_path_rename_new(files, "rn_target", "." SLASH "rn_source", CRFILES_FLUSH_LEVEL_DEVICE), CR_SUCCESS);
+		CHECK(fchdir(here) == 0);
+		CHECK(!present(target) && holds(source, "mine"));
+		CHECK_RESULT(crfiles_path_remove(g_files, present(source) ? source : target), CR_SUCCESS);
+	} else {
+		printf("crfiles_test: the working directory can't be changed: a rename of bare names not run\n");
+	}
+	if (here >= 0)
+		close(here);
+#endif
+
+	rename_new_onto(files, &seen, false);
+#if _DEBUG
+	rename_new_onto(files, &seen, true);
+#else
+	printf("crfiles_test: no seam in Release: the platform's own refusal, and two threads at one name, not run\n");
+#endif
+#if CARROTTUS_PLATFORM_WIN32 || CARROTTUS_PLATFORM_APPLE
+	rename_new_case_only(files, &seen, g_dir);
+#else
+	const char *folding = getenv("CRFILES_TEST_CASEFOLD_DIR");
+	if (folding && folding[0])
+		rename_new_case_only(files, &seen, folding);
+	else
+		printf("crfiles_test: no CRFILES_TEST_CASEFOLD_DIR: a case-only rename not run\n");
+#endif
+	rename_new_sources(files, &seen);
+	rename_new_places(files, &seen);
+	rename_new_refusing_volume(files, &seen);
+
+	// T13: what the call allocates, and each allocation refused.
+	write_whole(source, "mine");
+#if CARROTTUS_PLATFORM_WIN32
+	rename_new_in_use(files, &seen);
+	write_whole(source, "mine");
+	for (size_t i = 1; i <= 2; ++i) {
+		tracker.refuse_only = tracker.asked + i;
+		CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_NONE), CR_RESULT_OUT_OF_MEMORY);
+		CHECK(holds(source, "mine") && !present(target));
+	}
+	tracker.refuse_only = 0;
+#else
+	rename_new_permissions(files, &seen);
+	rename_new_seams(files, &seen);
+	write_whole(source, "mine");
+	const size_t asked = tracker.asked;
+	CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_DEVICE), CR_SUCCESS);
+	write_whole(source, "again");
+	CHECK_RESULT(crfiles_path_rename_new(files, source, target, CRFILES_FLUSH_LEVEL_DEVICE), CR_RESULT_FILES_ALREADY_EXISTS);
+	CHECK(tracker.asked == asked);
+	if (present(target))
+		CHECK_RESULT(crfiles_path_remove(g_files, target), CR_SUCCESS);
+#endif
+	if (present(source))
+		CHECK_RESULT(crfiles_path_remove(g_files, source), CR_SUCCESS);
+
+	crfiles_instance_destroy(files);
+	CHECK(crtest_allocator_clean(&tracker));
+}
+
 /* ---- Dynamic libraries (card S44) ---- */
 
 typedef int (*test_int_function)(void);
@@ -2501,6 +3379,10 @@ int main(void) {
 		test_locks();
 		test_messages();
 		test_messages_two_threads();
+		test_rename_new();
+#if _DEBUG
+		test_rename_new_race();
+#endif
 		test_libraries();
 		test_libraries_two_threads();
 		crfiles_instance_destroy(g_files);

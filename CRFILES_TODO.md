@@ -490,6 +490,36 @@ name, since the loader has no words naming the file; the caller, which
 knows the path it asked for, names it in its own message. Carrottus'
 messages keep only the platform's words.
 
+## A rename that refuses an existing target (card S130, decided 2026-12-22)
+
+Found 2026-12-22: a caller writing a file whole that must not replace anything at its name can
+only check, then `crfiles_path_replace()`, and a file made between the two is lost. Decided: one
+call, the platform's own no-replace rename on each backend, and where a volume refuses the flag
+a result code the caller branches on, never a link and an unlink (`../DECISIONS.md`, S130).
+
+**Approved by the user 2026-12-22** (card S131), as written, Q1 to Q5 as recommended:
+`drafts/built/crfiles_rename_new_draft.h`, version 5, SHA-256 with carriage returns removed (card X23)
+`ab677d0f4b96ed263c346583b70199c0d575607046ad5661ed8853b12b393c76`
+(`crfiles_path_rename_new()`, `CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED`; record
+`../prompts/owed_drafts_17_s130_record.md`). Cards from its questions: S132 (Q1,
+`crfiles_directory_rename()`'s check then rename), S133 (Q5, `crfiles_path_replace()` syncing
+the target's directory only). Q2 is checked at Windows' port pass.
+
+**Built on the Fedora desktop 2026-12-23** (`../prompts/owed_builds_26_s130_record.md`): the call,
+the code, both backends, the Debug seam and T1 to T14, run on btrfs, tmpfs, ext4, a case-folding
+tmpfs and sshfs (which refuses the flag). `crfiles_test` reads three variables, each case "not run"
+without its own: `CRFILES_TEST_OTHER_VOLUME_DIR`, `CRFILES_TEST_CASEFOLD_DIR` (Linux) and
+`CRFILES_TEST_NO_REPLACE_DIR` (a directory on a volume that refuses the flag).
+
+Not verified yet:
+- **Apple** (the Mac's pass): written, not compiled. renamex_np, the capability read before it (a
+  parent that isn't there sends two messages at NONE, the read's and the rename's: the test says so),
+  what a case or normalization alias gives on APFS, F_FULLFSYNC on a directory, trailing separators.
+- **Windows** (at the user's call): written, its types checked by clang over mingw-w64's headers,
+  never built or run. MoveFileExW's error for a target that is there; what MOVEFILE_WRITE_THROUGH
+  does for a rename on one volume (Q2); a case-only rename; a mapped source; trailing separators.
+- **Android** (its host's first run): renameat2 from bionic, the shared storage's refusal.
+
 ## Breaks
 
 Every caller of `crfiles_file_open` and `crfiles_file_exists` (the grep above finds

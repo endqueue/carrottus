@@ -208,7 +208,7 @@ CR_RESULT crgpu_buffer_create(
     crgpu_buffer_vulkan result = {0};
     result.head.allocator = device->head.allocator;
     CR_BIRTH_IN(&result, &device->_shared->quarantine);
-    result._device = *device;
+    crgpuvulkan___device_copy(&result._device, device);
     result._desc = *desc;
     // The caller's chain is read here only (card S94, Q4).
     result._desc.base = cr_struct_base(CR_STRUCT_TYPE_GPU_BUFFER_DESC);

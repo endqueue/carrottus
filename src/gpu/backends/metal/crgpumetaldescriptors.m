@@ -122,10 +122,15 @@ CR_RESULT crgpu_sampler_create(
 
 	crgpu_device_metal *device_metal = (crgpu_device_metal *)device;
 
-	MTLSamplerDescriptor *sampler_desc = crgpumetal___sampler_descriptor(desc);
+	// The state is the caller's to release (new); the pool is for whatever
+	// Metal autoreleases while making it.
+	id<MTLSamplerState> state = nil;
+	@autoreleasepool {
+		MTLSamplerDescriptor *sampler_desc = crgpumetal___sampler_descriptor(desc);
 
-	id<MTLSamplerState> state = [device_metal->_device_mtl newSamplerStateWithDescriptor:sampler_desc];
-	[sampler_desc release];
+		state = [device_metal->_device_mtl newSamplerStateWithDescriptor:sampler_desc];
+		[sampler_desc release];
+	}
 	if (!state)
 		return CR_RESULT_API_SPECIFIC_FAILURE;
 
@@ -206,6 +211,124 @@ static void crgpumetal___release_immutable_samplers(crgpu_descriptor_set_layout_
 	layout->_immutable_sampler_count = 0;
 }
 
+// The native half of crgpu_descriptor_set_layout_create, its desc checked:
+// [layout]'s immutable samplers' states, its id ranges and its argument
+// encoder. The caller holds an autorelease pool around the call, for the
+// argument descriptors and their array, and releases what [layout] holds on
+// a failure.
+static CR_RESULT crgpumetal___make_layout_encoder(
+    const crgpu_descriptor_set_layout_desc *desc,
+    const crgpu_descriptor_set_layout_immutable_samplers_desc *immutable,
+    crgpu_descriptor_set_layout_metal *layout_metal) {
+	// One sampler state per immutable sampler desc, each listed binding's
+	// in turn, kept by the layout and encoded into each set it makes.
+	if (immutable) {
+		for (uint32_t i = 0; i < immutable->entry_count; ++i) {
+			const int32_t at                  = crgpu___internal_layout_binding_index(desc, immutable->entries[i].binding);
+			layout_metal->_immutable_first[at] = layout_metal->_immutable_sampler_count;
+			layout_metal->_immutable_sampler_count += desc->bindings[at].count;
+		}
+		layout_metal->_immutable_samplers_mtl =
+		    CR_NEW_ARRAY_ZEROED(&layout_metal->head.allocator, id<MTLSamplerState>, layout_metal->_immutable_sampler_count);
+		if (!layout_metal->_immutable_samplers_mtl) {
+			return CR_RESULT_OUT_OF_MEMORY;
+		}
+		for (uint32_t i = 0; i < immutable->entry_count; ++i) {
+			const crgpu_immutable_sampler_binding *entry = &immutable->entries[i];
+			const int32_t at                             = crgpu___internal_layout_binding_index(desc, entry->binding);
+			for (uint32_t k = 0; k < desc->bindings[at].count; ++k) {
+				MTLSamplerDescriptor *sampler_desc = crgpumetal___sampler_descriptor(&entry->samplers[k]);
+				id<MTLSamplerState> state = [layout_metal->_parent_device->_device_mtl newSamplerStateWithDescriptor:sampler_desc];
+				[sampler_desc release];
+				if (!state) {
+					return CR_RESULT_API_SPECIFIC_FAILURE;
+				}
+				layout_metal->_immutable_samplers_mtl[layout_metal->_immutable_first[at] + k] = state;
+			}
+		}
+	}
+
+	NSMutableArray<MTLArgumentDescriptor *> *argument_descs =
+	    [NSMutableArray arrayWithCapacity:desc->binding_count];
+	// A combined binding's samplers go past every binding's elements.
+	bool has_combined = false;
+	for (uint32_t i = 0; i < desc->binding_count; i++)
+		if (desc->bindings[i].descriptor_type == CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+			has_combined = true;
+	for (uint32_t i = 0; i < desc->binding_count && has_combined; i++) {
+		const crgpu_descriptor_binding_desc *b = &desc->bindings[i];
+		const uint32_t count                     = b->count > 1 ? b->count : 1;
+		if (b->binding >= CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE || count > CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE - b->binding) {
+			return CR_RESULT_GPU_CANNOT_RESOLVE_API_SPECIFIC_DESCRIPTOR_TYPE;
+		}
+	}
+	for (uint32_t i = 0; i < desc->binding_count; i++) {
+		const crgpu_descriptor_binding_desc *b = &desc->bindings[i];
+
+		MTLDataType data_type = crgpumetal___internal_descriptor_argument_data_type(b->descriptor_type);
+		if (data_type == MTLDataTypeNone) {
+			return CR_RESULT_GPU_CANNOT_RESOLVE_API_SPECIFIC_DESCRIPTOR_TYPE;
+		}
+
+		crgpumetal_set_range *range = &layout_metal->_ranges[layout_metal->_range_count++];
+		range->first_id               = b->binding;
+		range->count                  = b->count > 1 ? b->count : 1;
+		range->data_type              = (uint32_t)data_type;
+
+		MTLArgumentDescriptor *argument_desc = [MTLArgumentDescriptor argumentDescriptor];
+		argument_desc.index                  = b->binding;
+		// 0 means "not an array" to MTLArgumentDescriptor; b->count == 1
+		// is the ordinary single-resource case.
+		argument_desc.arrayLength = (b->count > 1) ? b->count : 0;
+		argument_desc.dataType    = data_type;
+		argument_desc.access      = crgpumetal___internal_descriptor_argument_access(b->descriptor_type);
+		if (data_type == MTLDataTypeTexture) {
+			// Matches the overwhelmingly common case (2D sampled/storage
+			// images) - see crgpumetalimage.m's own texture-type
+			// inference for the same assumption elsewhere in this
+			// backend. A caller needing a different texture type here
+			// (cube/array/3D) isn't supported yet.
+			argument_desc.textureType = MTLTextureType2D;
+		}
+		[argument_descs addObject:argument_desc];
+	}
+	// The combined bindings' samplers, after every other argument: their
+	// ids are past every binding's, and the arguments go in id order.
+	for (uint32_t i = 0; i < desc->binding_count; i++) {
+		const crgpu_descriptor_binding_desc *b = &desc->bindings[i];
+		if (b->descriptor_type != CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+			continue;
+		crgpumetal_set_range *range = &layout_metal->_ranges[layout_metal->_range_count++];
+		range->first_id               = CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE + b->binding;
+		range->count                  = b->count > 1 ? b->count : 1;
+		range->data_type              = (uint32_t)MTLDataTypeSampler;
+
+		MTLArgumentDescriptor *sampler_desc = [MTLArgumentDescriptor argumentDescriptor];
+		sampler_desc.index                  = CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE + b->binding;
+		sampler_desc.arrayLength            = (b->count > 1) ? b->count : 0;
+		sampler_desc.dataType               = MTLDataTypeSampler;
+		sampler_desc.access                 = MTLBindingAccessReadOnly;
+		[argument_descs addObject:sampler_desc];
+	}
+
+	layout_metal->_range_count = crgpumetal___set_ranges_normalize(layout_metal->_ranges, layout_metal->_range_count);
+
+	// Metal lays an encoder's arguments out in the array's order and
+	// expects their indices ascending; a layout may list its bindings
+	// in any order (crgpu.h), so they are sorted by index first.
+	[argument_descs sortUsingComparator:^NSComparisonResult(MTLArgumentDescriptor *a, MTLArgumentDescriptor *b) {
+		return a.index < b.index ? NSOrderedAscending : (a.index > b.index ? NSOrderedDescending : NSOrderedSame);
+	}];
+
+	layout_metal->_argument_encoder_mtl =
+	    [layout_metal->_parent_device->_device_mtl newArgumentEncoderWithArguments:argument_descs];
+	if (!layout_metal->_argument_encoder_mtl) {
+		return CR_RESULT_API_SPECIFIC_FAILURE;
+	}
+
+	return CR_SUCCESS;
+}
+
 CR_RESULT crgpu_descriptor_set_layout_create(
     crgpu_device device,
     const crgpu_descriptor_set_layout_desc *desc,
@@ -250,7 +373,7 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 	crgpu_descriptor_set_layout_metal *layout_metal =
 	    CR_NEW_ZEROED(&device->head.allocator, crgpu_descriptor_set_layout_metal);
 	if (!layout_metal) {
-		sr = CR_RESULT_GENERAL_FAILURE;
+		sr = CR_RESULT_OUT_OF_MEMORY;
 		goto failedattempt;
 	}
 	layout_metal->head.allocator = device->head.allocator;
@@ -262,118 +385,13 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 	layout_metal->_dynamic        = dynamic;
 	layout_metal->_immutable      = immutable_bindings;
 
-	// One sampler state per immutable sampler desc, each listed binding's
-	// in turn, kept by the layout and encoded into each set it makes.
-	if (immutable) {
-		for (uint32_t i = 0; i < immutable->entry_count; ++i) {
-			const int32_t at                  = crgpu___internal_layout_binding_index(desc, immutable->entries[i].binding);
-			layout_metal->_immutable_first[at] = layout_metal->_immutable_sampler_count;
-			layout_metal->_immutable_sampler_count += desc->bindings[at].count;
-		}
-		layout_metal->_immutable_samplers_mtl =
-		    CR_NEW_ARRAY_ZEROED(&layout_metal->head.allocator, id<MTLSamplerState>, layout_metal->_immutable_sampler_count);
-		if (!layout_metal->_immutable_samplers_mtl) {
-			sr = CR_RESULT_OUT_OF_MEMORY;
-			goto failedattempt;
-		}
-		for (uint32_t i = 0; i < immutable->entry_count; ++i) {
-			const crgpu_immutable_sampler_binding *entry = &immutable->entries[i];
-			const int32_t at                             = crgpu___internal_layout_binding_index(desc, entry->binding);
-			for (uint32_t k = 0; k < desc->bindings[at].count; ++k) {
-				MTLSamplerDescriptor *sampler_desc = crgpumetal___sampler_descriptor(&entry->samplers[k]);
-				id<MTLSamplerState> state = [layout_metal->_parent_device->_device_mtl newSamplerStateWithDescriptor:sampler_desc];
-				[sampler_desc release];
-				if (!state) {
-					sr = CR_RESULT_API_SPECIFIC_FAILURE;
-					goto failedattempt;
-				}
-				layout_metal->_immutable_samplers_mtl[layout_metal->_immutable_first[at] + k] = state;
-			}
-		}
+	// The pool's block ends before any jump to the cleanup: leaving it by a
+	// goto would leave the pool unbalanced.
+	@autoreleasepool {
+		sr = crgpumetal___make_layout_encoder(desc, immutable, layout_metal);
 	}
-
-	{
-		NSMutableArray<MTLArgumentDescriptor *> *argument_descs =
-		    [NSMutableArray arrayWithCapacity:desc->binding_count];
-		// A combined binding's samplers go past every binding's elements.
-		bool has_combined = false;
-		for (uint32_t i = 0; i < desc->binding_count; i++)
-			if (desc->bindings[i].descriptor_type == CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-				has_combined = true;
-		for (uint32_t i = 0; i < desc->binding_count && has_combined; i++) {
-			const crgpu_descriptor_binding_desc *b = &desc->bindings[i];
-			const uint32_t count                     = b->count > 1 ? b->count : 1;
-			if (b->binding >= CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE || count > CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE - b->binding) {
-				sr = CR_RESULT_GPU_CANNOT_RESOLVE_API_SPECIFIC_DESCRIPTOR_TYPE;
-				goto failedattempt;
-			}
-		}
-		for (uint32_t i = 0; i < desc->binding_count; i++) {
-			const crgpu_descriptor_binding_desc *b = &desc->bindings[i];
-
-			MTLDataType data_type = crgpumetal___internal_descriptor_argument_data_type(b->descriptor_type);
-			if (data_type == MTLDataTypeNone) {
-				sr = CR_RESULT_GPU_CANNOT_RESOLVE_API_SPECIFIC_DESCRIPTOR_TYPE;
-				goto failedattempt;
-			}
-
-			crgpumetal_set_range *range = &layout_metal->_ranges[layout_metal->_range_count++];
-			range->first_id               = b->binding;
-			range->count                  = b->count > 1 ? b->count : 1;
-			range->data_type              = (uint32_t)data_type;
-
-			MTLArgumentDescriptor *argument_desc = [MTLArgumentDescriptor argumentDescriptor];
-			argument_desc.index                  = b->binding;
-			// 0 means "not an array" to MTLArgumentDescriptor; b->count == 1
-			// is the ordinary single-resource case.
-			argument_desc.arrayLength = (b->count > 1) ? b->count : 0;
-			argument_desc.dataType    = data_type;
-			argument_desc.access      = crgpumetal___internal_descriptor_argument_access(b->descriptor_type);
-			if (data_type == MTLDataTypeTexture) {
-				// Matches the overwhelmingly common case (2D sampled/storage
-				// images) - see crgpumetalimage.m's own texture-type
-				// inference for the same assumption elsewhere in this
-				// backend. A caller needing a different texture type here
-				// (cube/array/3D) isn't supported yet.
-				argument_desc.textureType = MTLTextureType2D;
-			}
-			[argument_descs addObject:argument_desc];
-		}
-		// The combined bindings' samplers, after every other argument: their
-		// ids are past every binding's, and the arguments go in id order.
-		for (uint32_t i = 0; i < desc->binding_count; i++) {
-			const crgpu_descriptor_binding_desc *b = &desc->bindings[i];
-			if (b->descriptor_type != CRGPU_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-				continue;
-			crgpumetal_set_range *range = &layout_metal->_ranges[layout_metal->_range_count++];
-			range->first_id               = CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE + b->binding;
-			range->count                  = b->count > 1 ? b->count : 1;
-			range->data_type              = (uint32_t)MTLDataTypeSampler;
-
-			MTLArgumentDescriptor *sampler_desc = [MTLArgumentDescriptor argumentDescriptor];
-			sampler_desc.index                  = CRGPU_METAL_COMBINED_SAMPLER_INDEX_BASE + b->binding;
-			sampler_desc.arrayLength            = (b->count > 1) ? b->count : 0;
-			sampler_desc.dataType               = MTLDataTypeSampler;
-			sampler_desc.access                 = MTLBindingAccessReadOnly;
-			[argument_descs addObject:sampler_desc];
-		}
-
-		layout_metal->_range_count = crgpumetal___set_ranges_normalize(layout_metal->_ranges, layout_metal->_range_count);
-
-		// Metal lays an encoder's arguments out in the array's order and
-		// expects their indices ascending; a layout may list its bindings
-		// in any order (crgpu.h), so they are sorted by index first.
-		[argument_descs sortUsingComparator:^NSComparisonResult(MTLArgumentDescriptor *a, MTLArgumentDescriptor *b) {
-			return a.index < b.index ? NSOrderedAscending : (a.index > b.index ? NSOrderedDescending : NSOrderedSame);
-		}];
-
-		layout_metal->_argument_encoder_mtl =
-		    [layout_metal->_parent_device->_device_mtl newArgumentEncoderWithArguments:argument_descs];
-		if (!layout_metal->_argument_encoder_mtl) {
-			sr = CR_RESULT_API_SPECIFIC_FAILURE;
-			goto failedattempt;
-		}
-	}
+	if (sr != CR_SUCCESS)
+		goto failedattempt;
 
 	CRGPU___LIVE_ADD(&layout_metal->_parent_device->_live, CRGPU___OBJECT_DESCRIPTOR_SET_LAYOUT);
 	if (cr_debug_name_set(layout_metal, desc->debug_name) != CR_SUCCESS) {

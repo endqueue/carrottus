@@ -39,3 +39,8 @@ crgpu_unordered_copies_misuse SYNC-HAZARD-WRITE-AFTER-WRITE sync
 # Windows pass, X65). Vulkan and Metal don't read the value: silent there.
 crgpu_clear_without_value D3D12-820 d3d12
 crgpu_clear_without_value D3D12-821 d3d12
+#
+# A device renamed, then the same clear with no clear value named (card
+# S100): the ctest, D3D12's own, checks that the layer's line names the
+# device as it was made. Not verified yet, as the two above.
+crgpu_device_rename_message D3D12-820 d3d12

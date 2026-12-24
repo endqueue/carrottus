@@ -3231,6 +3231,27 @@ Metal's seam. Approved as a draft before it is built.
 The device's shader-module and pipeline creation callable from more than
 one thread at once: words in the header's threading notes and the locks
 behind them, no ABI break, tested under TSan.
+Widened 2026-12-22 with the user: descriptor set layouts and samplers too.
+Draft: `crgpu_concurrent_pipelines_draft.h`, version 5, **approved by the user
+2026-12-22** as written, Q1 to Q6 as recommended, SHA-256 with carriage returns
+removed (card X23)
+`064066b93593f2abd24cc7ee526efcfb75e3b51f1158ab16eed10109bbaa9c3e`
+(the meta repo's `DECISIONS.md`, S134; record
+`prompts/owed_drafts_18_s100_record.md`). Q3 is b: a D3D12 lock
+around `D3D12SerializeRootSignature` only. Q1: card S78's render-pass layout
+joins these calls, written by whichever of the two is built second. Q4 is
+card S135; Q5 is for card S10's D3D12 half.
+**Built on the Fedora desktop 2026-12-24** (the workspace's
+`prompts/owed_builds_27_s100_record.md`): the `Thread:` lines and rules in
+`crgpu.h` and `crcore.h`; Vulkan's device copies through one helper that
+never reads the name; D3D12's copy of the name for its message callback and
+its lock around the serializer; Metal's autorelease pools in the four creates
+without one. No ABI change. `crgpu_concurrent_pipelines_test` run on RADV and
+llvmpipe, under TSan (Debug and Release), ASan and
+`tests/run_validated.sh`. **Not verified yet:** D3D12 (a Windows run at the
+user's call), its `crgpu_device_rename_message` included, and Metal (the
+Mac's port pass), its missing-pools check included: written, not compiled.
+Draft: `drafts/built/crgpu_concurrent_pipelines_draft.h`.
 
 ## A pass's viewport and scissor (card S110, decided 2026-12-16 with the user: a)
 
@@ -3432,7 +3453,10 @@ Owed:
   backend's second path and its down-translations, then the caller's GPU
   tests with the feature off on a desktop GPU, then on the Galaxy A53
   (Vulkan 1.1.177). `crgpu.h`'s `@todo` on `crgpu_rendering_begin_desc`
-  points at the card until then.
+  points at the card until then;
+- with its build, the render-pass layout's create and destroy added to the
+  device's pipeline-making calls (card S100's Q1: `crgpu.h`, "Threads"; each
+  call's `Thread:` line; `crgpu_concurrent_pipelines_test`).
 Draft: `crgpu_render_pass_layout_draft.h`, version 5, drafted 2026-12-17, for approval (card S121; record `prompts/owed_drafts_12_s78_record.md`).
 **Approved by you 2026-12-17**, version 5 as written (card S121), its
 questions answered as recommended (the record's "For the user"). SHA-256

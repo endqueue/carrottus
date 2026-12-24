@@ -38,8 +38,40 @@ struct crfiles_instance_t {
 	/* Its closed files, listings and libraries and released mappings,
 	 * freed with it (crstale.h, card X27). */
 	cr_quarantine quarantine;
+	/* The rename to a free name's Debug seam (card S130): what the next
+	 * crfiles_path_rename_new() past the front end's checks is made to find,
+	 * CRFILES_RENAME_NEW_TESTING_* bits, cleared by that call. Set by
+	 * crfiles___testing_rename_new_next(), on one thread, before the call. */
+	uint32_t testing_rename_new_next;
 #endif
 };
+
+/* The rename to a free name's Debug seam's bits (card S130), each making one
+ * step behave as the platform could; only a Debug build can set them, so in
+ * Release every test of them is of 0. */
+#define CRFILES_RENAME_NEW_TESTING_FLAG_REFUSED 1u   /* the native rename refuses its flag, uncalled; POSIX */
+#define CRFILES_RENAME_NEW_TESTING_SKIP_TARGET  2u   /* no check of the target before the native rename */
+#define CRFILES_RENAME_NEW_TESTING_OPEN_FAILS   4u   /* the first directory's open: EACCES; POSIX */
+#define CRFILES_RENAME_NEW_TESTING_OPEN2_FAILS  8u   /* the second's; POSIX */
+#define CRFILES_RENAME_NEW_TESTING_SYNC_FAILS   16u  /* the first directory's sync: EIO; POSIX */
+#define CRFILES_RENAME_NEW_TESTING_SYNC_NOTSUP  32u  /* the first's, as F_FULLFSYNC's ENOTSUP; POSIX */
+#define CRFILES_RENAME_NEW_TESTING_SYNC2_FAILS  64u  /* the second's sync: EIO; POSIX */
+#define CRFILES_RENAME_NEW_TESTING_CAP_CLEAR    128u /* the volume's capability valid and clear; Apple */
+
+/* The seam's bits for this call, taken from [instance]: read at the
+ * backend's entry, and written only when a test had set some, so that calls
+ * overlapping on one instance never write it. 0 in Release. */
+static inline uint32_t crfiles_rename_new_take_testing(crfiles_instance instance) {
+#if _DEBUG
+	const uint32_t testing = instance->testing_rename_new_next;
+	if (testing != 0)
+		instance->testing_rename_new_next = 0;
+	return testing;
+#else
+	(void)instance;
+	return 0;
+#endif
+}
 
 struct crfiles_file_t {
 	cr_object_head head;
@@ -106,6 +138,11 @@ CR_RESULT crfiles_backend_map(const crfiles_report *report, intptr_t native, uin
 void crfiles_backend_unmap(const crfiles_report *report, void *base, uint64_t base_size);
 CR_RESULT crfiles_backend_path_get_info(const crfiles_report *report, const char *path, CRFILES_PATH_INFO *out_info);
 CR_RESULT crfiles_backend_path_replace(const crfiles_report *report, const char *source, const char *target, CRFILES_FLUSH_LEVEL level);
+/* Gives [source], anything but a directory, the name [target], where
+ * nothing is; the platform's own rename refuses a target, or the volume's
+ * lack of one is CR_RESULT_FILES_NO_REPLACE_NOT_SUPPORTED. [level] is
+ * checked. */
+CR_RESULT crfiles_backend_path_rename_new(const crfiles_report *report, const char *source, const char *target, CRFILES_FLUSH_LEVEL level);
 CR_RESULT crfiles_backend_path_remove(const crfiles_report *report, const char *path);
 /* Gives [target] [source]'s permissions: POSIX's nine bits, Windows'
  * read-only attribute; links followed. */

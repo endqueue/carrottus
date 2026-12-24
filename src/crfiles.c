@@ -347,6 +347,34 @@ CR_RESULT crfiles_path_replace(
 	return crfiles_backend_path_replace(&report, source, target, level);
 }
 
+#if _DEBUG
+/* The seam's setter (crfilesshared.h), declared by the test itself. */
+void crfiles___testing_rename_new_next(crfiles_instance instance, uint32_t bits);
+void crfiles___testing_rename_new_next(crfiles_instance instance, uint32_t bits) {
+	if (instance)
+		instance->testing_rename_new_next = bits;
+}
+#endif
+
+CR_RESULT crfiles_path_rename_new(
+    crfiles_instance instance,
+    const char *source,
+    const char *target,
+    CRFILES_FLUSH_LEVEL level) {
+	if (!instance)
+		return CR_RESULT_FILES_INVALID_INSTANCE;
+	if (CR_STALE(instance, "crfiles_path_rename_new", "instance"))
+		return CR_RESULT_FILES_INVALID_INSTANCE;
+	if (!crfiles_path_given(source))
+		return CR_RESULT_FILES_NULL_PATH;
+	if (!crfiles_path_given(target))
+		return CR_RESULT_FILES_NULL_PATH;
+	if (level != CRFILES_FLUSH_LEVEL_NONE && level != CRFILES_FLUSH_LEVEL_DEVICE && level != CRFILES_FLUSH_LEVEL_MEDIA)
+		return CR_RESULT_DESC_INVALID_PARAMETERS;
+	const crfiles_report report = crfiles_instance_report(instance, "crfiles_path_rename_new", NULL);
+	return crfiles_backend_path_rename_new(&report, source, target, level);
+}
+
 CR_RESULT crfiles_path_remove(
     crfiles_instance instance,
     const char *path) {

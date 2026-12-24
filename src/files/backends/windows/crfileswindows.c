@@ -380,6 +380,81 @@ CR_RESULT crfiles_backend_path_replace(const crfiles_report *report, const char 
 	return result;
 }
 
+/* Whether [path] itself is a directory, a link to one being none: with
+ * both bits set the reparse tag says which, since a placeholder's stands for
+ * the directory it is (crfiles_windows_kind). */
+static CR_RESULT crfiles_windows_not_a_directory(const crfiles_report *report, const wchar_t *path) {
+	const DWORD attributes = GetFileAttributesW(path);
+	if (attributes == INVALID_FILE_ATTRIBUTES)
+		return crfiles_windows_failed(report, GetLastError());
+	if (!(attributes & FILE_ATTRIBUTE_DIRECTORY))
+		return CR_SUCCESS;
+	if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+		return CR_RESULT_FILES_NOT_A_FILE;
+	const HANDLE handle = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+	                                  FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	if (handle == INVALID_HANDLE_VALUE)
+		return crfiles_windows_failed(report, GetLastError());
+	FILE_ATTRIBUTE_TAG_INFO information;
+	const BOOL read   = GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &information, sizeof(information));
+	const DWORD error = read ? ERROR_SUCCESS : GetLastError();
+	CloseHandle(handle);
+	if (!read)
+		return crfiles_windows_failed(report, error);
+	const bool link = information.ReparseTag == IO_REPARSE_TAG_SYMLINK || information.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT;
+	return link ? CR_SUCCESS : CR_RESULT_FILES_NOT_A_FILE;
+}
+
+/* The move that refuses a target: no MOVEFILE_REPLACE_EXISTING, and no
+ * MOVEFILE_COPY_ALLOWED, which would copy across volumes. */
+static CR_RESULT crfiles_windows_move_new(const crfiles_report *report, const wchar_t *source, const wchar_t *target, CRFILES_FLUSH_LEVEL level) {
+	if (MoveFileExW(source, target, level != CRFILES_FLUSH_LEVEL_NONE ? MOVEFILE_WRITE_THROUGH : 0))
+		return CR_SUCCESS;
+	const DWORD error = GetLastError();
+	if (error != ERROR_ACCESS_DENIED)
+		return crfiles_windows_failed(report, error);
+	// Access denied is also what something at the target can give: told apart
+	// by what is there. The source is no directory, so no handle inside it.
+	if (GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES)
+		return crfiles_windows_fail(report, error, CR_RESULT_FILES_ALREADY_EXISTS);
+	const DWORD unread = GetLastError();
+	crfiles_windows_fail(report, error, CR_RESULT_FILES_ACCESS_DENIED);
+	if (unread != ERROR_FILE_NOT_FOUND && unread != ERROR_PATH_NOT_FOUND)
+		crfiles_windows_fail(report, unread, CR_RESULT_FILES_ACCESS_DENIED);
+	return CR_RESULT_FILES_ACCESS_DENIED;
+}
+
+CR_RESULT crfiles_backend_path_rename_new(const crfiles_report *report, const char *source, const char *target, CRFILES_FLUSH_LEVEL level) {
+	crfiles_instance instance = report->instance;
+	const uint32_t testing     = crfiles_rename_new_take_testing(instance);
+	wchar_t *wide_source       = NULL;
+	wchar_t *wide_target       = NULL;
+	int source_count           = 0;
+	int target_count           = 0;
+	CR_RESULT result          = crfiles_windows_wide(instance, source, &wide_source, &source_count);
+	if (result == CR_SUCCESS)
+		result = crfiles_windows_wide(instance, target, &wide_target, &target_count);
+	if (result == CR_SUCCESS)
+		result = crfiles_windows_not_a_directory(report, wide_source);
+	// This check only refuses: what comes to be at the target after it is the
+	// move's to refuse. Without it the source's own name, or another case of
+	// it, would be a move Windows makes.
+	if (result == CR_SUCCESS && !(testing & CRFILES_RENAME_NEW_TESTING_SKIP_TARGET)) {
+		if (GetFileAttributesW(wide_target) != INVALID_FILE_ATTRIBUTES) {
+			result = CR_RESULT_FILES_ALREADY_EXISTS;
+		} else {
+			const DWORD error = GetLastError();
+			if (error != ERROR_FILE_NOT_FOUND)
+				result = crfiles_windows_failed(report, error);
+		}
+	}
+	if (result == CR_SUCCESS)
+		result = crfiles_windows_move_new(report, wide_source, wide_target, level);
+	crfiles_windows_free_wide(instance, wide_source, source_count);
+	crfiles_windows_free_wide(instance, wide_target, target_count);
+	return result;
+}
+
 CR_RESULT crfiles_backend_path_remove(const crfiles_report *report, const char *path) {
 	crfiles_instance instance = report->instance;
 	wchar_t *wide              = NULL;
