@@ -1104,8 +1104,14 @@ static void test_pipeline_barrier_out_of_memory(crgpu_adapter adapter, crtest_al
 		tracker->refuse_after     = tracker->given;
 		crgpu_command_list_pipeline_barrier(cmd, NULL, 0, &entry, 1);
 		tracker->refuse_after = SIZE_MAX;
+#if CRGPU_COMPILE_METAL_API
+		// Metal's barrier keeps no scratch (crgpumetalrenderpass.m): it asks
+		// for nothing, so there is nothing to refuse.
+		CHECK(tracker->asked == asked_before);
+#else
 		// The barrier asked for its scratch and was refused.
 		CHECK(tracker->asked > asked_before);
+#endif
 		crgpu_command_list_end(cmd);
 		printf("crgpu_objects_test: a pipeline barrier's image entry refused its memory, nothing recorded (card S108)\n");
 	}
@@ -1128,7 +1134,12 @@ static void test_pipeline_barrier_out_of_memory(crgpu_adapter adapter, crtest_al
 		tracker->refuse_after     = tracker->given;
 		crgpu_command_list_pipeline_barrier(second, &entry, 1, NULL, 0);
 		tracker->refuse_after = SIZE_MAX;
+#if CRGPU_COMPILE_METAL_API
+		// Metal only ends the open blit encoder, asking for nothing.
+		CHECK(tracker->asked == asked_before);
+#else
 		CHECK(tracker->asked > asked_before);
+#endif
 		crgpu_command_list_end(second);
 		printf("crgpu_objects_test: a pipeline barrier's buffer entry, COPY_DEST to COPY_DEST, refused its memory, nothing recorded (card S109)\n");
 	}
@@ -9505,6 +9516,9 @@ static void bind_slots(crgpu_command_list cmd, const bind_run *r, bool four, uin
 static void record_bind_ranges(crgpu_command_list cmd, void *context) {
 	bind_run *r = (bind_run *)context;
 	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_UNDEFINED, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	// Bound before the pass and any pipeline (the bindings stay bound for
+	// later draws in the list): (0, 0) and (1, 0) red.
+	bind_slots(cmd, r, false, 0);
 	crgpu_rendering_begin_desc pass;
 	memset(&pass, 0, sizeof(pass));
 	pass.base.type                       = CR_STRUCT_TYPE_GPU_RENDERING_BEGIN_DESC;
@@ -9521,8 +9535,6 @@ static void record_bind_ranges(crgpu_command_list cmd, void *context) {
 	CRGPU_SCISSOR_RECT scissor = {0.0f, 0.0f, (float)BIND_SIZE, (float)BIND_SIZE};
 	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
 
-	// Bound before any pipeline: (0, 0) and (1, 0) red.
-	bind_slots(cmd, r, false, 0);
 	crgpu_command_list_bind_graphics_pipeline(cmd, r->narrow);
 	push_draw(cmd, r->narrow, 1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.0f);
 	crgpu_command_list_draw_instanced(cmd, 6, 2, 0, 0);
@@ -9588,7 +9600,18 @@ static void record_bind_ranges(crgpu_command_list cmd, void *context) {
 	bind_slots(cmd, r, true, 11);
 	push_draw(cmd, r->narrow, 0.5f, 0.5f, 0.5f, 1.0f, 0.5f, 0.0f);
 	crgpu_command_list_draw_indexed_instanced(cmd, 6, 1, 0, 0, 0);
+	crgpu_command_list_end_rendering(cmd);
 
+	// A second pass, loading the first's pixels, draws with the vertex and
+	// index buffers the first bound, bound again by neither: (5, 4)
+	// azure over the grey. The pipeline ends with the pass.
+	pass.color_attachments[0].load_op = CRGPU_LOAD_OP_LOAD;
+	crgpu_command_list_begin_rendering(cmd, &pass);
+	crgpu_command_list_set_viewports(cmd, 0, 1, &viewport);
+	crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
+	crgpu_command_list_bind_graphics_pipeline(cmd, r->narrow);
+	push_draw(cmd, r->narrow, 0.0f, 0.5f, 1.0f, 1.0f, 0.5f, 0.0f);
+	crgpu_command_list_draw_indexed_instanced(cmd, 6, 1, 0, 0, 0);
 	crgpu_command_list_end_rendering(cmd);
 	crgpu_command_list_image_barrier_view(cmd, r->target_view, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC);
 	crgpu_image_buffer_copy_desc copy;
@@ -9681,8 +9704,8 @@ static void test_bind_ranges(crgpu_adapter adapter) {
 				uint32_t x, y;
 				int r, g, b;
 			} drawn[] = {
-			    {0, 0, 255, 0, 0},     {1, 0, 255, 0, 0},     {2, 0, 0, 255, 0},     {0, 2, 255, 255, 0},   {1, 2, 0, 0, 255},     {2, 2, 255, 255, 0},
-			    {0, 4, 255, 0, 255},   {1, 4, 0, 255, 255},   {2, 4, 255, 255, 255}, {3, 4, 255, 128, 0},   {5, 4, 128, 128, 128},
+			    {0, 0, 255, 0, 0},   {1, 0, 255, 0, 0},   {2, 0, 0, 255, 0},     {0, 2, 255, 255, 0}, {1, 2, 0, 0, 255},   {2, 2, 255, 255, 0},
+			    {0, 4, 255, 0, 255}, {1, 4, 0, 255, 255}, {2, 4, 255, 255, 255}, {3, 4, 255, 128, 0}, {5, 4, 0, 128, 255},
 			};
 			uint32_t wrong = 0;
 			for (uint32_t y = 0; y < BIND_SIZE; ++y)
@@ -9698,7 +9721,10 @@ static void test_bind_ranges(crgpu_adapter adapter) {
 						++wrong;
 				}
 			CHECK(wrong == 0);
-			printf("crgpu_objects_test: vertex and index binds by range, 11 cells drawn and every refused bind left out: %u pixels wrong\n", wrong);
+			printf(
+			    "crgpu_objects_test: vertex and index binds by range, 11 cells drawn and every refused bind left out, binds made before a pass and kept "
+			    "across one: %u pixels wrong\n",
+			    wrong);
 			crgpu_buffer_unmap(r.readback);
 		}
 	}
@@ -15094,6 +15120,7 @@ static void dd_list_type(dd_run *r, crgpu_command_allocator allocator, crgpu_com
 	if (!list)
 		return;
 	CHECK(crgpu_command_allocator_reset(allocator) == CR_SUCCESS);
+#if CRGPU_EXT_BUNDLES
 	if (bundle) {
 		crgpu_bundle_inheritance_desc inherit;
 		memset(&inherit, 0, sizeof(inherit));
@@ -15107,6 +15134,10 @@ static void dd_list_type(dd_run *r, crgpu_command_allocator allocator, crgpu_com
 	} else {
 		crgpu_command_list_begin(list);
 	}
+#else
+	// No bundle without CRGPU_EXT_BUNDLES: its callers pass bundle false.
+	crgpu_command_list_begin(list);
+#endif
 	const CR_RESULT type = CR_RESULT_GPU_INVALID_COMMAND_LIST_TYPE;
 	char label[160];
 	if (!bundle) {
@@ -15645,7 +15676,11 @@ static void dd_test_zero_counts(dd_run *r) {
 	crgpu_command_list_end_rendering(cmd);
 #if CRGPU_EXT_MESH_SHADING
 	if (r->meshed) {
-		dd_pass(r, cmd, false, false);
+		// Cleared again, to the value the first pass cleared to: a pass
+		// whose calls all record nothing still has its clear to do (Metal's
+		// validation, with warnings fatal, stops at a render encoder with no
+		// work).
+		dd_pass(r, cmd, true, false);
 		crgpu_command_list_bind_graphics_pipeline(cmd, r->meshed);
 		crgpu_command_list_push_graphics_constants(cmd, r->meshed, 0, sizeof(dd_white), dd_white);
 		CHECK(crgpu_command_list_dispatch_mesh(cmd, 0, 1, 1) == CR_SUCCESS);
@@ -17950,6 +17985,39 @@ static void check_metal_color_spaces(crgpu_device device, crgpu_surface surface,
 		crgpu_swap_chain_destroy(swap_chain);
 	}
 }
+
+// The layer's drawables and display sync as a swap chain sets them (card
+// S95): one shown and the frames in flight, at most Core Animation's 3; the
+// display waited for in FIFO only.
+static void check_metal_layer_frames(
+    crgpu_device device,
+    crgpu_surface surface,
+    void *layer) {
+	CRGPU_PRESENT_MODES modes = 0;
+	CHECK(crgpu_surface_get_present_modes(device, surface, &modes) == CR_SUCCESS);
+	uint32_t made = 0;
+	for (uint32_t frames = 1; frames <= 4; ++frames)
+		for (CRGPU_PRESENT_MODE mode = CRGPU_PRESENT_MODE_FIFO; mode <= CRGPU_PRESENT_MODE_IMMEDIATE; ++mode) {
+			if (!((modes >> mode) & 1u))
+				continue;
+			crgpu_swap_chain_desc desc  = real_swap_chain_desc(device, surface, CRGPU_PRESENT_SCALING_ONE_TO_ONE);
+			desc.max_frames_in_flight   = frames;
+			desc.present_mode           = mode;
+			crgpu_swap_chain swap_chain = NULL;
+			CHECK(crgpu_swap_chain_create(device, &desc, &swap_chain) == CR_SUCCESS);
+			if (!swap_chain)
+				continue;
+			const unsigned want = frames + 1 < 3 ? frames + 1 : 3;
+			const unsigned got  = crgpu_test_metal_layer_drawable_count(layer);
+			if (got != want)
+				fprintf(stderr, "crgpu_objects_test: %u frames in flight: %u drawables, expected %u\n", frames, got, want);
+			CHECK(got == want);
+			CHECK(crgpu_test_metal_layer_display_sync(layer) == (mode == CRGPU_PRESENT_MODE_FIFO));
+			crgpu_swap_chain_destroy(swap_chain);
+			++made;
+		}
+	printf("crgpu_objects_test: a CAMetalLayer's drawables min(3, frames + 1) and display sync in FIFO alone, %u swap chains (card S95)\n", made);
+}
 #endif
 
 #if defined(_WIN32) && CRGPU_COMPILE_VULKAN_API
@@ -18036,6 +18104,7 @@ static void test_swap_chain_frames(crgpu_instance instance, crgpu_device device)
 	if (surface) {
 		check_real_surface(device, surface, "a CAMetalLayer");
 		check_metal_color_spaces(device, surface, layer);
+		check_metal_layer_frames(device, surface, layer);
 		crgpu_surface_destroy(surface);
 	}
 	crgpu_test_metal_layer_destroy(layer);

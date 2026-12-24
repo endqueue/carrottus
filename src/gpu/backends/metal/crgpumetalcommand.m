@@ -432,6 +432,10 @@ void crgpu_command_list_begin(crgpu_command_list cmd) {
 	cmd_list_metal->_bound_pipeline         = NULL;
 	cmd_list_metal->_bound_compute_pipeline = NULL;
 	cmd_list_metal->_bound_index_buffer     = NULL;
+	memset(cmd_list_metal->_vertex_buffers, 0, sizeof(cmd_list_metal->_vertex_buffers));
+	memset(cmd_list_metal->_compute_sets, 0, sizeof(cmd_list_metal->_compute_sets));
+	cmd_list_metal->_compute_offsets_dirty = false;
+	cmd_list_metal->_compute_push_dirty    = false;
 }
 
 void crgpu_command_list_end(crgpu_command_list cmd) {
@@ -514,12 +518,16 @@ void crgpumetal___internal_end_active_compute_encoder(crgpu_command_list_metal *
 	cmd_list_metal->_encoder_compute_pipeline_state = nil;
 	for (uint32_t i = 0; i < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; i++)
 		cmd_list_metal->_encoder_compute_sets[i] = nil;
+	// A new encoder starts with none of the list's compute state.
+	cmd_list_metal->_compute_offsets_dirty = true;
+	cmd_list_metal->_compute_push_dirty    = true;
 }
 
-// Returns the active compute encoder, lazily opening one (ending any active
-// render encoder first - Metal disallows two live encoders of different
+// Returns the active compute encoder, opening one (ending any active render
+// or blit encoder first - Metal disallows two live encoders of different
 // kinds on one command buffer at once, see _active_compute_encoder's comment
-// in crgpumetal.h) if none exists yet.
+// in crgpumetal.h) if none exists yet. Called only by a dispatch, through
+// crgpumetal___internal_send_compute_state.
 static id<MTLComputeCommandEncoder> crgpumetal___internal_ensure_compute_encoder(
     crgpu_command_list_metal *cmd_list_metal) {
 	if (cmd_list_metal->_active_compute_encoder)
@@ -648,29 +656,15 @@ void crgpu_command_list_set_vertex_buffers(
 	if (crgpu___internal_check_vertex_buffer_bindings(start_slot, binding_count, bindings))
 		return;
 
+	// Kept on the list, in or out of a pass, and sent by the draws
+	// (crgpumetal___internal_send_vertex_buffers). The size has no Metal
+	// argument: Carrottus checks it, and the pipeline's stride is the
+	// shader's. The checks keep every slot below CRGPU_MAX_VERTEX_BINDINGS.
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
-	if (!cmd_list_metal->_active_render_encoder)
-		return;
-
-	// Each slot set on its own, and only where it changes: Metal's validation
-	// refuses setting a buffer the encoder already has at that index, and a
-	// caller rebinding the same buffer between draws is ordinary. The size
-	// has no Metal argument: Carrottus checks it, and the pipeline's stride
-	// is the shader's. The checks keep every slot below
-	// CRGPU_MAX_VERTEX_BINDINGS.
-	id<MTLRenderCommandEncoder> encoder = cmd_list_metal->_active_render_encoder;
 	for (uint32_t i = 0; i < binding_count; i++) {
-		id<MTLBuffer> buffer = ((crgpu_buffer_metal *)bindings[i].buffer)->_buffer_mtl;
-		NSUInteger offset    = (NSUInteger)bindings[i].offset;
-		const uint32_t slot  = start_slot + i;
-		if (buffer == cmd_list_metal->_encoder_vertex_buffers[slot]) {
-			if (offset != cmd_list_metal->_encoder_vertex_offsets[slot])
-				[encoder setVertexBufferOffset:offset atIndex:slot];
-		} else {
-			[encoder setVertexBuffer:buffer offset:offset atIndex:slot];
-		}
-		cmd_list_metal->_encoder_vertex_buffers[slot] = buffer;
-		cmd_list_metal->_encoder_vertex_offsets[slot] = offset;
+		const uint32_t slot                   = start_slot + i;
+		cmd_list_metal->_vertex_buffers[slot] = ((crgpu_buffer_metal *)bindings[i].buffer)->_buffer_mtl;
+		cmd_list_metal->_vertex_offsets[slot] = (NSUInteger)bindings[i].offset;
 	}
 }
 
@@ -763,6 +757,37 @@ static void crgpumetal___internal_send_push_constants(crgpu_command_list_metal *
 #endif
 }
 
+// The list's vertex buffer bindings, to the slots the bound pipeline reads
+// (its vertex_bindings): what Vulkan's and D3D12's command state hold until
+// a draw reads it, as for the push constants above. Sent at the draw, so a
+// bind made before the pass, or in an earlier pass, reaches the draw, and a
+// render encoder never carries a binding no draw of it used. Each slot is
+// set only where it changes (Metal's validation refuses setting a buffer the
+// encoder already has at that index, and a caller rebinding the same buffer
+// between draws is ordinary). A slot the pipeline reads with nothing bound
+// is the caller's undefined draw, and is left unset. Called by every draw of
+// a vertex input pipeline after its encoder check.
+static void crgpumetal___internal_send_vertex_buffers(crgpu_command_list_metal *cmd_list_metal) {
+	const crgpu_shader_pipeline_metal *pipeline = (const crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
+	id<MTLRenderCommandEncoder> encoder         = cmd_list_metal->_active_render_encoder;
+	for (uint32_t i = 0; i < pipeline->_desc.vertex_binding_count; i++) {
+		const uint32_t slot  = pipeline->_desc.vertex_bindings[i].binding;
+		id<MTLBuffer> buffer = cmd_list_metal->_vertex_buffers[slot];
+		NSUInteger offset    = cmd_list_metal->_vertex_offsets[slot];
+		if (!buffer)
+			continue;
+		if (buffer == cmd_list_metal->_encoder_vertex_buffers[slot]) {
+			if (offset == cmd_list_metal->_encoder_vertex_offsets[slot])
+				continue;
+			[encoder setVertexBufferOffset:offset atIndex:slot];
+		} else {
+			[encoder setVertexBuffer:buffer offset:offset atIndex:slot];
+		}
+		cmd_list_metal->_encoder_vertex_buffers[slot] = buffer;
+		cmd_list_metal->_encoder_vertex_offsets[slot] = offset;
+	}
+}
+
 CR_RESULT crgpu_command_list_draw(
     crgpu_command_list cmd,
     uint32_t vertex_count,
@@ -782,6 +807,7 @@ CR_RESULT crgpu_command_list_draw(
 	// What the record guarantees: a pass's encoder and a pipeline bound in it.
 	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
+	crgpumetal___internal_send_vertex_buffers(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
 
 	[cmd_list_metal->_active_render_encoder
@@ -811,6 +837,7 @@ CR_RESULT crgpu_command_list_draw_indexed(
 	// What the record guarantees: a pass's encoder and a pipeline bound in it.
 	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
+	crgpumetal___internal_send_vertex_buffers(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
 	crgpu_buffer_metal *index_buffer_metal      = cmd_list_metal->_bound_index_buffer;
 	assert(index_buffer_metal);
@@ -853,6 +880,7 @@ CR_RESULT crgpu_command_list_draw_instanced(
 	// What the record guarantees: a pass's encoder and a pipeline bound in it.
 	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
+	crgpumetal___internal_send_vertex_buffers(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
 
 	[cmd_list_metal->_active_render_encoder
@@ -886,6 +914,7 @@ CR_RESULT crgpu_command_list_draw_indexed_instanced(
 	// What the record guarantees: a pass's encoder and a pipeline bound in it.
 	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
+	crgpumetal___internal_send_vertex_buffers(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
 	crgpu_buffer_metal *index_buffer_metal      = cmd_list_metal->_bound_index_buffer;
 	assert(index_buffer_metal);
@@ -1021,16 +1050,39 @@ void crgpu_command_list_bind_compute_pipeline(
 	// encoder here would end the pass.
 	if (cmd_list_metal->_active_render_encoder)
 		return;
+	// Kept, and set on the compute encoder by the next dispatch
+	// (crgpumetal___internal_send_compute_state).
 	cmd_list_metal->_bound_compute_pipeline = (struct crgpu_compute_pipeline_t *)pipeline_metal;
 	crgpu___bound_compute(&cmd_list_metal->_bound);
+}
 
-	id<MTLComputeCommandEncoder> encoder = crgpumetal___internal_ensure_compute_encoder(cmd_list_metal);
-	// Binding the pipeline already bound is allowed, and leaves the encoder
-	// as it is: Metal's validation refuses setting the same state twice.
-	if (cmd_list_metal->_encoder_compute_pipeline_state == pipeline_metal->_compute_pipeline_state_mtl)
-		return;
-	[encoder setComputePipelineState:pipeline_metal->_compute_pipeline_state_mtl];
-	cmd_list_metal->_encoder_compute_pipeline_state = pipeline_metal->_compute_pipeline_state_mtl;
+// What a dispatch reads, to the compute encoder it opens or finds: the
+// bound pipeline's state, the sets its layout names and their dynamic
+// offsets (crgpumetal___send_compute_sets), and the push constant block,
+// each only where the encoder hasn't it already (Metal's validation refuses
+// setting the same state or buffer again). What Vulkan's and D3D12's
+// command state hold until a dispatch reads it, as the draws' push
+// constants and vertex buffers are; sent here so a compute encoder is
+// opened only for work. Called by every dispatch after its checks, with a
+// compute pipeline bound and no render encoder open.
+static id<MTLComputeCommandEncoder> crgpumetal___internal_send_compute_state(crgpu_command_list_metal *cmd_list_metal) {
+	const crgpu_compute_pipeline_metal *pipeline_metal = (const crgpu_compute_pipeline_metal *)cmd_list_metal->_bound_compute_pipeline;
+	id<MTLComputeCommandEncoder> encoder               = crgpumetal___internal_ensure_compute_encoder(cmd_list_metal);
+	if (cmd_list_metal->_encoder_compute_pipeline_state != pipeline_metal->_compute_pipeline_state_mtl) {
+		[encoder setComputePipelineState:pipeline_metal->_compute_pipeline_state_mtl];
+		cmd_list_metal->_encoder_compute_pipeline_state = pipeline_metal->_compute_pipeline_state_mtl;
+	}
+	crgpumetal___send_compute_sets(cmd_list_metal, cmd_list_metal->_bound_compute_pipeline);
+	// The compute shader's push constant block is cross-compiled to the same
+	// fixed buffer index as a graphics stage's (crgpumetalshader.m); only to
+	// a pipeline that has one.
+	if (cmd_list_metal->_compute_push_dirty && cmd_list_metal->_compute_push_constants_extent && pipeline_metal->_desc.push_constant_range_count) {
+		[encoder setBytes:cmd_list_metal->_compute_push_constants_scratch
+		           length:cmd_list_metal->_compute_push_constants_extent
+		          atIndex:CRGPU_METAL_PUSH_CONSTANTS_BUFFER_INDEX];
+		cmd_list_metal->_compute_push_dirty = false;
+	}
+	return encoder;
 }
 
 CR_RESULT crgpu_command_list_dispatch(
@@ -1051,10 +1103,11 @@ CR_RESULT crgpu_command_list_dispatch(
 		return checked;
 	if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0)
 		return CR_SUCCESS;
-	// What the record guarantees: the compute encoder its bind opened.
+	// What the record guarantees: a compute pipeline bound, no pass open.
 	crgpu_compute_pipeline_metal *pipeline_metal =
 	    (crgpu_compute_pipeline_metal *)cmd_list_metal->_bound_compute_pipeline;
-	assert(cmd_list_metal->_active_compute_encoder && pipeline_metal);
+	assert(!cmd_list_metal->_active_render_encoder && pipeline_metal);
+	id<MTLComputeCommandEncoder> encoder = crgpumetal___internal_send_compute_state(cmd_list_metal);
 
 	// See crgpu_shader_module_metal::_local_size_x/y/z in crgpumetal.h -
 	// Metal has no way to read this back out of the bound pipeline the way
@@ -1064,8 +1117,7 @@ CR_RESULT crgpu_command_list_dispatch(
 	    MTLSizeMake(pipeline_metal->_local_size_x, pipeline_metal->_local_size_y, pipeline_metal->_local_size_z);
 	MTLSize threadgroups_per_grid = MTLSizeMake(group_count_x, group_count_y, group_count_z);
 
-	[cmd_list_metal->_active_compute_encoder dispatchThreadgroups:threadgroups_per_grid
-	                                          threadsPerThreadgroup:threads_per_threadgroup];
+	[encoder dispatchThreadgroups:threadgroups_per_grid threadsPerThreadgroup:threads_per_threadgroup];
 	return CR_SUCCESS;
 }
 
@@ -1094,17 +1146,16 @@ CR_RESULT crgpu_command_list_dispatch_indirect(
 		return checked;
 
 	// What the record guarantees (crgpu_command_list_dispatch()'s rule,
-	// checked): the compute encoder its bind opened.
+	// checked): a compute pipeline bound, no pass open.
 	crgpu_compute_pipeline_metal *pipeline_metal =
 	    (crgpu_compute_pipeline_metal *)cmd_list_metal->_bound_compute_pipeline;
-	assert(cmd_list_metal->_active_compute_encoder && pipeline_metal);
+	assert(!cmd_list_metal->_active_render_encoder && pipeline_metal);
+	id<MTLComputeCommandEncoder> encoder = crgpumetal___internal_send_compute_state(cmd_list_metal);
 	// Metal takes the threadgroup's size at the call: the module's
 	// workgroup_size, which module creation refuses as 0.
 	const MTLSize threads_per_threadgroup =
 	    MTLSizeMake(pipeline_metal->_local_size_x, pipeline_metal->_local_size_y, pipeline_metal->_local_size_z);
-	[cmd_list_metal->_active_compute_encoder dispatchThreadgroupsWithIndirectBuffer:buffer_metal->_buffer_mtl
-	                                                         indirectBufferOffset:offset
-	                                                        threadsPerThreadgroup:threads_per_threadgroup];
+	[encoder dispatchThreadgroupsWithIndirectBuffer:buffer_metal->_buffer_mtl indirectBufferOffset:offset threadsPerThreadgroup:threads_per_threadgroup];
 	return CR_SUCCESS;
 }
 
@@ -1168,7 +1219,10 @@ void crgpu_command_list_set_stencil_reference(crgpu_command_list cmd, uint8_t re
 	crgpu_command_list_metal *cmd_list_metal = (crgpu_command_list_metal *)cmd;
 	if (!cmd_list_metal->_active_render_encoder)
 		return;
+	if (reference == cmd_list_metal->_encoder_stencil_reference)
+		return;
 	[cmd_list_metal->_active_render_encoder setStencilReferenceValue:reference];
+	cmd_list_metal->_encoder_stencil_reference = reference;
 }
 
 #if CRGPU_EXT_DEPTH_BOUNDS_TEST
@@ -1228,6 +1282,7 @@ CR_RESULT crgpu_command_list_draw_indirect(
 	// What the record guarantees: a pass's encoder and a pipeline bound in it.
 	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
+	crgpumetal___internal_send_vertex_buffers(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
 
 	MTLPrimitiveType primitive_type =
@@ -1276,6 +1331,7 @@ CR_RESULT crgpu_command_list_draw_indexed_indirect(
 	// What the record guarantees: a pass's encoder and a pipeline bound in it.
 	assert(cmd_list_metal->_active_render_encoder && cmd_list_metal->_bound_pipeline);
 	crgpumetal___internal_send_push_constants(cmd_list_metal);
+	crgpumetal___internal_send_vertex_buffers(cmd_list_metal);
 	crgpu_shader_pipeline_metal *pipeline_metal = (crgpu_shader_pipeline_metal *)cmd_list_metal->_bound_pipeline;
 	crgpu_buffer_metal *index_buffer_metal      = cmd_list_metal->_bound_index_buffer;
 	assert(index_buffer_metal);
@@ -1365,17 +1421,8 @@ void crgpu_command_list_push_compute_constants(
 	if (new_extent > cmd_list_metal->_compute_push_constants_extent)
 		cmd_list_metal->_compute_push_constants_extent = new_extent;
 
-	// The header's rule is to push after crgpu_command_list_bind_compute_pipeline,
-	// which is what opens the compute encoder. Without one there is nothing
-	// to send to, and opening one here would end a render pass in progress.
-	if (!cmd_list_metal->_active_compute_encoder)
-		return;
-
-	// The compute shader's push constant block is cross-compiled to the same
-	// fixed buffer index as a graphics stage's (crgpumetalshader.m).
-	[cmd_list_metal->_active_compute_encoder setBytes:cmd_list_metal->_compute_push_constants_scratch
-	                                           length:cmd_list_metal->_compute_push_constants_extent
-	                                          atIndex:CRGPU_METAL_PUSH_CONSTANTS_BUFFER_INDEX];
+	// Sent by the next dispatch (crgpumetal___internal_send_compute_state).
+	cmd_list_metal->_compute_push_dirty = true;
 }
 
 CR_RESULT crgpu_command_queue_submit(

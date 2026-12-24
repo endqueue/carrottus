@@ -20,5 +20,10 @@ void crgpu_test_metal_layer_set_gravity_other(void *layer);
 const char *crgpu_test_metal_layer_colorspace(void *layer);
 /* Whether the layer asks for extended dynamic range content. */
 bool crgpu_test_metal_layer_wants_edr(void *layer);
+/* The layer's maximumDrawableCount (card S95). */
+unsigned crgpu_test_metal_layer_drawable_count(void *layer);
+/* The layer's displaySyncEnabled, true where the platform has none (iOS;
+ * card S95). */
+bool crgpu_test_metal_layer_display_sync(void *layer);
 
 #endif

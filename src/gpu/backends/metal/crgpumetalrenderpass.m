@@ -129,6 +129,11 @@ void crgpumetal___internal_end_active_blit_encoder(crgpu_command_list_metal *cmd
 // comment in crgpumetal.h) if none exists yet.
 static id<MTLBlitCommandEncoder> crgpumetal___internal_ensure_blit_encoder(
     crgpu_command_list_metal *cmd_list_metal) {
+	// Every caller is a copy or a blit, an event of the record: the compute
+	// pipeline ends, whichever encoder was open (a compute encoder is opened
+	// only by a dispatch, so one bound since this blit encoder opened may
+	// have none).
+	crgpu___bound_compute_break(&cmd_list_metal->_bound);
 	if (cmd_list_metal->_active_blit_encoder)
 		return cmd_list_metal->_active_blit_encoder;
 
@@ -138,9 +143,6 @@ static id<MTLBlitCommandEncoder> crgpumetal___internal_ensure_blit_encoder(
 		cmd_list_metal->_active_render_encoder = nil;
 	}
 	crgpumetal___internal_end_active_compute_encoder(cmd_list_metal);
-	// Every caller is a copy or a blit, an event of the record: the compute
-	// encoder, and with it the compute pipeline, has ended.
-	crgpu___bound_compute_break(&cmd_list_metal->_bound);
 
 	// In a pool of its own, as crgpumetal___internal_ensure_compute_encoder
 	// makes its encoder.
@@ -562,6 +564,7 @@ void crgpu_command_list_begin_rendering(
 	cmd_metal->_encoder_rasterizer_set          = false;
 	cmd_metal->_encoder_depth_bounds[0]         = 0.0f;
 	cmd_metal->_encoder_depth_bounds[1]         = 1.0f;
+	cmd_metal->_encoder_stencil_reference       = 0;
 	cmd_metal->_encoder_viewport_count          = 0;
 	cmd_metal->_encoder_scissor_rect_count      = 0;
 	memset(cmd_metal->_encoder_vertex_buffers, 0, sizeof(cmd_metal->_encoder_vertex_buffers));

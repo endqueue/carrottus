@@ -380,11 +380,27 @@ typedef struct crgpu_command_list_t {
 	// without depth_bounds_test_enable, and crgpu_command_list_set_depth_bounds
 	// sets the caller's range only while one created with it is bound.
 	float _encoder_depth_bounds[2];
+	// The stencil reference _active_render_encoder has, 0 (Metal's default)
+	// for a new encoder: Metal's validation refuses setting the one it
+	// already has, so crgpu_command_list_set_stencil_reference sets it only
+	// when it differs.
+	uint8_t _encoder_stencil_reference;
+	// What crgpu_command_list_set_vertex_buffers bound at each vertex buffer
+	// slot, nil for none; not retained (the caller keeps a bound buffer
+	// alive while the list's work may run). Kept on the list, as the index
+	// buffer is, because crgpu.h keeps a binding for the list's later draws
+	// across passes, while an encoder's state ends with its pass and a bind
+	// made with no pass open has no encoder to go to. Each draw sends the
+	// slots its pipeline reads (crgpumetal___internal_send_vertex_buffers,
+	// crgpumetalcommand.m), so a render encoder never carries a binding no
+	// draw of it used (Metal's validation, with warnings fatal, stops at
+	// such an encoder's end). Cleared by crgpu_command_list_begin.
+	id<MTLBuffer> _vertex_buffers[CRGPU_MAX_VERTEX_BINDINGS];
+	NSUInteger _vertex_offsets[CRGPU_MAX_VERTEX_BINDINGS];
 	// The buffer and offset _active_render_encoder has at each vertex
 	// buffer slot, nil for none: Metal's validation refuses setting the same
-	// buffer again, so crgpu_command_list_set_vertex_buffers sets a slot only when
-	// it changes, and only the offset when the buffer is the same. Cleared
-	// with the encoder.
+	// buffer again, so a draw sets a slot only when it changes, and only the
+	// offset when the buffer is the same. Cleared with the encoder.
 	id<MTLBuffer> _encoder_vertex_buffers[CRGPU_MAX_VERTEX_BINDINGS];
 	NSUInteger _encoder_vertex_offsets[CRGPU_MAX_VERTEX_BINDINGS];
 	// The argument buffer _active_render_encoder has at each descriptor
@@ -426,19 +442,35 @@ typedef struct crgpu_command_list_t {
 
 	// Compute counterpart to _active_render_encoder above. Metal disallows
 	// two live encoders of different kinds on one command buffer at once, so
-	// crgpu_command_list_bind_compute_pipeline/crgpu_command_list_dispatch (crgpumetalcommand.m)
-	// end _active_render_encoder before opening this, and crgpu_command_list_begin_rendering
+	// crgpu_command_list_dispatch and _dispatch_indirect (crgpumetalcommand.m)
+	// open this, ending any blit encoder first (no render encoder is open
+	// where a dispatch records), and crgpu_command_list_begin_rendering
 	// (crgpumetalrenderpass.m) ends this before opening a render encoder -
-	// see crgpumetal___internal_end_active_compute_encoder. Set by the
-	// first of those two calls per compute pass, cleared by
-	// crgpumetal___internal_end_active_compute_encoder (called from
-	// crgpu_command_list_begin_rendering and crgpu_command_list_end).
+	// see crgpumetal___internal_end_active_compute_encoder. Only a dispatch
+	// opens one, so none ends without work (Metal's validation, with
+	// warnings fatal, stops at one that does): the compute pipeline, its
+	// sets, their dynamic offsets and the push constants are kept on the
+	// list and sent by the dispatch (crgpumetal___internal_send_compute_state).
+	// Cleared by crgpumetal___internal_end_active_compute_encoder (called
+	// from crgpu_command_list_begin_rendering, crgpu_command_list_end and
+	// each event that ends the compute pipeline).
 	id<MTLComputeCommandEncoder> _active_compute_encoder;
 	struct crgpu_compute_pipeline_t *_bound_compute_pipeline;
+	// The sets crgpu_command_list_bind_compute_descriptor_sets(_dynamic) bound
+	// at each index for the list, NULL for none; not retained (the caller
+	// keeps a bound set alive while the list's work may run). A dispatch
+	// sends those its pipeline's layout names (crgpumetal___send_compute_sets,
+	// crgpumetaldescriptors.m). Cleared by crgpu_command_list_begin.
+	crgpu_descriptor_set _compute_sets[CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS];
+	// Whether the compute dynamic offsets, and the compute push constant
+	// block, are to be sent by the next dispatch: set by their binds and
+	// pushes, and with each compute encoder's end, cleared by the dispatch
+	// that sends them.
+	bool _compute_offsets_dirty;
+	bool _compute_push_dirty;
 	// The pipeline state _active_compute_encoder has set, nil for a new
 	// encoder: Metal's validation refuses setting the same state again, so
-	// crgpu_command_list_bind_compute_pipeline sets it only when it differs.
-	// Cleared with the encoder.
+	// a dispatch sets it only when it differs. Cleared with the encoder.
 	id<MTLComputePipelineState> _encoder_compute_pipeline_state;
 	// The argument buffer _active_compute_encoder has at each descriptor
 	// set's index, nil for none: binding a set already bound there is
@@ -536,6 +568,13 @@ CRGPU_FORMAT_CAPABILITIES crgpumetal___format_capabilities(
 // two live encoders of different kinds on one command buffer at once) - see
 // _active_compute_encoder's comment above.
 void crgpumetal___internal_end_active_compute_encoder(crgpu_command_list_metal *cmd_list_metal);
+// Sends the list's compute sets that [pipeline]'s layout names, and its
+// dynamic offsets where they changed, to the open compute encoder
+// (crgpumetaldescriptors.m); called by a dispatch, after it opened or found
+// the encoder and set the pipeline state.
+void crgpumetal___send_compute_sets(
+    crgpu_command_list_metal *cmd_metal,
+    const struct crgpu_compute_pipeline_t *pipeline);
 
 // Defined in crgpumetalrenderpass.m - ends and releases cmd_list_metal's
 // _active_blit_encoder if one is active, else a no-op. Shared with

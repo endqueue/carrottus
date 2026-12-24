@@ -56,3 +56,14 @@ const char *crgpu_test_metal_layer_colorspace(void *layer) {
 bool crgpu_test_metal_layer_wants_edr(void *layer) {
 	return ((CAMetalLayer *)layer).wantsExtendedDynamicRangeContent ? true : false;
 }
+
+unsigned crgpu_test_metal_layer_drawable_count(void *layer) { return (unsigned)((CAMetalLayer *)layer).maximumDrawableCount; }
+
+bool crgpu_test_metal_layer_display_sync(void *layer) {
+#if TARGET_OS_OSX
+	return ((CAMetalLayer *)layer).displaySyncEnabled ? true : false;
+#else
+	(void)layer;
+	return true;
+#endif
+}

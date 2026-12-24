@@ -848,29 +848,39 @@ static void crgpumetal___bind_render_sets(
 	}
 }
 
-// The compute encoder's counterpart of crgpumetal___bind_render_sets.
+// The compute counterpart of crgpumetal___bind_render_sets: kept on the
+// list, for the dispatches to send (crgpumetal___send_compute_sets), since
+// a compute encoder is opened only by a dispatch.
 static void crgpumetal___bind_compute_sets(
     crgpu_command_list cmd,
     uint32_t first_set,
     const crgpu_descriptor_set *sets,
     uint32_t set_count) {
 	crgpu_command_list_metal *cmd_metal = (crgpu_command_list_metal *)cmd;
-	if (!cmd_metal->_active_compute_encoder)
-		return;
+	for (uint32_t i = 0; i < set_count; i++)
+		if (sets[i])
+			cmd_metal->_compute_sets[first_set + i] = sets[i];
+}
 
-	for (uint32_t i = 0; i < set_count; i++) {
-		crgpu_descriptor_set_metal *set_metal = (crgpu_descriptor_set_metal *)sets[i];
-		if (!set_metal)
+void crgpumetal___send_compute_sets(
+    crgpu_command_list_metal *cmd_metal,
+    const struct crgpu_compute_pipeline_t *pipeline) {
+	const uint32_t layout_count = pipeline->_desc.descriptor_set_layout_count;
+	for (uint32_t i = 0; i < layout_count && i < CRGPU_MAX_DESCRIPTOR_SET_LAYOUTS; i++) {
+		crgpu_descriptor_set_metal *set_metal = (crgpu_descriptor_set_metal *)cmd_metal->_compute_sets[i];
+		// A set the pipeline's layout doesn't name, or one never bound (the
+		// caller's undefined dispatch), is left unsent.
+		if (!pipeline->_desc.descriptor_set_layouts[i] || !set_metal)
 			continue;
 
 		// The set already bound at this index on this encoder: its buffer
 		// is set and its resources resident, and Metal's validation refuses
 		// setting the same buffer again.
-		if (cmd_metal->_encoder_compute_sets[first_set + i] == set_metal->_argument_buffer_mtl)
+		if (cmd_metal->_encoder_compute_sets[i] == set_metal->_argument_buffer_mtl)
 			continue;
-		uint32_t buffer_index = CRGPU_METAL_DESCRIPTOR_SET_BUFFER_INDEX_BASE + first_set + i;
+		uint32_t buffer_index = CRGPU_METAL_DESCRIPTOR_SET_BUFFER_INDEX_BASE + i;
 		[cmd_metal->_active_compute_encoder setBuffer:set_metal->_argument_buffer_mtl offset:0 atIndex:buffer_index];
-		cmd_metal->_encoder_compute_sets[first_set + i] = set_metal->_argument_buffer_mtl;
+		cmd_metal->_encoder_compute_sets[i] = set_metal->_argument_buffer_mtl;
 
 		// Every resource reached only indirectly through this argument
 		// buffer must be marked resident on this encoder - see
@@ -883,6 +893,13 @@ static void crgpumetal___bind_compute_sets(
 			if (set_metal->_tracked_structures[r])
 				crgpumetal___use_bottom_levels(cmd_metal->_active_compute_encoder, false, 0, set_metal->_tracked_structures[r]);
 		}
+	}
+	// The whole pipeline's offsets: setBytes copies them into the encoder.
+	if (cmd_metal->_compute_offsets_dirty && pipeline->_dynamic_total) {
+		[cmd_metal->_active_compute_encoder setBytes:cmd_metal->_dynamic_offsets_compute
+		                                      length:pipeline->_dynamic_total * sizeof(uint32_t)
+		                                     atIndex:CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX];
+		cmd_metal->_compute_offsets_dirty = false;
 	}
 }
 
@@ -1045,10 +1062,8 @@ CR_RESULT crgpu_command_list_bind_compute_descriptor_sets_dynamic(
 	crgpu_compute_pipeline_metal *pipeline_metal = (crgpu_compute_pipeline_metal *)pipeline;
 	crgpumetal___keep_offsets(cmd_metal->_dynamic_offsets_compute, pipeline_metal->_dynamic_first, first_set, sets, set_count,
 	                          dynamic_offsets);
-	if (cmd_metal->_active_compute_encoder && pipeline_metal->_dynamic_total)
-		[cmd_metal->_active_compute_encoder setBytes:cmd_metal->_dynamic_offsets_compute
-		                                      length:pipeline_metal->_dynamic_total * sizeof(uint32_t)
-		                                     atIndex:CRGPU_METAL_DYNAMIC_OFFSETS_BUFFER_INDEX];
+	// Sent by the next dispatch (crgpumetal___send_compute_sets).
+	cmd_metal->_compute_offsets_dirty = true;
 	return CR_SUCCESS;
 }
 
