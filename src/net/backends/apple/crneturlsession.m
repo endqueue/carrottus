@@ -1079,6 +1079,10 @@ CR_RESULT crnet_http_backend_create(struct crnet_http_transfer_t *transfer) {
 	return CR_SUCCESS;
 }
 
+/* Run by dispatch_sync_f() on a queue only to wait for what is queued
+ * before it. */
+static void crnet_apple_drained(void *context) { (void)context; }
+
 void crnet_http_backend_destroy(struct crnet_http_transfer_t *transfer) {
 	struct crnet_apple_http *http = (struct crnet_apple_http *)transfer->backend;
 	if (!http)
@@ -1099,8 +1103,17 @@ void crnet_http_backend_destroy(struct crnet_http_transfer_t *transfer) {
 		[state->task cancel];
 
 	if (state->output) {
-		state->output.delegate = nil;
+		// In this order. An event CoreFoundation queued on stream_queue
+		// before the queue is unset still runs after it, and holds the
+		// wrapper Foundation keeps for the delegate, not the delegate:
+		// setting the delegate to nil first frees that wrapper under the
+		// queued event (EXC_BAD_ACCESS in _signalEventSync). So the queue
+		// is unset, then drained, while the delegate (this state, held
+		// here) still stands; only then is the delegate let go and the
+		// stream closed, with no queue left to signal.
 		CFWriteStreamSetDispatchQueue((CFWriteStreamRef)state->output, NULL);
+		dispatch_sync_f(state->stream_queue, NULL, crnet_apple_drained);
+		state->output.delegate = nil;
 		[state->output close];
 	}
 

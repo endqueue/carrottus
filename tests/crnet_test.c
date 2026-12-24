@@ -1645,6 +1645,46 @@ static void test_http(void) {
 		crnet_http_transfer_destroy(transfer);
 	}
 
+#if defined(__APPLE__)
+	// Transfers destroyed in the middle of their body, many times: the
+	// body stream's events queued when destroy came must not reach what
+	// destroy let go of (NSURLSession's bound stream pair; one run of
+	// these crashed before the fix, in Release and under ASan).
+	{
+		static uint8_t piece[64 * 1024];
+		memset(piece, 'x', sizeof(piece));
+		char url[128];
+		snprintf(url, sizeof(url), "http://127.0.0.1:%d/echo", g_server.http_port);
+		const int rounds = 3000;
+		int made         = 0;
+		for (int i = 0; i < rounds; ++i) {
+			crnet_http_client client     = plain_client();
+			crnet_http_transfer transfer = NULL;
+			if (!client || crnet_http_transfer_create(client, &transfer) != CR_SUCCESS) {
+				crnet_http_client_destroy(client);
+				break;
+			}
+			crnet_http_transfer_desc desc;
+			memset(&desc, 0, sizeof(desc));
+			desc.base.type  = CR_STRUCT_TYPE_NET_HTTP_TRANSFER_DESC;
+			desc.method     = "PUT";
+			desc.url        = url;
+			desc.body       = (i & 1) ? CRNET_HTTP_BODY_UNSIZED : CRNET_HTTP_BODY_SIZED;
+			desc.body_size  = (i & 1) ? 0 : 4u << 20;
+			desc.timeout_ms = 2000;
+			crnet_http_transfer_start(transfer, &desc);
+			for (int s = 0; s < i % 5; ++s) {
+				uint64_t sent = 0;
+				crnet_http_transfer_send(transfer, piece, sizeof(piece), (s & 1) ? CRNET_NO_WAIT : 20, &sent);
+			}
+			crnet_http_transfer_destroy(transfer);
+			crnet_http_client_destroy(client);
+			made++;
+		}
+		check(made == rounds, "%d transfers destroyed mid-body, each with its client, none of their stream's events left behind (%d made)", rounds, made);
+	}
+#endif
+
 	// Time limits and abort while waiting for a response.
 	{
 		crnet_http_transfer      transfer = NULL;
@@ -2315,7 +2355,18 @@ static void test_websocket_protocol(void) {
 		};
 		for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
 			proto_path(path, sizeof(path), "", cases[i].lines, cases[i].count);
-			if (!check(websocket_open(&socket, path, offer_x_one, 1, false, 1024, false, &status) == CR_SUCCESS, "%s: connected", cases[i].what)) {
+			const CR_RESULT opened = websocket_open(&socket, path, offer_x_one, 1, false, 1024, false, &status);
+			// An answer other than the offer's x-one may be refused by the
+			// stack itself, as in test 4 (NSURLSession does: card S111).
+			if (opened != CR_SUCCESS && !(cases[i].want && strcmp(cases[i].want, "x-one") == 0)) {
+				check(
+				    opened == CR_RESULT_NET_CONNECT_FAILED && status == 101, "%s: the stack's own refusal, CONNECT_FAILED with 101 (%s, %u)", cases[i].what,
+				    cr_result_str(opened), status);
+				note("%s: this stack refuses it itself", cases[i].what);
+				crnet_websocket_destroy(socket);
+				continue;
+			}
+			if (!check(opened == CR_SUCCESS, "%s: connected (%s, %u)", cases[i].what, cr_result_str(opened), status)) {
 				crnet_websocket_destroy(socket);
 				continue;
 			}
@@ -2356,7 +2407,14 @@ static void test_websocket_protocol(void) {
 		// A cut falls at a character's boundary, never inside one.
 		const char *const accented[] = {"Sec-WebSocket-Protocol: x-\xC3\xA9"};
 		proto_path(path, sizeof(path), "", accented, 1);
-		if (check(websocket_open(&socket, path, offer_x_one, 1, false, 1024, false, &status) == CR_SUCCESS, "6: connected, x-\\xC3\\xA9 answered")) {
+		const CR_RESULT opened = websocket_open(&socket, path, offer_x_one, 1, false, 1024, false, &status);
+		if (opened != CR_SUCCESS) {
+			// Not the offer's x-one: a stack may refuse it itself, as in test 4.
+			check(
+			    opened == CR_RESULT_NET_CONNECT_FAILED && status == 101, "6: x-\\xC3\\xA9 answered: the stack's own refusal, CONNECT_FAILED with 101 (%s, %u)",
+			    cr_result_str(opened), status);
+			note("6: x-\\xC3\\xA9 answered: this stack refuses it itself; the cut not checked");
+		} else if (check(opened == CR_SUCCESS, "6: connected, x-\\xC3\\xA9 answered")) {
 			proto_read(socket, got, &length);
 			if (length == 4 && memcmp(got, "x-\xC3\xA9", 4) == 0) {
 				expect(crnet_websocket_get_protocol(socket, got, 4, &length), CR_SUCCESS, "6: a buffer of 4 for a 4-byte answer ending in a 2-byte character");
@@ -8257,7 +8315,16 @@ static void tf_below(void) {
 	tf_url(url, sizeof(url), "https", g_server.tls12_https_port, "/hello");
 	tf_get_with(&floor.base, url, false, false, &g);
 	tf_get_refused(&g, CR_RESULT_NET_TLS_FAILED, "1: floor 1.3, the 1.2 HTTPS listener");
+#if defined(__APPLE__)
+	// NSURLSession's start hands the request to the stack and returns
+	// (crnet_http_transfer_start(), CR_SUCCESS): the handshake's refusal
+	// comes at receive_response.
+	check(
+	    g.failed_in && strcmp(g.failed_in, "receive_response") == 0, "1: refused by crnet_http_transfer_receive_response(), start having handed it over (%s)",
+	    g.failed_in ? g.failed_in : "-");
+#else
 	check(g.failed_in && strcmp(g.failed_in, "start") == 0, "1: refused by crnet_http_transfer_start() (%s)", g.failed_in ? g.failed_in : "-");
+#endif
 	check(g.error.result != CR_SUCCESS, "1: the stack's error is recorded (%s %lld)", source_name(g.error.source), (long long)g.error.code);
 	tf_get_with(&floor.base, url, false, true, &g);
 	tf_get_refused(&g, CR_RESULT_NET_TLS_FAILED, "1: the same, its start with CRNET_NO_WAIT");
