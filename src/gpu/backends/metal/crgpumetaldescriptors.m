@@ -407,7 +407,11 @@ CR_RESULT crgpu_descriptor_set_layout_create(
 failedattempt:
 	if (layout_metal) {
 		if (layout_metal->_argument_encoder_mtl) {
-			[layout_metal->_argument_encoder_mtl release];
+			// Its dealloc autoreleases (IOGPU's resource, or the encoder's buffer):
+			// let go of inside a pool of the backend's own.
+			@autoreleasepool {
+				[layout_metal->_argument_encoder_mtl release];
+			}
 		}
 		crgpumetal___release_immutable_samplers(layout_metal);
 		CR_DELETE(&device->head.allocator, crgpu_descriptor_set_layout_metal, layout_metal);
@@ -421,7 +425,11 @@ void crgpu_descriptor_set_layout_destroy(crgpu_descriptor_set_layout layout) {
 		if (CR_STALE(layout, "crgpu_descriptor_set_layout_destroy", "layout"))
 			return;
 		if (layout_metal->_argument_encoder_mtl) {
-			[layout_metal->_argument_encoder_mtl release];
+			// Its dealloc autoreleases (IOGPU's resource, or the encoder's buffer):
+			// let go of inside a pool of the backend's own.
+			@autoreleasepool {
+				[layout_metal->_argument_encoder_mtl release];
+			}
 		}
 		crgpumetal___release_immutable_samplers(layout_metal);
 		CRGPU___LIVE_REMOVE(&layout_metal->_parent_device->_live, CRGPU___OBJECT_DESCRIPTOR_SET_LAYOUT);
@@ -520,7 +528,11 @@ static void crgpumetal___internal_free_tracked_sets(crgpu_descriptor_pool_metal 
 			continue;
 		CR_KILL(set_metal);
 		if (set_metal->_argument_buffer_mtl) {
-			[set_metal->_argument_buffer_mtl release];
+			// Its dealloc autoreleases (IOGPU's resource, or the encoder's buffer):
+			// let go of inside a pool of the backend's own.
+			@autoreleasepool {
+				[set_metal->_argument_buffer_mtl release];
+			}
 		}
 		const CR_ALLOCATOR allocator = set_metal->head.allocator;
 		cr_string_free(&allocator, set_metal->head.debug_name);
@@ -608,7 +620,11 @@ CR_RESULT crgpu_descriptor_set_create(
 		// sampler state needs no residency (no useResource:).
 		if (layout_metal->_immutable.count) {
 			id<MTLArgumentEncoder> encoder = layout_metal->_argument_encoder_mtl;
-			[encoder setArgumentBuffer:set_metal->_argument_buffer_mtl offset:0];
+			// The encoder lets go of the buffer it last held, whose dealloc
+			// autoreleases (IOGPU's resource): inside a pool of the backend's own.
+			@autoreleasepool {
+				[encoder setArgumentBuffer:set_metal->_argument_buffer_mtl offset:0];
+			}
 			const crgpu_descriptor_set_layout_desc *layout_desc = &layout_metal->_desc;
 			for (uint32_t b = 0; b < layout_desc->binding_count; ++b) {
 				const crgpu_descriptor_binding_desc *binding = &layout_desc->bindings[b];
@@ -706,7 +722,11 @@ void crgpu_device_update_descriptor_sets(
 			continue;
 
 		id<MTLArgumentEncoder> encoder = layout_metal->_argument_encoder_mtl;
-		[encoder setArgumentBuffer:set_metal->_argument_buffer_mtl offset:0];
+		// The encoder lets go of the buffer it last held, whose dealloc
+		// autoreleases (IOGPU's resource): inside a pool of the backend's own.
+		@autoreleasepool {
+			[encoder setArgumentBuffer:set_metal->_argument_buffer_mtl offset:0];
+		}
 		uint32_t argument_index = w->dst_binding + w->dst_array_element;
 
 		id<MTLResource> tracked_resource   = nil;

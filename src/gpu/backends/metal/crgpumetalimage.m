@@ -209,8 +209,12 @@ void crgpu_image_destroy(crgpu_image image) {
 	if (image_metal) {
 		if (CR_STALE(image, "crgpu_image_destroy", "image"))
 			return;
+		// A texture's dealloc autoreleases (IOGPU's resource), so it is let
+		// go of inside a pool of the backend's own.
 		if (image_metal->_texture_mtl) {
-			[image_metal->_texture_mtl release];
+			@autoreleasepool {
+				[image_metal->_texture_mtl release];
+			}
 		}
 #if _DEBUG
 		if (image_metal->_heap)
@@ -378,8 +382,12 @@ void crgpu_image_view_destroy(crgpu_image_view image_view) {
 	if (view_metal) {
 		if (CR_STALE(image_view, "crgpu_image_view_destroy", "image_view"))
 			return;
+		// A texture's dealloc autoreleases (IOGPU's resource), so it is let
+		// go of inside a pool of the backend's own.
 		if (view_metal->_texture_view_mtl) {
-			[view_metal->_texture_view_mtl release];
+			@autoreleasepool {
+				[view_metal->_texture_view_mtl release];
+			}
 		}
 		CRGPU___LIVE_REMOVE(&view_metal->_parent_device->_live, CRGPU___OBJECT_IMAGE_VIEW);
 		CR_KILL(image_view);

@@ -2181,8 +2181,9 @@ static void rename_new_onto(
 		const in_the_way way = (in_the_way)i;
 		// The last one is the source's own name.
 		const bool own = way == WAY_COUNT;
-#if CARROTTUS_PLATFORM_WIN32
-		// MoveFileExW takes a name renamed to itself: only the check refuses it.
+#if CARROTTUS_PLATFORM_WIN32 || CARROTTUS_PLATFORM_APPLE
+		// MoveFileExW, and renamex_np with RENAME_EXCL (seen on APFS, macOS
+		// 27), take a name renamed to itself: only the check refuses it.
 		if (own && native)
 			continue;
 #endif

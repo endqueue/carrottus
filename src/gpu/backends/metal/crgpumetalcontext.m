@@ -285,7 +285,12 @@ CR_RESULT crgpu_instance_create(
 	CR_BIRTH(instance);
 	CR_QUARANTINE_INIT(&instance->_quarantine, &instance->head.allocator);
 
-	const CR_RESULT list_sr = crgpumetal___internal_list_adapters(instance);
+	// MTLCopyAllDevices autoreleases inside its first call (Metal's own
+	// one-time setup), so it runs inside a pool of the backend's own.
+	CR_RESULT list_sr;
+	@autoreleasepool {
+		list_sr = crgpumetal___internal_list_adapters(instance);
+	}
 	if (list_sr != CR_SUCCESS) {
 		CR_DELETE(desc->allocator, crgpu_instance_metal, instance);
 		return list_sr;
@@ -378,7 +383,11 @@ static void crgpumetal___internal_destroy_queues(crgpu_device_metal *device, crg
 		if (!queue)
 			continue;
 		CR_KILL(queue);
-		[queue->_command_queue_mtl release];
+		// A queue's dealloc purges the device's resource pool, which
+		// autoreleases: let go of inside a pool of the backend's own.
+		@autoreleasepool {
+			[queue->_command_queue_mtl release];
+		}
 		const CR_ALLOCATOR allocator = queue->head.allocator;
 		cr_string_free(&allocator, queue->head.debug_name);
 		CR_DELETE(&allocator, crgpu_command_queue_metal, queue);
@@ -406,7 +415,11 @@ static CR_RESULT crgpumetal___internal_create_queues(
 		queue->head.allocator     = device->head.allocator;
 		CR_BIRTH(queue);
 		queue->_parent_device     = device;
-		queue->_command_queue_mtl = [device->_device_mtl newCommandQueue];
+		// The first queue of a device autoreleases inside the driver's
+		// deferred setup, so it is made inside a pool of the backend's own.
+		@autoreleasepool {
+			queue->_command_queue_mtl = [device->_device_mtl newCommandQueue];
+		}
 		queues[i]                 = (crgpu_command_queue)queue;
 		if (!queue->_command_queue_mtl) {
 			crgpumetal___internal_destroy_queues(device, queues, count);

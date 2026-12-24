@@ -120,7 +120,11 @@ void crgpu_buffer_destroy(crgpu_buffer buffer) {
 		if (CR_STALE(buffer, "crgpu_buffer_destroy", "buffer"))
 			return;
 		if (buffer_metal->_buffer_mtl) {
-			[buffer_metal->_buffer_mtl release];
+			// Its dealloc autoreleases (IOGPU's resource, or the encoder's buffer):
+			// let go of inside a pool of the backend's own.
+			@autoreleasepool {
+				[buffer_metal->_buffer_mtl release];
+			}
 		}
 #if _DEBUG
 		if (buffer_metal->_heap)
